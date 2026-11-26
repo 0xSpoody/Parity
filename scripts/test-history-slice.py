@@ -98,12 +98,14 @@ def main():
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 7))
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--continuous", action="store_true")
+    parser.add_argument("--core", action="store_true")
     parser.add_argument("--integration-only", action="store_true")
     args = parser.parse_args()
     executable = ".exe" if os.name == "nt" else ""
     pg = args.pg_bin.resolve(strict=True)
-    binary = (ROOT / f"target/release/parity-history-slice{executable}").resolve(strict=True)
-    run = ROOT / ("target/phase-3-continuous" if args.continuous else "target/phase-3-slice") / uuid.uuid4().hex
+    binary = (ROOT / f"target/release/parity-history-slice{executable}").resolve(strict=not args.core)
+    category = "phase-3-core" if args.core else ("phase-3-continuous" if args.continuous else "phase-3-slice")
+    run = ROOT / "target" / category / uuid.uuid4().hex
     run.mkdir(parents=True)
     cluster = run / "cluster"
     print(run, flush=True)
@@ -116,14 +118,14 @@ def main():
             print(step, file=out)
         print(step, flush=True)
 
-    def command(label, args, env=None, *, expected=True, timeout=120):
+    def command(label, args, env=None, *, expected=True, timeout=120, resources=False):
         with (run / f"{label}.stdout").open("w", encoding="utf-8") as out, (
             run / f"{label}.stderr"
         ).open("w", encoding="utf-8") as err:
             with subprocess.Popen(args, cwd=ROOT, env=env, stdout=out, stderr=err) as child:
                 try:
                     status = child.wait(timeout=timeout)
-                    if Path(args[0]).name == binary.name:
+                    if Path(args[0]).name == binary.name or resources:
                         record(f"{label}-resources", process_resources(child))
                 except subprocess.TimeoutExpired:
                     child.kill()
@@ -187,6 +189,19 @@ def main():
             command(f"create-{name}", [tool("createdb"), "-h", "127.0.0.1", "-p", str(port),
                                       "-U", "history_lab", name], env)
         env["PARITY_HISTORY_SLICE_URL"] = connect(database)
+        if args.core:
+            env["PARITY_HISTORY_AUTHORITY_URL"] = connect(benchdb)
+            env["PARITY_HISTORY_EVIDENCE_DIR"] = str(run)
+            output = command("core-build", ["cargo", "test", "--release", "--locked", "--offline",
+                "--test", "history_core", "--no-run", "--message-format=json-render-diagnostics"],
+                env, timeout=420)
+            artifacts = [json.loads(line) for line in output.splitlines()]
+            [test_binary] = [a["executable"] for a in artifacts if a["reason"] == "compiler-artifact"
+                and a["target"]["name"] == "history_core" and a["executable"]]
+            command("integration", [test_binary, "--ignored", "--exact", "isolated_history_core"],
+                env, timeout=90, resources=True)
+            checkpoint("Core history integration completed.")
+            return
         command("integration", ["cargo", "test", "--locked", "--offline", "--test", "history_slice",
                                 "--", "--ignored", "--exact",
                                 "isolated_continuous_history" if args.continuous else "isolated_vertical_slice"],

@@ -197,7 +197,7 @@ pub struct Candle {
     pub quality: Quality,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GapKind {
     Disconnected,
     InvalidState,
@@ -207,7 +207,7 @@ pub enum GapKind {
     Unresolved,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Gap {
     pub from: DateTime<Utc>,
     pub until: DateTime<Utc>,

@@ -774,7 +774,8 @@ async fn isolated_continuous_history() -> anyhow::Result<()> {
         let blocked: Option<i32> = sqlx::query_scalar(
             "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
             AND application_name='parity_history_transaction_fault' AND wait_event_type='Lock'
-            AND query LIKE 'INSERT INTO history_slice.receipt%'",
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            AND strpos(query,'INSERT INTO history_slice.receipt') > 0",
         )
         .fetch_optional(&mut *lock)
         .await?;

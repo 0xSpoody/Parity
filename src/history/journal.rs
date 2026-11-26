@@ -252,12 +252,16 @@ impl Capture {
         }
         if frame.close.is_some()
             || frame.editions.capacity() > MAX_EDITIONS
-            || (frame.trade.is_none() && frame.editions.is_empty())
+            || !frame.has_data()
+            || frame
+                .observation
+                .as_ref()
+                .is_some_and(|o| !o.payload.bounded())
         {
             self.discontinuity();
             return false;
         }
-        let trade = frame.trade.is_some();
+        let trade = frame.is_trade();
         if self.sender.try_send(frame).is_err() {
             let _ = self
                 .outcome

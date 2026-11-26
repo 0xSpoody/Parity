@@ -24,6 +24,11 @@ const VOLUME: u8 = 6;
 const DISCONNECT: u8 = 7;
 const RECONNECTED: u8 = 8;
 const HEARTBEAT: u8 = 9;
+const IMAGE: u8 = 10;
+const QUOTE_SNAPSHOT: u8 = 11;
+const INTEREST: u8 = 12;
+const STATUS: u8 = 13;
+const SESSION: u8 = 14;
 
 pub const SOURCE: Source = Source {
     provider: Uuid::from_u128(0x50524132),
@@ -300,9 +305,14 @@ impl Decoder for WireDecoder {
             Some(DateTime::from_timestamp_micros(time).ok_or(Fault::InvalidTimestamp)?)
         };
         let [price_scale, qty_scale] = take(&mut fields)?;
-        if take::<4>(&mut fields)? != [0; 4] || !(LAST..=HEARTBEAT).contains(&tag) {
+        let submicro = u32::from_le_bytes(take(&mut fields)?);
+        if submicro >= 1_000
+            || (submicro != 0 && exchange.is_none())
+            || !(LAST..=SESSION).contains(&tag)
+        {
             return Err(Fault::Malformed);
         }
+        let exchange = exchange.map(|at| at + chrono::TimeDelta::nanoseconds(i64::from(submicro)));
         if matches!(tag, DISCONNECT | RECONNECTED | HEARTBEAT) && !fields.is_empty() {
             return Err(Fault::Malformed);
         }
@@ -414,6 +424,31 @@ impl Scratch {
                 Observation::DepthUpdate(changes)
             }
             VOLUME => Observation::CumulativeVolume(read_qty(&mut body)?),
+            IMAGE => Observation::QuoteImage(QuoteImage {
+                last: read_price(&mut body)?,
+                indicative: false,
+                volume: Some(read_qty(&mut body)?),
+                interest: None,
+                stats: None,
+                details: None,
+                depth: None,
+            }),
+            QUOTE_SNAPSHOT => Observation::QuoteSnapshot {
+                last: None,
+                bid: Some(level(&mut body)?),
+                ask: None,
+                volume: None,
+                interest: Some(read_qty(&mut body)?),
+            },
+            INTEREST => Observation::OpenInterest(read_qty(&mut body)?),
+            STATUS => Observation::InstrumentStatus(match take::<1>(&mut body)?[0] {
+                0 => TradingStatus::Open,
+                1 => TradingStatus::Halted,
+                _ => return Err(Fault::Malformed),
+            }),
+            SESSION => Observation::Session {
+                number: u16::from_le_bytes(take(&mut body)?),
+            },
             _ => return Err(Fault::Unsupported),
         };
         if !body.is_empty() {
@@ -433,6 +468,89 @@ impl Scratch {
             observation,
         })
     }
+}
+
+/// Deterministic laboratory wire records. The main PAR2 benchmark generator
+/// retains its original distribution and encoded bytes.
+pub(crate) fn history_record(
+    slot: u32,
+    sequence: u64,
+    at: DateTime<Utc>,
+) -> Result<Frame<FRAME_BYTES>> {
+    let cycle = (sequence - 1) % 12;
+    let tag = if slot == 1 {
+        LAST
+    } else {
+        match cycle {
+            0 if sequence == 1 => SESSION,
+            1 => SNAPSHOT,
+            2 => DELTA,
+            3 => QUOTE,
+            4 => QUOTE_SNAPSHOT,
+            5 => IMAGE,
+            6 => VOLUME,
+            7 => INTEREST,
+            8 => STATUS,
+            9 => LAST,
+            _ => TRADE,
+        }
+    };
+    let p = product(slot as usize).precision();
+    let mut record = Record {
+        due: Duration::ZERO,
+        bytes: [0; FRAME_BYTES],
+        len: 0,
+    };
+    record.put(&[tag]);
+    record.put(&slot.to_le_bytes());
+    record.put(&sequence.to_le_bytes());
+    record.put(&at.date_naive().num_days_from_ce().to_le_bytes());
+    record.put(&at.timestamp_micros().to_le_bytes());
+    record.put(&[p.price_scale, p.quantity_scale]);
+    record.put(&(at.timestamp_subsec_nanos() % 1_000).to_le_bytes());
+    match tag {
+        SESSION => record.put(&1u16.to_le_bytes()),
+        SNAPSHOT => {
+            record.put(&[2, 1]);
+            for (price, quantity) in [(95, 2), (90, 3), (105, 4)] {
+                record.amount(price);
+                record.amount(quantity);
+            }
+        }
+        DELTA => {
+            record.put(&[1, 0]);
+            record.amount(95);
+            record.amount(0);
+        }
+        QUOTE => {
+            for value in [90, 3, 105, 4] {
+                record.amount(value);
+            }
+        }
+        QUOTE_SNAPSHOT => {
+            for value in [90, 3, 0] {
+                record.amount(value);
+            }
+        }
+        IMAGE => {
+            record.amount(100);
+            record.amount(sequence as i64);
+        }
+        VOLUME => record.amount(sequence as i64),
+        INTEREST => record.amount((sequence / 12) as i64),
+        STATUS => record.put(&[0]),
+        LAST => record.amount(if slot == 1 { 250 } else { 100 }),
+        TRADE => {
+            record.amount(-100);
+            record.amount(2);
+        }
+        _ => return Err(Fault::Unsupported),
+    }
+    Frame::new(
+        record.bytes(),
+        at + chrono::TimeDelta::milliseconds(1),
+        Instant::now(),
+    )
 }
 
 fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {

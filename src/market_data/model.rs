@@ -97,7 +97,7 @@ impl std::str::FromStr for Decimal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Precision {
     pub price_scale: u8,
     pub quantity_scale: u8,
@@ -204,15 +204,36 @@ pub struct SessionStats {
 }
 
 /// Extra cumulative and derived fields supplied by a quote-oriented feed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QuoteDetails {
     pub last_size: Option<i64>,
+    #[serde(default, with = "optional_decimal")]
     pub average: Option<Decimal>,
     pub total_bid_size: Option<i64>,
     pub total_ask_size: Option<i64>,
     pub interest_high: Option<i64>,
     pub interest_low: Option<i64>,
     pub last_trade_time: Option<DateTime<Utc>>,
+}
+
+mod optional_decimal {
+    use super::{Decimal, Deserialize, Serialize};
+    use serde::{Deserializer, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(value: &Option<Decimal>, out: S) -> Result<S::Ok, S::Error> {
+        value
+            .map(|n| (n.coefficient.to_string(), n.scale))
+            .serialize(out)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Decimal>, D::Error> {
+        Option::<(String, u8)>::deserialize(input)?
+            .map(|(coefficient, scale)| {
+                let coefficient = coefficient.parse().map_err(D::Error::custom)?;
+                Ok(Decimal::new(coefficient, scale))
+            })
+            .transpose()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

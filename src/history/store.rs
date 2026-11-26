@@ -13,14 +13,14 @@ use super::{Epoch, Frame, GapReason, Journal, MAX_CONTINUOUS_BATCH, Trade};
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./history-migrations");
 
-pub struct History(PgConnection, bool);
+pub struct History(pub(super) PgConnection, bool);
 
-const STAGE_COLUMNS: &str =
-    "position bigint PRIMARY KEY, digest bytea, effective timestamptz, body jsonb";
+const STAGE_COLUMNS: &str = "position bigint PRIMARY KEY, digest bytea, effective timestamptz, submicro smallint, body jsonb";
 
 #[derive(Default, Serialize)]
 pub struct BatchProfile {
     pub frames: usize,
+    pub entitlement_ns: u128,
     pub copy_bytes: usize,
     pub copy_encode_ns: u128,
     pub transaction_begin_ns: u128,
@@ -59,7 +59,7 @@ pub struct StoredEdition {
 }
 
 #[derive(Debug)]
-struct Conflict(&'static str);
+pub(super) struct Conflict(&'static str);
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
@@ -198,14 +198,19 @@ impl History {
             let body = serde_json::to_string(frame)?;
             let digest = hex::encode(Sha256::digest(body.as_bytes()));
             // PostgreSQL COPY text escapes the backslashes in JSON and in the bytea input.
-            let effective = frame.trade.map(|trade| {
-                DateTime::from_timestamp_micros(trade.exchange.timestamp_micros())
+            let exact = frame
+                .trade
+                .map(|trade| trade.exchange)
+                .or_else(|| frame.observation.as_ref().map(|record| record.effective));
+            let submicro = exact.map_or(0, |at| at.timestamp_subsec_nanos() % 1000);
+            let effective = exact.map(|at| {
+                DateTime::from_timestamp_micros(at.timestamp_micros())
                     .expect("history exchange timestamp is representable")
                     .to_rfc3339()
             });
             writeln!(
                 copy,
-                "{position}\t\\\\x{digest}\t{}\t{}",
+                "{position}\t\\\\x{digest}\t{}\t{submicro}\t{}",
                 effective.as_deref().unwrap_or("\\N"),
                 body.replace('\\', "\\\\")
             )?;
@@ -260,7 +265,7 @@ impl History {
         let rows: Vec<(Json<Trade>, i64, i64)> = sqlx::query_as(
             "SELECT i.body,o.price,o.quantity FROM history_slice.observation o
              JOIN history_slice.observation_identity i USING (stream, identity, effective)
-             WHERE o.stream=$1 AND o.effective >= $2 AND o.effective < $3
+             WHERE o.stream=$1 AND o.effective >= $2 AND o.effective < $3 AND o.version=0
              ORDER BY o.effective,o.identity LIMIT $4",
         )
         .bind(stream)
@@ -339,8 +344,8 @@ async fn apply(
     .bind(Json(epoch.series))
     .execute(&mut *db)
     .await?;
-    let (series, current, edition): (Json<SeriesKey>, Option<Uuid>, i64) = sqlx::query_as(
-        "SELECT series,current_epoch,last_edition FROM history_slice.stream WHERE id=$1 FOR UPDATE",
+    let (series, current, edition, visible): (Json<SeriesKey>, Option<Uuid>, i64, i64) = sqlx::query_as(
+        "SELECT series,current_epoch,last_edition,visible FROM history_slice.stream WHERE id=$1 FOR UPDATE",
     )
     .bind(epoch.stream)
     .fetch_one(&mut *db)
@@ -361,17 +366,34 @@ async fn apply(
             return Err(Conflict("unexpected epoch or initial position").into());
         }
         if let Some(current) = current {
-            let (sealed, until): (bool, DateTime<Utc>) = sqlx::query_as(
-                "SELECT sealed,until_at FROM history_slice.epoch WHERE stream=$1 AND id=$2",
-            )
-            .bind(epoch.stream)
-            .bind(current)
-            .fetch_one(&mut *db)
-            .await?;
-            if !sealed || until > epoch.from {
-                return Err(Conflict("predecessor is unsealed or coverage overlaps").into());
+            let (sealed,): (bool,) =
+                sqlx::query_as("SELECT sealed FROM history_slice.epoch WHERE stream=$1 AND id=$2")
+                    .bind(epoch.stream)
+                    .bind(current)
+                    .fetch_one(&mut *db)
+                    .await?;
+            if !sealed {
+                return Err(Conflict("predecessor is unsealed").into());
             }
-            if until < epoch.from {
+            let live_until: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT until_at FROM history_slice.epoch WHERE stream=$1 AND NOT (manifest ? 'backfill')
+                 ORDER BY until_at DESC LIMIT 1",
+            ).bind(epoch.stream).fetch_optional(&mut *db).await?;
+            if let Some(backfill) = epoch.backfill {
+                let covered: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM history_slice.epoch e
+                     WHERE e.stream=$1 AND NOT (manifest ? 'backfill') AND e.from_at <= $2 AND e.until_at >= $3
+                       AND ($4::uuid IS NULL OR (e.id=$4 AND e.gap_reason <> 'IncompleteSource'
+                         AND e.from_at=$2 AND e.until_at=$3 AND NOT EXISTS
+                         (SELECT 1 FROM history_slice.gap_repair r WHERE r.stream=e.stream AND r.gap_epoch=e.id))))",
+                ).bind(epoch.stream).bind(epoch.from).bind(epoch.until).bind(backfill.gap_epoch)
+                    .fetch_one(&mut *db).await?;
+                if !covered {
+                    return Err(Conflict("backfill lacks matching admitted coverage").into());
+                }
+            } else if live_until.is_some_and(|until| until > epoch.from) {
+                return Err(Conflict("predecessor is unsealed or coverage overlaps").into());
+            } else if live_until != Some(epoch.from) {
                 return Err(Conflict("successor leaves an unaccounted coverage interval").into());
             }
         }
@@ -431,50 +453,61 @@ async fn apply(
     if sealed || (current.is_some() && current != Some(epoch.epoch) && through > 0) {
         return Err(Conflict("retired history epoch cannot append").into());
     }
+    let visible = visible
+        .checked_add(1)
+        .context("history visibility exhausted")?;
 
     const IDENTITY_INSERT: &str =
-        "WITH trades AS (
-             SELECT position, effective, body->'trade' AS trade FROM stage_history
-             WHERE position > $2 AND body->'trade' <> 'null'::jsonb
-         ), first_trade AS (
-             SELECT DISTINCT ON (trade->'id') trade, effective FROM trades ORDER BY trade->'id', position
+        "WITH records AS (
+             SELECT position, effective, coalesce(body->'observation',body->'trade') AS record
+             FROM stage_history WHERE position > $2 AND effective IS NOT NULL
+         ), first_record AS (
+             SELECT DISTINCT ON (record->'id') record, effective FROM records ORDER BY record->'id', position
          ), added AS (
              INSERT INTO history_slice.observation_identity (stream,identity,effective,body)
-             SELECT $1, trade->'id', effective, trade FROM first_trade
+             SELECT $1, record->'id', effective, record FROM first_record
              ON CONFLICT DO NOTHING RETURNING identity,body
          )";
     let comparison = if reuse_stage {
         // An insert already returns the exact stored body. Probe the global identity
         // index only for keys that existed before this transaction.
-        "SELECT EXISTS (SELECT 1 FROM trades t
-            LEFT JOIN added a ON a.identity=t.trade->'id'
+        "SELECT EXISTS (SELECT 1 FROM records t
+            LEFT JOIN added a ON a.identity=t.record->'id'
             WHERE coalesce(a.body,(SELECT i.body FROM history_slice.observation_identity i
-                WHERE i.stream=$1 AND i.identity=t.trade->'id')) IS DISTINCT FROM t.trade)"
+                WHERE i.stream=$1 AND i.identity=t.record->'id')) IS DISTINCT FROM t.record)"
     } else {
         "
-         SELECT EXISTS (SELECT 1 FROM trades t
-             LEFT JOIN added a ON a.identity=t.trade->'id'
-             LEFT JOIN history_slice.observation_identity i ON i.stream=$1 AND i.identity=t.trade->'id'
-             WHERE coalesce(a.body,i.body) IS DISTINCT FROM t.trade)"
+         SELECT EXISTS (SELECT 1 FROM records t
+             LEFT JOIN added a ON a.identity=t.record->'id'
+             LEFT JOIN history_slice.observation_identity i ON i.stream=$1 AND i.identity=t.record->'id'
+             WHERE coalesce(a.body,i.body) IS DISTINCT FROM t.record)"
     };
-    let conflicting_trade: bool = sqlx::query_scalar(&format!("{IDENTITY_INSERT} {comparison}"))
+    let conflicting_record: bool = sqlx::query_scalar(&format!("{IDENTITY_INSERT} {comparison}"))
         .bind(epoch.stream)
         .bind(through)
         .fetch_one(&mut *db)
         .await?;
     profile.identity_ns = lap(&mut timer);
-    if conflicting_trade {
+    if conflicting_record {
         return Err(Conflict("same observation identity with different time or body").into());
     }
     sqlx::query(
-        "INSERT INTO history_slice.observation (stream,identity,effective,price,quantity)
-         SELECT $1, trade->'id', effective,
-                (trade->>'price')::bigint, (trade->>'quantity')::bigint
-         FROM (SELECT effective, body->'trade' AS trade FROM stage_history WHERE position > $2) s
-         WHERE trade <> 'null'::jsonb ON CONFLICT DO NOTHING",
+        "INSERT INTO history_slice.observation (stream,identity,effective,price,quantity,kind,version,visible,submicro)
+         SELECT $1, record->'id', effective, (financial->>'price')::bigint,
+                (financial->>'quantity')::bigint, coalesce(financial->>'kind','trade'),
+                coalesce((record->>'version')::smallint,0), $3, submicro
+         FROM (
+            SELECT effective, submicro, coalesce(body->'observation',body->'trade') AS record,
+                   coalesce(body->'observation'->'payload',body->'trade') AS payload
+            FROM stage_history WHERE position > $2 AND effective IS NOT NULL
+         ) s CROSS JOIN LATERAL (
+            SELECT CASE WHEN coalesce(payload->>'kind','trade')='trade' THEN payload
+                        ELSE jsonb_build_object('kind',payload->>'kind') END AS financial
+         ) f ON CONFLICT DO NOTHING",
     )
     .bind(epoch.stream)
     .bind(through)
+    .bind(visible)
     .execute(&mut *db)
     .await?;
     profile.observation_ns = lap(&mut timer);
@@ -482,54 +515,119 @@ async fn apply(
     let (inserted_editions, bad_edition): (i64, bool) = sqlx::query_as(
         "WITH edits AS (
             SELECT position, ordinal, (value->'key'->>'start')::timestamptz AS start_at,
-                   (value->>'revision')::numeric AS upstream, value
+                   (value->>'revision')::numeric AS upstream, value, value->'key'->'frame' AS frame,
+                   (body->>'supersedes')::bigint AS fence
             FROM stage_history, LATERAL jsonb_array_elements(body->'editions') WITH ORDINALITY AS e(value,ordinal)
             WHERE position > $3
          ), ordered AS (
-             SELECT *, lag(upstream) OVER (PARTITION BY start_at ORDER BY position,ordinal) AS prev,
+             SELECT *, lag(upstream) OVER (PARTITION BY start_at,frame ORDER BY position,ordinal) AS prev,
                     row_number() OVER (ORDER BY position,ordinal) AS n FROM edits
          ), bad AS (
-             SELECT 1 FROM ordered o WHERE upstream <= coalesce(prev, (
-                 SELECT (c.value->>'revision')::numeric FROM history_slice.candle c
-                 WHERE c.stream=$1 AND c.start_at=o.start_at ORDER BY c.edition DESC LIMIT 1
-             ), 0)
+             SELECT 1 FROM ordered o LEFT JOIN LATERAL (
+                 SELECT c.epoch,c.edition,(c.value->>'revision')::numeric AS revision FROM history_slice.candle c
+                 WHERE c.stream=$1 AND c.start_at=o.start_at AND c.value->'key'->'frame'=o.frame
+                 ORDER BY c.edition DESC LIMIT 1
+             ) prior ON o.prev IS NULL
+             WHERE CASE
+                 WHEN o.prev IS NOT NULL THEN o.fence IS NOT NULL OR o.upstream <= o.prev
+                 WHEN prior.epoch=$2 THEN o.fence IS NOT NULL OR o.upstream <= prior.revision
+                 WHEN prior.edition IS NOT NULL THEN o.fence IS DISTINCT FROM prior.edition
+                 ELSE o.fence IS NOT NULL
+             END
          ), inserted AS (
-             INSERT INTO history_slice.candle (stream,epoch,start_at,edition,value)
-             SELECT $1,$2,start_at,$4+n,value FROM ordered WHERE NOT EXISTS (SELECT 1 FROM bad)
+             INSERT INTO history_slice.candle (stream,epoch,start_at,edition,value,visible)
+             SELECT $1,$2,start_at,$4+n,value,$5 FROM ordered WHERE NOT EXISTS (SELECT 1 FROM bad)
              RETURNING 1
          ) SELECT (SELECT count(*) FROM inserted), EXISTS (SELECT 1 FROM bad)")
-        .bind(epoch.stream).bind(epoch.epoch).bind(through).bind(edition).fetch_one(&mut *db).await?;
+        .bind(epoch.stream).bind(epoch.epoch).bind(through).bind(edition).bind(visible).fetch_one(&mut *db).await?;
     profile.candle_ns = lap(&mut timer);
     if bad_edition {
         return Err(Conflict("candle producer revision did not advance").into());
     }
     sqlx::query(
-        "INSERT INTO history_slice.receipt
-        SELECT $1,$2,position,digest,body FROM stage_history WHERE position > $3",
-    )
-    .bind(epoch.stream)
-    .bind(epoch.epoch)
-    .bind(through)
-    .execute(&mut *db)
-    .await?;
+        r"WITH fresh AS (
+            INSERT INTO history_slice.receipt (stream,epoch,position,digest,body)
+            SELECT $1,$2,position,digest,body FROM stage_history WHERE position > $3
+            RETURNING position,body
+          )
+          INSERT INTO history_slice.quality_gap (stream,epoch,position,from_at,until_at,visible)
+          SELECT $1,$2,position,
+                 regexp_replace(body->'quality_gap'->>'from', '([.][0-9]{6})[0-9]+Z$', '\1Z')::timestamptz,
+                 regexp_replace(body->'quality_gap'->>'until','([.][0-9]{6})[0-9]+Z$', '\1Z')::timestamptz
+                     + CASE WHEN body->'quality_gap'->>'until' ~ '[.][0-9]{6}[0-9]{3}Z$'
+                            THEN interval '1 microsecond' ELSE interval '0' END,$4
+          FROM fresh WHERE body ? 'quality_gap'",
+    ).bind(epoch.stream).bind(epoch.epoch).bind(through).bind(visible).execute(&mut *db).await?;
     profile.receipt_write_ns = lap(&mut timer);
+
+    if let Some(mode) = epoch.backfill
+        && let Some(gap) = mode.gap_epoch
+    {
+        let repair: Option<Json<super::GapRepair>> =
+            sqlx::query_scalar("SELECT body->'repair' FROM stage_history WHERE position=$1")
+                .bind(last)
+                .fetch_one(&mut *db)
+                .await?;
+        if let Some(Json(repair)) = repair {
+            let declared: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM history_slice.epoch e
+                 JOIN history_slice.receipt r ON r.stream=e.stream AND r.epoch=e.id AND r.position=e.through
+                 WHERE e.stream=$1 AND e.id=$2 AND r.body->'missing'=$3)"
+            ).bind(epoch.stream).bind(gap).bind(Json(repair)).fetch_one(&mut *db).await?;
+            if !declared {
+                return Err(Conflict(
+                    "repair does not match an independently declared sequence gap",
+                )
+                .into());
+            }
+            let matches: i64 = sqlx::query_scalar(
+                "SELECT count(DISTINCT (sequence::numeric)) FROM (
+                    SELECT body->'observation'->'id'->'SourceSequence'->>'sequence' AS sequence
+                    FROM history_slice.receipt WHERE stream=$1 AND epoch=$2
+                      AND body->'observation'->'payload'->>'kind'='trade'
+                      AND body->'observation'->'id'->'SourceSequence'->>'scope'=$3
+                ) recovered WHERE sequence::numeric BETWEEN $4::text::numeric AND $5::text::numeric"
+            ).bind(epoch.stream).bind(epoch.epoch).bind(repair.scope.to_string())
+                .bind(repair.first.to_string()).bind(repair.last.to_string()).fetch_one(&mut *db).await?;
+            if matches != (repair.last - repair.first + 1) as i64 {
+                return Err(Conflict("gap repair lacks the full evidenced trade sequence").into());
+            }
+            sqlx::query("INSERT INTO history_slice.gap_repair VALUES ($1,$2,$3,$4,$5,$6)")
+                .bind(epoch.stream)
+                .bind(gap)
+                .bind(epoch.epoch)
+                .bind(last)
+                .bind(mode.evidence)
+                .bind(visible)
+                .execute(&mut *db)
+                .await?;
+        }
+    }
 
     let (sealed, gap): (bool, Option<String>) = sqlx::query_as(
         "SELECT body->'close' <> 'null'::jsonb, body->'close'->>'gap' FROM stage_history WHERE position=$1")
         .bind(last).fetch_one(&mut *db).await?;
-    sqlx::query("UPDATE history_slice.epoch SET through=$3,sealed=$4,gap_reason=$5 WHERE stream=$1 AND id=$2")
-        .bind(epoch.stream).bind(epoch.epoch).bind(last).bind(sealed).bind(gap.as_deref())
+    sqlx::query("UPDATE history_slice.epoch SET through=$3,sealed=$4,gap_reason=$5,visible=$6 WHERE stream=$1 AND id=$2")
+        .bind(epoch.stream).bind(epoch.epoch).bind(last).bind(sealed).bind(gap.as_deref()).bind(visible)
         .execute(&mut *db).await?;
-    sqlx::query("UPDATE history_slice.stream SET last_edition=last_edition+$2 WHERE id=$1")
-        .bind(epoch.stream)
-        .bind(inserted_editions)
-        .execute(&mut *db)
-        .await?;
+    sqlx::query(
+        "UPDATE history_slice.stream SET last_edition=last_edition+$2,visible=$3 WHERE id=$1",
+    )
+    .bind(epoch.stream)
+    .bind(inserted_editions)
+    .bind(visible)
+    .execute(&mut *db)
+    .await?;
     profile.checkpoint_ns = lap(&mut timer);
     progress(epoch, last, sealed, gap.as_deref())
 }
 
-fn progress(epoch: &Epoch, through: i64, sealed: bool, gap: Option<&str>) -> Result<Progress> {
+pub(super) fn progress(
+    epoch: &Epoch,
+    through: i64,
+    sealed: bool,
+    gap: Option<&str>,
+) -> Result<Progress> {
     let gap = gap
         .map(|text| serde_json::from_str(&format!("\"{text}\"")))
         .transpose()?;

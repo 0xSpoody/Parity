@@ -11,7 +11,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{Capture, Epoch, FRAME, Frame, MAX_EDITIONS, ObservationId, Trade, capture};
+use super::{
+    Capture, Epoch, Evidence, FRAME, Frame, MAX_EDITIONS, ObservationId, ObservationRecord, Trade,
+    capture,
+};
 use crate::{
     analytics::{self, HistoricalRevision, Notice, SeriesConfig, Value},
     market_data as md,
@@ -49,19 +52,40 @@ impl Fixture {
         from: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> Result<Self> {
+        Self::with_method(
+            stream,
+            epoch,
+            predecessor,
+            from,
+            until,
+            analytics::Method::Trades,
+            vec![FRAME],
+        )
+    }
+
+    pub fn with_method(
+        stream: Uuid,
+        epoch: Uuid,
+        predecessor: Option<Uuid>,
+        from: DateTime<Utc>,
+        until: DateTime<Utc>,
+        method: analytics::Method,
+        frames: Vec<analytics::Timeframe>,
+    ) -> Result<Self> {
         ensure!(
             from.date_naive() == (until - TimeDelta::nanoseconds(1)).date_naive(),
             "fixture must fit one UTC trading date"
         );
+        let slot = usize::from(method == analytics::Method::Index);
         let policy = md::Policy {
-            subscriptions: 1,
-            books: 1,
+            subscriptions: slot + 1,
+            books: slot + 1,
             heartbeat_timeout: std::time::Duration::from_secs(3600),
             ..md::Policy::default()
         };
-        let source = md::synthetic::Session::new(1, Instant::now(), policy)?;
+        let source = md::synthetic::Session::new(slot + 1, Instant::now(), policy)?;
         let generation = source.engine.catalog_generation();
-        let binding = md::synthetic::binding(0, generation, 1);
+        let binding = md::synthetic::binding(slot, generation, 1);
         let calendar = Arc::new(analytics::Calendar::new(
             Uuid::from_u128(0x50415243414c31),
             1,
@@ -83,11 +107,11 @@ impl Fixture {
             calendar,
             session_kind: analytics::SessionKind::Regular,
             specification: Uuid::from_u128(0x5041525350454331),
-            method: analytics::Method::Trades,
+            method,
             clock: analytics::Clock::Exchange,
-            complete_trades: true,
+            complete_trades: method == analytics::Method::Trades,
             minimum_seconds: 1,
-            frames: vec![FRAME],
+            frames,
         };
         let epoch = Epoch {
             stream,
@@ -98,11 +122,12 @@ impl Fixture {
             catalog_version: binding.catalog_version,
             from,
             until,
+            backfill: None,
         };
         epoch.validate()?;
         let mut analytics = analytics::Analytics::new(analytics::Limits {
             series: 1,
-            frames: 1,
+            frames: config.frames.len(),
             candles: 1024,
             samples: 65_536,
             allowed_lateness: TimeDelta::seconds(1),
@@ -110,7 +135,9 @@ impl Fixture {
             ..analytics::Limits::default()
         })?;
         let series = analytics.register(config)?;
-        analytics.coverage(series, from)?;
+        if method == analytics::Method::Trades {
+            analytics.coverage(series, from)?;
+        }
         let (notices, notice_health) = analytics.publication(4096)?;
         Ok(Self {
             source,
@@ -248,7 +275,12 @@ impl Fixture {
                 }
                 let accepted = trade.take();
                 let offering = Instant::now();
-                drain(&self.notices, &self.notice_health, accepted, history);
+                drain(
+                    &self.notices,
+                    &self.notice_health,
+                    Frame::data(accepted, Vec::new()),
+                    history,
+                );
                 offer_samples.push(offering.elapsed().as_nanos());
                 latencies.push(timing.elapsed().as_nanos());
                 if let Some(value) = candle_sample.take() {
@@ -263,10 +295,20 @@ impl Fixture {
             }
         }
         self.analytics.advance(self.epoch.until)?;
-        drain(&self.notices, &self.notice_health, None, history);
+        drain(
+            &self.notices,
+            &self.notice_health,
+            Frame::data(None, Vec::new()),
+            history,
+        );
         self.analytics
             .advance(self.epoch.until + TimeDelta::seconds(1))?;
-        drain(&self.notices, &self.notice_health, None, history);
+        drain(
+            &self.notices,
+            &self.notice_health,
+            Frame::data(None, Vec::new()),
+            history,
+        );
         let page = self.analytics.reader().latest_n(self.series, FRAME, 1024)?;
         for value in page.candles {
             digest.update(serde_json::to_vec(&value)?);
@@ -298,12 +340,136 @@ impl Fixture {
             producer_seconds,
         })
     }
+
+    /// The fixtures enter through the real PAR2 decoder, market state and candle bridge.
+    pub fn mixed(
+        &mut self,
+        events: u64,
+        rate: u32,
+        evidence: Evidence,
+        history: Option<&Capture>,
+    ) -> Result<MixedSample> {
+        ensure!(
+            (1..=100_000).contains(&events) && (1..=100_000).contains(&rate),
+            "invalid mixed fixture rate or count"
+        );
+        let start = self.epoch.from;
+        let slot = usize::from(self.epoch.series.method == analytics::Method::Index);
+        let lease = self
+            .source
+            .subscription(slot)
+            .context("missing fixture subscription")?;
+        let mut latencies = Vec::with_capacity(events as usize);
+        let started = Instant::now();
+        let mut watermark = start;
+        {
+            let mut bridge = analytics::Bridge::new(1, |update: analytics::Update| {
+                if let Some(at) = update.input.times.exchange
+                    && let Some(next) = DateTime::from_timestamp(at.timestamp(), 0)
+                    && next > watermark
+                {
+                    if self.analytics.advance(next).is_err() {
+                        return false;
+                    }
+                    watermark = next;
+                }
+                update.apply(&mut self.analytics).is_ok()
+            })?;
+            bridge.route(lease, self.series, self.epoch.series.method)?;
+            for sequence in 1..=events {
+                let at = start
+                    + TimeDelta::nanoseconds(
+                        ((sequence - 1) * 1_000_000_000 / u64::from(rate)) as i64 + 123,
+                    );
+                ensure!(at < self.epoch.until, "mixed fixture exceeds admitted time");
+                let frame = md::synthetic::history_record(slot as u32, sequence, at)?;
+                let now = Instant::now();
+                let mut subscriber = MixedSubscriber {
+                    bridge: &mut bridge,
+                    record: None,
+                    capture: history.map(|_| (&self.epoch, evidence)),
+                };
+                self.source.on_frame(&frame, &mut subscriber)?;
+                let record = subscriber.record.transpose()?;
+                drain(
+                    &self.notices,
+                    &self.notice_health,
+                    record.map_or_else(
+                        || Frame::data(None, Vec::new()),
+                        |record| Frame::observed(record, Vec::new()),
+                    ),
+                    history,
+                );
+                latencies.push(now.elapsed().as_nanos());
+            }
+        }
+        self.analytics.advance(self.epoch.until)?;
+        drain(
+            &self.notices,
+            &self.notice_health,
+            Frame::data(None, Vec::new()),
+            history,
+        );
+        self.analytics
+            .advance(self.epoch.until + TimeDelta::seconds(2))?;
+        drain(
+            &self.notices,
+            &self.notice_health,
+            Frame::data(None, Vec::new()),
+            history,
+        );
+        let live = self
+            .analytics
+            .reader()
+            .latest_n(self.series, FRAME, 1024)?
+            .candles;
+        latencies.sort_unstable();
+        Ok(MixedSample {
+            events,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+            p99_ns: latencies[latencies.len().saturating_mul(99).div_ceil(100) - 1],
+            candle_count: live.len(),
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct MixedSample {
+    pub events: u64,
+    pub elapsed_seconds: f64,
+    pub p99_ns: u128,
+    pub candle_count: usize,
+}
+
+struct MixedSubscriber<'a, C> {
+    bridge: &'a mut C,
+    capture: Option<(&'a Epoch, Evidence)>,
+    record: Option<Result<ObservationRecord>>,
+}
+
+impl<C: md::Consumer> md::Consumer for MixedSubscriber<'_, C> {
+    fn consume(&mut self, binding: md::Binding, event: &md::Event<'_>, applied: Instant) -> bool {
+        if let Some((epoch, evidence)) = self.capture {
+            self.record = Some(ObservationRecord::accepted(
+                epoch,
+                binding,
+                event,
+                ObservationId::SourceSequence {
+                    scope: epoch.epoch,
+                    sequence: event.sequence.expect("sequenced PAR2 fixture"),
+                },
+                analytics::Clock::Exchange,
+                evidence,
+            ));
+        }
+        self.bridge.consume(binding, event, applied)
+    }
 }
 
 fn drain(
     notices: &Receiver<Notice>,
     health: &analytics::Delivery,
-    mut trade: Option<Trade>,
+    mut frame: Frame,
     capture: Option<&Capture>,
 ) {
     if health.needs_snapshot()
@@ -311,7 +477,6 @@ fn drain(
     {
         capture.discontinuity();
     }
-    let mut editions = Vec::new();
     for notice in notices.try_iter() {
         let edition = match notice {
             Notice::Completed(key, value) => HistoricalRevision {
@@ -324,6 +489,14 @@ fn drain(
                 revision,
                 value,
             },
+            Notice::Gap(_, gap) if gap.kind == analytics::GapKind::UnattributedVolume => {
+                if let Some(capture) = capture {
+                    let mut quality = Frame::data(None, Vec::new());
+                    quality.quality_gap = Some(gap);
+                    capture.offer(quality);
+                }
+                continue;
+            }
             Notice::Gap(..) | Notice::Reset(..) => {
                 if let Some(capture) = capture {
                     capture.discontinuity();
@@ -333,15 +506,15 @@ fn drain(
             _ => continue,
         };
         if let Some(capture) = capture {
-            editions.push(edition);
-            if editions.len() == MAX_EDITIONS {
-                capture.offer(Frame::data(trade.take(), std::mem::take(&mut editions)));
+            frame.editions.push(edition);
+            if frame.editions.len() == MAX_EDITIONS {
+                capture.offer(std::mem::replace(&mut frame, Frame::data(None, Vec::new())));
             }
         }
     }
     if let Some(capture) = capture
-        && (trade.is_some() || !editions.is_empty())
+        && (frame.has_observation() || !frame.editions.is_empty())
     {
-        capture.offer(Frame::data(trade, editions));
+        capture.offer(frame);
     }
 }

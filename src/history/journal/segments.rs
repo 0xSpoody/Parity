@@ -416,6 +416,28 @@ impl Spool {
         &self,
         connection: PgConnectOptions,
         options: DrainOptions,
+        emit: impl FnMut(serde_json::Value),
+    ) -> Result<DrainReport> {
+        self.drain_inner(connection, options, None, emit).await
+    }
+
+    pub async fn drain_authorized(
+        &self,
+        connection: PgConnectOptions,
+        options: DrainOptions,
+        service: &crate::history::HistoryService,
+        access: &crate::history::Access,
+        emit: impl FnMut(serde_json::Value),
+    ) -> Result<DrainReport> {
+        self.drain_inner(connection, options, Some((service, access)), emit)
+            .await
+    }
+
+    async fn drain_inner(
+        &self,
+        connection: PgConnectOptions,
+        options: DrainOptions,
+        authorization: Option<(&crate::history::HistoryService, &crate::history::Access)>,
         mut emit: impl FnMut(serde_json::Value),
     ) -> Result<DrainReport> {
         ensure!(
@@ -429,7 +451,7 @@ impl Spool {
         let started = Instant::now();
         let mut mark = self.watermark()?;
         let mut report = DrainReport::default();
-        let mut db = Drainer::new(connection, options);
+        let mut db = Drainer::new(connection, options, authorization);
         if mark.through > 0 {
             let confirmed = db
                 .confirm(self.epoch(), &mut report, &mut emit)
@@ -516,7 +538,7 @@ impl Spool {
                         .iter()
                         .filter(|(position, _)| *position > mark.through)
                     {
-                        mark.trades += u64::from(frame.trade.is_some());
+                        mark.trades += u64::from(frame.is_trade());
                         mark.editions += frame.editions.len() as u64;
                     }
                     mark.through = part.last;
@@ -572,20 +594,32 @@ impl Spool {
     }
 }
 
-struct Drainer {
+struct Drainer<'a> {
     connection: PgConnectOptions,
     history: Option<History>,
     retry: Duration,
     reuse_stage: bool,
+    authorization: Option<(
+        &'a crate::history::HistoryService,
+        &'a crate::history::Access,
+    )>,
 }
 
-impl Drainer {
-    fn new(connection: PgConnectOptions, options: DrainOptions) -> Self {
+impl<'a> Drainer<'a> {
+    fn new(
+        connection: PgConnectOptions,
+        options: DrainOptions,
+        authorization: Option<(
+            &'a crate::history::HistoryService,
+            &'a crate::history::Access,
+        )>,
+    ) -> Self {
         Self {
             connection,
             history: None,
             retry: Duration::from_millis(options.retry_ms),
             reuse_stage: options.reuse_stage,
+            authorization,
         }
     }
 
@@ -673,7 +707,18 @@ impl Drainer {
         batch: &[(i64, Frame)],
         deadline: Instant,
     ) -> Result<(crate::history::Progress, crate::history::BatchProfile)> {
-        let work = async { self.session().await?.persist_profiled(epoch, batch).await };
+        let work = async {
+            let mut entitlement_ns = 0;
+            if let Some((service, access)) = self.authorization {
+                let started = Instant::now();
+                service.admit_batch(access, epoch, batch).await?;
+                entitlement_ns = started.elapsed().as_nanos();
+            }
+            let (progress, mut profile) =
+                self.session().await?.persist_profiled(epoch, batch).await?;
+            profile.entitlement_ns = entitlement_ns;
+            Ok((progress, profile))
+        };
         let left = deadline.saturating_duration_since(Instant::now());
         tokio::time::timeout(left.min(Duration::from_secs(10)), work).await?
     }
@@ -689,6 +734,16 @@ async fn retry(
     let transient = error
         .downcast_ref::<tokio::time::error::Elapsed>()
         .is_some()
+        || error
+            .downcast_ref::<crate::history::HistoryError>()
+            .is_some_and(|e| {
+                matches!(
+                    e,
+                    crate::history::HistoryError::Busy
+                        | crate::history::HistoryError::Deadline
+                        | crate::history::HistoryError::Storage
+                )
+            })
         || error
             .downcast_ref::<sqlx::Error>()
             .is_some_and(|err| match err {
@@ -763,7 +818,7 @@ pub fn stream_capture(
                 data.extend_from_slice(&frame);
                 n += 1;
                 through += 1;
-                trades += u64::from(candidate.trade.is_some());
+                trades += u64::from(candidate.is_trade());
                 let left =
                     Duration::from_millis(options.age_ms).saturating_sub(age_started.elapsed());
                 if n >= options.group_frames || left.is_zero() {
