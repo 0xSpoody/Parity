@@ -107,6 +107,9 @@ enum Command {
         engine: Engine,
         #[arg(long)]
         start: u64,
+        /// Discard the server response through an isolated loopback proxy.
+        #[arg(long)]
+        via_port: Option<u16>,
     },
     /// Reconcile a loaded or restored dataset including its complete revision history.
     Verify {
@@ -324,11 +327,27 @@ async fn main() -> Result<()> {
             let count = conn.scalar(&query).await?.parse::<u64>()?;
             println!("{}", json!({"observation_count":count}));
         }
-        Command::DiscardReceipt { engine, start } => {
+        Command::DiscardReceipt {
+            engine,
+            start,
+            via_port,
+        } => {
             ensure!(start < 99_999_900, "invalid fault fixture bounds");
-            let mut conn = Database::new(engine)?.session().await?;
+            let mut database = Database::new(engine)?;
+            if let Some(port) = via_port {
+                database = database.with_receipt_proxy(port)?;
+            }
+            let mut conn = database.session().await?;
             let batch: Vec<_> = (start..start + 100).map(source).collect();
-            conn.insert(Table::Observations, &batch).await?;
+            let result = conn.insert(Table::Observations, &batch).await;
+            if via_port.is_some() {
+                let Err(error) = result else {
+                    anyhow::bail!("proxy let the write receipt reach the client");
+                };
+                eprintln!("lost database receipt: {error:#}");
+            } else {
+                result?;
+            }
             std::process::exit(75);
         }
         Command::Read {

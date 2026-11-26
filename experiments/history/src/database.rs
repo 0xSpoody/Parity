@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fmt::Write as _,
     time::{Duration, Instant},
 };
@@ -42,6 +43,7 @@ pub struct Database {
     http: Client,
     write: Option<PgConnectOptions>,
     bulk: bool,
+    http_write_url: Cow<'static, str>,
 }
 
 impl Database {
@@ -82,7 +84,31 @@ impl Database {
             http,
             write,
             bulk: std::env::var("PARITY_HISTORY_LAB_BULK").as_deref() == Ok("1"),
+            http_write_url: Cow::Borrowed(match engine {
+                Engine::Clickhouse => "http://127.0.0.1:58123/",
+                Engine::Quest => "http://127.0.0.1:59000/write",
+                Engine::Timescale => "",
+            }),
         })
+    }
+
+    // Use a disposable loopback proxy for exactly one receipt-loss test.
+    pub fn with_receipt_proxy(mut self, port: u16) -> Result<Self> {
+        ensure!(
+            self.bulk && port >= 1024,
+            "invalid bulk receipt-proxy configuration"
+        );
+        match self.engine {
+            Engine::Timescale => self.write = self.write.map(|options| options.port(port)),
+            Engine::Clickhouse => {
+                self.http_write_url =
+                    Cow::Owned(format!("http://127.0.0.1:{port}/?wait_end_of_query=1"));
+            }
+            Engine::Quest => {
+                self.http_write_url = Cow::Owned(format!("http://127.0.0.1:{port}/write"));
+            }
+        }
+        Ok(self)
     }
 
     pub async fn session(&self) -> Result<Session> {
@@ -107,7 +133,7 @@ impl Database {
             Engine::Clickhouse => {
                 let mut request = self
                     .http
-                    .post("http://127.0.0.1:58123/")
+                    .post(self.http_write_url.as_ref())
                     .basic_auth(
                         "parity_history",
                         Some(std::env::var("PARITY_HISTORY_LAB_PASSWORD")?),
@@ -250,7 +276,7 @@ impl Session {
                 let response = self
                     .db
                     .http
-                    .post("http://127.0.0.1:59000/write")
+                    .post(self.db.http_write_url.as_ref())
                     .basic_auth(
                         "parity_history",
                         Some(std::env::var("PARITY_HISTORY_LAB_PASSWORD")?),

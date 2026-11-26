@@ -7,7 +7,7 @@ mkdir -p "$artifacts"
 mode=${PARITY_HISTORY_MODE:-smoke}
 case "$mode" in
     smoke) default_rows=100000; default_candles=14000; max_rows=250000; max_candles=42000; minutes=12; base_gib=8 ;;
-    standard) default_rows=1000000; default_candles=155000; max_rows=2000000; max_candles=200000; minutes=30; base_gib=12 ;;
+    standard) default_rows=1000000; default_candles=155000; max_rows=2000000; max_candles=200000; minutes=30; base_gib=10 ;;
     extended) default_rows=10000000; default_candles=200000; max_rows=10000000; max_candles=200000; minutes=40; base_gib=12 ;;
     *) printf 'Unknown workload mode\n' >&2; exit 2 ;;
 esac
@@ -64,19 +64,29 @@ for engine in clickhouse timescale quest; do
     fi
     export COMPOSE_PROJECT_NAME="parityhistory$(basename "$scratch" | tr '[:upper:]' '[:lower:]')"
     mkdir -p "$artifacts/$engine"
+    compose=(docker compose -f experiments/history/compose.yaml -f experiments/history/compose.ci.yaml --profile "$engine")
+    image=$("${compose[@]}" config --images)
+    remove_image=0
+    if [[ "${GITHUB_ACTIONS:-false}" == true ]] && ! docker image inspect "$image" >/dev/null 2>&1; then
+        remove_image=1
+    fi
+    printf 'Starting %s (%s mode)\n' "$engine" "$mode"
     status=0
     cleanup_failed=0
     timeout --kill-after=45 "$((minutes*60))" bash experiments/history/compare-candidate-linux.sh \
         "$engine" "$mode" "$rows" "$candles" "$bin" "$scratch" \
         > "$scratch/runner.log" 2>&1 || status=$?
     for project in "$COMPOSE_PROJECT_NAME" "$COMPOSE_PROJECT_NAME-restore"; do
-        docker compose -f experiments/history/compose.yaml -f experiments/history/compose.ci.yaml \
-            --profile "$engine" -p "$project" down -v --remove-orphans -t 5 \
+        "${compose[@]}" -p "$project" down -v --remove-orphans -t 5 \
             >> "$scratch/runner.log" 2>&1 || cleanup_failed=1
     done
+    if ((remove_image && !cleanup_failed)) && docker image inspect "$image" >/dev/null 2>&1; then
+        docker image rm "$image" >> "$scratch/runner.log" 2>&1 || cleanup_failed=1
+    fi
     if ((cleanup_failed)); then status=1; fi
     python3 experiments/history/summarize-linux.py --collect "$scratch" "$artifacts/$engine"
     printf '{"engine":"%s","exit_code":%s}\n' "$engine" "$status" > "$artifacts/$engine/status.json"
+    printf 'Finished %s with exit %s\n' "$engine" "$status"
     unset PARITY_HISTORY_LAB_PASSWORD
     if ((status)); then failed=1; fi
     if ((cleanup_failed)); then break; fi

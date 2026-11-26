@@ -1,6 +1,5 @@
 <clickhouse>
     <max_server_memory_usage>2147483648</max_server_memory_usage>
-    <background_pool_size>8</background_pool_size>
     <backups>
         <allowed_path>/var/lib/clickhouse/backups</allowed_path>
     </backups>

@@ -2,11 +2,15 @@
 set -Eeuo pipefail
 engine=$1 mode=$2 rows=$3 candles=$4 bin=$5 out=$6
 compose=(docker compose -f experiments/history/compose.yaml -f experiments/history/compose.ci.yaml --profile "$engine")
-sampler= writer=
+sampler= writer= db_pid=
 cleanup() {
     [[ -z "$writer" ]] || kill "$writer" 2>/dev/null || true
     [[ -z "$sampler" ]] || kill "$sampler" 2>/dev/null || true
     "${compose[@]}" logs --no-color --tail 80 "$engine" > "$out/engine.log" 2>&1 || true
+    if [[ "$engine" == clickhouse && -n "$db_pid" ]]; then
+        docker cp "$db_pid:/var/log/clickhouse-server/clickhouse-server.err.log" \
+            "$out/clickhouse-error.log" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
 trap 'exit 124' TERM
@@ -228,6 +232,15 @@ if [[ "$mode" == extended ]]; then
     writer=
     trial recover-interrupted append "$engine" --start "$rows" --rows 3000 --batch 100 --rate 1000
     rows=$((rows+3000))
+fi
+
+if [[ "$mode" != smoke ]]; then
+    python3 experiments/history/drop-receipt-linux.py "$engine" "$bin" "$rows" \
+        > "$out/wire-receipt.jsonl" 2> "$out/wire-receipt.stderr"
+    visible wire-receipt-visible "$((rows+100))"
+    trial wire-receipt-replay append "$engine" --start "$rows" --rows 200 --batch 100
+    rows=$((rows+200))
+    visible wire-replay-visible "$rows"
 fi
 
 begin=$(date +%s)
