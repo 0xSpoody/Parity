@@ -1,0 +1,13 @@
+# ADR 0007 — Evaluate one replaceable historical store
+
+**Status** Proposed. The storage boundary stands. Engine selection awaits a matched correctness, durability and performance result and project-owner approval.
+
+Keep Instrument Master, permissions, identity mappings and financial transaction ownership in PostgreSQL. Keep historical observations and candle editions in a separately budgeted store. The history consumer accepts batches against stable identity, uses an independent durable retry boundary and acknowledges the actual persistence milestone. PostgreSQL service availability and live gateway scheduling stay independent of historical-store availability. [Storage boundary](../MARKET_DATA_STORAGE.md)
+
+Evaluate one candidate per host at a time, using the same normalized corpus and an independent Rust query oracle. Require exact values, stable identity, immutable same-revision retries, two access modes for candle editions, bounded pagination, source-permission enforcement, and restoration of all acknowledged under-contract facts. Reject any configuration that cannot satisfy those gates. Process restart, power interruption and node loss carry distinct evidence requirements.
+
+ClickHouse's ordered parts and columnar codecs warrant evaluation for high-volume analytical scans. Its recent-duplicate cost includes query-time reconciliation until merges finish. TimescaleDB supplies transactional conflict handling and PostgreSQL bulk I/O, with separate rowstore, columnstore and feature-license checks. QuestDB provides designated timestamps, WAL and first-write deduplication, with separate WAL-visibility and backup checks. Preserve the engine-specific mechanisms behind coarse read and write boundaries.
+
+Use TimescaleDB as the reference configuration for the matched trials. It achieved the higher Windows write rate and passed logical restore. QuestDB delivered generally shorter measured chart reads and passed an old Parquet partition correction. A representative Linux comparison must cover those configurations and ClickHouse under equal caps, matched durability and identical financial semantics. Retain the default of one historical engine after owner approval. Revisit the decision if its sustained cost, rights, recovery or revision workload exceeds the measured envelope. [Phase 3R evidence](../PHASE_3R.md)
+
+A manual private GitHub-hosted round can supply the first matched Linux evidence. The workflow awaits an accessible private remote and smoke verification. Leave all three candidates eligible pending the mandatory gates. [Execution runbook](../PHASE_3R_GH_RUNBOOK.md)

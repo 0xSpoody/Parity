@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+engine=$1 mode=$2 rows=$3 candles=$4 bin=$5 out=$6
+compose=(docker compose -f experiments/history/compose.yaml -f experiments/history/compose.ci.yaml --profile "$engine")
+sampler= writer=
+cleanup() {
+    [[ -z "$writer" ]] || kill "$writer" 2>/dev/null || true
+    [[ -z "$sampler" ]] || kill "$sampler" 2>/dev/null || true
+    "${compose[@]}" logs --no-color --tail 80 "$engine" > "$out/engine.log" 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 124' TERM
+ch() {
+    curl --silent --show-error --fail-with-body --max-time 150 \
+        --user "parity_history:$PARITY_HISTORY_LAB_PASSWORD" --data-binary "$1" http://127.0.0.1:58123/
+}
+quest() {
+    curl --silent --show-error --fail-with-body --max-time 45 -G \
+        --user "parity_history:$PARITY_HISTORY_LAB_PASSWORD" \
+        --data-urlencode "query=$1" http://127.0.0.1:59000/api/v1/sql/execute
+}
+pg() {
+    "${compose[@]}" exec -T -e PGPASSWORD="$PARITY_HISTORY_LAB_PASSWORD" timescale \
+        psql -XAtq -v ON_ERROR_STOP=1 -h 127.0.0.1 -U parity_history -d "$1" -c "$2"
+}
+ready() {
+    for _ in {1..40}; do
+        case "$engine" in
+            clickhouse) if ch 'SELECT 1' >/dev/null 2>&1; then return; fi ;;
+            timescale) if pg postgres 'SELECT 1' >/dev/null 2>&1; then return; fi ;;
+            quest) if quest 'SELECT 1' >/dev/null 2>&1; then return; fi ;;
+        esac
+        sleep 1
+    done
+    printf '%s readiness timed out\n' "$engine" >&2
+    return 1
+}
+trial() {
+    local label=$1
+    shift
+    printf '%q ' "$@" >> "$out/commands.txt"
+    printf '\n' >> "$out/commands.txt"
+    /usr/bin/time -v -o "$out/$label.client.txt" timeout --kill-after=5 720 "$bin" "$@" \
+        > "$out/$label.jsonl" 2> "$out/$label.stderr"
+}
+snapshot() {
+    local label=$1
+    case "$engine" in
+    clickhouse)
+            ch "SELECT table, sum(rows) AS rows, sum(bytes_on_disk) AS bytes, sum(data_uncompressed_bytes) AS uncompressed FROM system.parts WHERE active AND database='parity_history' GROUP BY table FORMAT JSONEachRow" > "$out/parts-$label.jsonl"
+            ;;
+        timescale)
+            pg postgres "SELECT row_to_json(t) FROM (SELECT hypertable_name, hypertable_size(format('%I.%I',hypertable_schema,hypertable_name)::regclass) AS bytes FROM timescaledb_information.hypertables) t" > "$out/parts-$label.jsonl"
+            ;;
+        quest)
+            quest 'SELECT * FROM wal_tables()' > "$out/wal-$label.json"
+            ;;
+    esac
+    "${compose[@]}" exec -T "$engine" sh -c 'du -sk "$1"' sh "$data" > "$out/disk-$label.txt"
+}
+visible() {
+    local label=$1 expected=$2
+    for _ in {1..60}; do
+        if trial "$label" count "$engine" && python3 -c \
+            'import json,sys; sys.exit(json.load(open(sys.argv[1]))["observation_count"] != int(sys.argv[2]))' \
+             "$out/$label.jsonl" "$expected"; then return; fi
+        sleep 1
+    done
+    printf '%s did not reach expected visibility %s\n' "$label" "$expected" >&2
+    return 1
+}
+
+case "$engine" in
+    clickhouse) data=/var/lib/clickhouse; expected_version=26.8.47.5 ;;
+    timescale) data=/var/lib/postgresql; expected_version=2.32.1 ;;
+    quest) data=/var/lib/questdb; expected_version=10.2.0 ;;
+    *) exit 2 ;;
+esac
+"${compose[@]}" config --images > "$out/images.txt"
+"${compose[@]}" up -d "$engine"
+db_pid=$("${compose[@]}" ps -q "$engine")
+docker inspect --format '{"image_id":"{{.Image}}","image_pin":"{{.Config.Image}}","memory_bytes":{{.HostConfig.Memory}},"nano_cpus":{{.HostConfig.NanoCpus}}}' \
+    "$db_pid" > "$out/limits.json"
+docker_root=$(docker info --format '{{.DockerRootDir}}')
+parent=$$
+(
+    while kill -0 "$parent" 2>/dev/null; do
+        docker stats --no-stream --format '{{json .}}' "$db_pid" || true
+        df -PB1 "$docker_root" | awk 'NR == 2 {printf "{\"free_disk_bytes\":%s}\n",$4}'
+        free=$(df -PB1 "$docker_root" | awk 'NR == 2 {print $4}')
+        if ((free < 4*1024**3)); then
+            printf 'Free disk safety floor crossed\n' >&2
+            kill -TERM "$parent"
+            break
+        fi
+        sleep 5
+    done
+) > "$out/resources.jsonl" 2> "$out/resources.stderr" &
+sampler=$!
+ready
+trial init init "$engine"
+case "$engine" in
+    clickhouse)
+        ch 'SELECT version()' > "$out/version.txt"
+            ch "SELECT name,value FROM system.merge_tree_settings WHERE name IN ('fsync_after_insert','fsync_part_directory') FORMAT JSONEachRow" > "$out/durability-defaults.jsonl"
+            ch "SELECT name,create_table_query FROM system.tables WHERE database='parity_history' FORMAT JSONEachRow" > "$out/schema.jsonl"
+        ch 'SYSTEM STOP MERGES parity_history.history_observations' >/dev/null
+        ch 'SYSTEM STOP MERGES parity_history.history_candles' >/dev/null
+        # In full runs permit merges during the load. Suspend them only for
+        # the bounded post-load retry probe, to avoid stressing metadata artificially.
+        if [[ "$mode" != smoke ]]; then
+            ch 'SYSTEM START MERGES parity_history.history_observations' >/dev/null
+            ch 'SYSTEM START MERGES parity_history.history_candles' >/dev/null
+        fi
+        ;;
+    timescale)
+        pg postgres "SELECT extversion FROM pg_extension WHERE extname='timescaledb'" > "$out/version.txt"
+        pg postgres "SHOW synchronous_commit; SHOW fsync; SHOW full_page_writes" > "$out/durability.txt"
+        ;;
+    quest) quest 'SELECT build()' > "$out/version.txt" ;;
+esac
+grep -F "$expected_version" "$out/version.txt" >/dev/null
+
+# Run exact values, replay and both candle access paths before timing reads.
+rate=100000
+batch=1000
+if [[ "$mode" == smoke ]]; then rate=10000; fi
+trial load load "$engine" --observations "$rows" --candles "$candles" --batch "$batch" --rate "$rate"
+trial verify verify "$engine" --observations "$rows" --candles "$candles"
+
+if [[ "$engine" == clickhouse ]]; then
+    ch 'SYSTEM STOP MERGES parity_history.history_observations' >/dev/null
+    trial replay-pre-merge append "$engine" --start 0 --rows 100 --batch 100
+    ch 'SELECT count() FROM parity_history.history_observations' > "$out/physical-count-pre-merge.txt"
+    visible logical-count-pre-merge "$rows"
+    trial reads-pre-merge read "$engine" --shape replay --count 100 --samples 40 --observation-prefix "$rows"
+    ch 'SYSTEM START MERGES parity_history.history_observations' >/dev/null
+    ch 'SYSTEM START MERGES parity_history.history_candles' >/dev/null
+fi
+snapshot before
+
+chart_rows=1000
+if [[ "$mode" == smoke ]]; then chart_rows=100; fi
+trial chart read "$engine" --series 1 --count "$chart_rows" --samples 40
+trial raw-replay read "$engine" --shape replay --count 100 --samples 30 --observation-prefix "$rows"
+
+if [[ "$mode" != smoke ]]; then
+    chart_base="FROM (SELECT ts,id,rev,series,kind,ticks,units,detail,row_number() OVER (PARTITION BY ts,id ORDER BY rev DESC) AS rank FROM history_candles WHERE series=1) AS history_page WHERE rank=1 AND kind=1 ORDER BY ts DESC,id DESC LIMIT 1000"
+    for sample in {1..12}; do
+        case "$engine" in
+            timescale)
+                pg postgres "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) SELECT ts,id,rev,series,kind,ticks,units,detail $chart_base" > "$out/server-chart-$sample.json"
+                ;;
+            quest)
+                curl --silent --show-error --fail --max-time 25 -G \
+                    --user "parity_history:$PARITY_HISTORY_LAB_PASSWORD" --data-urlencode timings=true \
+                    --data-urlencode "query=SELECT ts,id,rev,series,kind,ticks,units,detail $chart_base" \
+                    http://127.0.0.1:59000/api/v1/sql/execute | \
+                    python3 -c 'import json,sys; reply=json.load(sys.stdin); print(json.dumps({"rows":len(reply["dataset"]),"timings":reply["timings"]}))' >> "$out/server-chart.jsonl"
+                ;;
+            clickhouse)
+                query="SELECT ts,id,rev,series,kind,ticks,units,detail $chart_base FORMAT Null"
+                query=$(printf '%s' "$query" | sed 's/FROM history_candles WHERE/FROM parity_history.history_candles FINAL WHERE/')
+                curl --silent --show-error --fail --max-time 25 --user "parity_history:$PARITY_HISTORY_LAB_PASSWORD" \
+                    --header "X-ClickHouse-Query-Id: history-chart-server-$sample" \
+                    --data-binary "$query" http://127.0.0.1:58123/ >/dev/null
+                ;;
+        esac
+    done
+    if [[ "$engine" == clickhouse ]]; then
+        ch 'SYSTEM FLUSH LOGS' >/dev/null
+        ch "SELECT query_id,query_duration_ms,read_rows,read_bytes,result_rows,memory_usage FROM system.query_log WHERE type='QueryFinish' AND startsWith(query_id,'history-chart-server-') ORDER BY query_id FORMAT JSONEachRow" > "$out/server-chart.jsonl"
+    fi
+    for shape in trades quotes depth index open-interest session-volume; do
+        trial "raw-$shape" read "$engine" --shape "$shape" --count 100 --samples 50 --observation-prefix "$rows"
+    done
+    for count in 100 500 1000 5000 10000 100000; do
+        lane=1
+        samples=50
+        if ((count>1000 && candles>42000)); then lane=14; fi
+        if ((count>=10000)); then samples=5; fi
+        trial "chart-$count" read "$engine" --series "$lane" --count "$count" --samples "$samples"
+    done
+    trial chart-repeat read "$engine" --series 1 --count 1000 --samples 200
+    addition=20000
+    readers=5
+    if [[ "$mode" == extended ]]; then addition=100000; readers=10; fi
+    trial writer append "$engine" --start "$rows" --rows "$addition" --batch 1000 --rate 10000 &
+    writer=$!
+    trial concurrent-chart read "$engine" --series 1 --count 1000 --samples 200 --readers "$readers"
+    wait "$writer"
+    writer=
+    rows=$((rows+addition))
+    visible concurrent-visible "$rows"
+    trial burst append "$engine" --start "$rows" --rows 125000 --batch 1000 --rate 500000
+    rows=$((rows+125000))
+    visible burst-visible "$rows"
+    if [[ "$mode" == extended ]]; then
+        for profile in '100 10000' '1000 50000' '5000 100000' '10000 250000'; do
+            read -r profile_batch profile_rate <<< "$profile"
+            trial "ingest-$profile_batch-$profile_rate" append "$engine" --start "$rows" --rows 100000 \
+                --batch "$profile_batch" --rate "$profile_rate"
+            rows=$((rows+100000))
+            visible "visible-$profile_batch-$profile_rate" "$rows"
+        done
+        for population in 1 10 50 100; do
+            trial "chart-readers-$population" read "$engine" --series 1 --count 1000 --samples 30 --readers "$population"
+        done
+    fi
+fi
+
+# Create a deliberate ambiguous at-least-once application receipt. The server
+# actually accepted this batch. The client exits before recording a receipt.
+status=0
+trial discard-receipt discard-receipt "$engine" --start "$rows" || status=$?
+[[ "$status" == 75 ]]
+visible ambiguous-visible "$((rows+100))"
+trial uncertain-replay append "$engine" --start "$rows" --rows 200 --batch 100
+rows=$((rows+200))
+visible replay-visible "$rows"
+if [[ "$mode" == extended ]]; then
+    trial interrupted append "$engine" --start "$rows" --rows 3000 --batch 100 --rate 1000 --checkpoint-every 100 &
+    writer=$!
+    sleep 1
+    # Signal the isolated append process, including the timeout subtree.
+    pkill -TERM -P "$writer" timeout || true
+    wait "$writer" || true
+    writer=
+    trial recover-interrupted append "$engine" --start "$rows" --rows 3000 --batch 100 --rate 1000
+    rows=$((rows+3000))
+fi
+
+begin=$(date +%s)
+"${compose[@]}" kill -s SIGKILL "$engine"
+"${compose[@]}" up -d "$engine"
+ready
+visible restart-visible "$rows"
+trial recovery verify "$engine" --observations "$rows" --candles "$candles"
+printf '{"stage":"process_recovery","seconds":%d,"verified_rows":%d}\n' "$(( $(date +%s)-begin ))" "$rows" \
+    > "$out/recovery-summary.json"
+snapshot after
+if [[ "$mode" == smoke ]]; then exit 0; fi
+backup_start=$(date +%s)
+case "$engine" in
+    clickhouse)
+        archive=/var/lib/clickhouse/backups/history.zip
+        ch "BACKUP DATABASE parity_history TO File('$archive')" > "$out/backup.txt"
+        bytes=$("${compose[@]}" exec -T "$engine" stat -c %s "$archive")
+        ;;
+    timescale)
+        "${compose[@]}" exec -T -e PGPASSWORD="$PARITY_HISTORY_LAB_PASSWORD" timescale \
+            pg_dump -Fc -h 127.0.0.1 -U parity_history -d postgres > "$out/history.pgdump"
+        bytes=$(stat -c %s "$out/history.pgdump")
+        ;;
+    quest)
+        quest 'CHECKPOINT CREATE' > "$out/backup.txt"
+        quest 'SELECT * FROM checkpoint_status()' >> "$out/backup.txt"
+        saved=0
+        "${compose[@]}" exec -T quest tar --sparse -C "$data" -cf - . > "$out/history.tar" || saved=$?
+        quest 'CHECKPOINT RELEASE' >> "$out/backup.txt"
+        ((saved==0))
+        bytes=$(stat -c %s "$out/history.tar")
+        ;;
+esac
+printf '{"stage":"backup","seconds":%d,"bytes":%d}\n' "$(( $(date +%s)-backup_start ))" "$bytes" > "$out/backup-summary.json"
+
+restore_start=$(date +%s)
+case "$engine" in
+    clickhouse)
+        ch "RESTORE DATABASE parity_history AS parity_history_restore FROM File('$archive')" > "$out/restore.txt"
+        export PARITY_HISTORY_LAB_RESTORED=1
+        ;;
+    timescale)
+        pg postgres "CREATE DATABASE parity_history_restore"
+        pg parity_history_restore "CREATE EXTENSION timescaledb; SELECT timescaledb_pre_restore()"
+        "${compose[@]}" exec -T -e PGPASSWORD="$PARITY_HISTORY_LAB_PASSWORD" timescale \
+            pg_restore --exit-on-error -h 127.0.0.1 -U parity_history -d parity_history_restore < "$out/history.pgdump"
+        pg parity_history_restore "SELECT timescaledb_post_restore()"
+        export PARITY_HISTORY_LAB_RESTORED=1
+        ;;
+    quest)
+        "${compose[@]}" logs --no-color --tail 80 quest > "$out/primary-engine.log" 2>&1
+        "${compose[@]}" stop quest
+        export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-restore"
+        "${compose[@]}" run --rm --no-deps --user root --entrypoint sh quest \
+            -c 'tar -C /var/lib/questdb -xpf - && touch /var/lib/questdb/_restore' < "$out/history.tar"
+        "${compose[@]}" up -d quest
+        ready
+        ;;
+esac
+visible restore-visible "$rows"
+trial restored verify "$engine" --observations "$rows" --candles "$candles"
+printf '{"stage":"restore","seconds":%d,"verified_rows":%d}\n' \
+    "$(( $(date +%s)-restore_start ))" "$rows" > "$out/restore-summary.json"
+
+if [[ "$mode" != extended ]]; then exit 0; fi
+case "$engine" in
+    clickhouse)
+        ch 'OPTIMIZE TABLE parity_history_restore.history_candles PARTITION 200501 FINAL'
+        ch "SELECT sum(rows),sum(bytes_on_disk),sum(data_uncompressed_bytes) FROM system.parts WHERE active AND database='parity_history_restore' AND table='history_candles' AND partition='200501'" > "$out/compressed-partition.txt"
+        ;;
+    timescale)
+        chunk=$(pg parity_history_restore 'SELECT tableoid::regclass::text FROM history_candles WHERE id=15 AND rev=1')
+        [[ "$chunk" =~ ^_timescaledb_internal\._hyper_[0-9]+_[0-9]+_chunk$ ]]
+        pg parity_history_restore "ALTER TABLE history_candles SET (timescaledb.enable_columnstore=true,timescaledb.segmentby='series',timescaledb.orderby='ts DESC,id DESC,rev DESC')"
+        pg parity_history_restore "CALL convert_to_columnstore('$chunk')"
+        pg parity_history_restore "SELECT * FROM chunk_compression_stats('history_candles') WHERE chunk_name=split_part('$chunk','.',2)" > "$out/compressed-partition.txt"
+        ;;
+    quest)
+        quest "ALTER TABLE history_candles CONVERT PARTITION TO PARQUET LIST '2005-01'"
+        for _ in {1..40}; do
+            quest "SELECT isParquet,diskSize FROM table_partitions('history_candles') WHERE name='2005-01'" > "$out/compressed-partition.json"
+            if python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["dataset"]; sys.exit(not (len(d)==1 and d[0][0] is True))' \
+                "$out/compressed-partition.json"; then break; fi
+            sleep 1
+        done
+        python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["dataset"][0][0] is True' "$out/compressed-partition.json"
+        ;;
+esac
+trial compressed-verify verify "$engine" --observations "$rows" --candles "$candles"
+trial compressed-correction amend-probe "$engine"

@@ -1,0 +1,61 @@
+name: parity-history-eval
+
+services:
+  clickhouse:
+    profiles: [clickhouse]
+    platform: linux/amd64
+    image: clickhouse/clickhouse-server:26.8.47.5@sha256:be098b6dafd25e479c31ec6f42c3201f8f17de428f93ef9bdd83568d16ee0d17
+    environment:
+      CLICKHOUSE_DB: parity_history
+      CLICKHOUSE_USER: parity_history
+      CLICKHOUSE_PASSWORD: ${PARITY_HISTORY_LAB_PASSWORD:?set a disposable test password}
+    ports: ["127.0.0.1:58123:8123"]
+    volumes:
+      - "${PARITY_HISTORY_LAB_DISK:?set a budgeted test disk}/clickhouse:/var/lib/clickhouse"
+      - "./clickhouse.xml:/etc/clickhouse-server/config.d/parity-history.xml:ro"
+    cpus: 4
+    mem_limit: 4g
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+
+  timescale:
+    profiles: [timescale]
+    platform: linux/amd64
+    image: timescale/timescaledb:2.32.1-pg18@sha256:72838eb4cca0cad96ce524f012661c11a3ccf3749187f9c8d2f13ff37708d629
+    environment:
+      POSTGRES_USER: parity_history
+      POSTGRES_PASSWORD: ${PARITY_HISTORY_LAB_PASSWORD:?set a disposable test password}
+      POSTGRES_DB: postgres
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+      TIMESCALEDB_TELEMETRY: "off"
+    command: ["postgres", "-c", "shared_preload_libraries=timescaledb", "-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on", "-c", "shared_buffers=256MB", "-c", "max_connections=120"]
+    ports: ["127.0.0.1:55430:5432"]
+    volumes:
+      - "${PARITY_HISTORY_LAB_DISK}/timescale:/var/lib/postgresql"
+    cpus: 4
+    mem_limit: 4g
+
+  quest:
+    profiles: [quest]
+    platform: linux/amd64
+    image: questdb/questdb:10.2.0@sha256:76c078a0bbcd7c31c679cb7b4cd65e62647505c8bb56ec7aa8d6c87ca84ff193
+    environment:
+      QDB_TELEMETRY_ENABLED: "false"
+      QDB_HTTP_MIN_ENABLED: "false"
+      QDB_PG_USER: parity_history
+      QDB_PG_PASSWORD: ${PARITY_HISTORY_LAB_PASSWORD:?set a disposable test password}
+      QDB_HTTP_USER: parity_history
+      QDB_HTTP_PASSWORD: ${PARITY_HISTORY_LAB_PASSWORD:?set a disposable test password}
+      QDB_LINE_TCP_ENABLED: "false"
+      QDB_LINE_UDP_ENABLED: "false"
+      QDB_LINE_AUTO_CREATE_NEW_TABLES: "false"
+      QDB_LINE_AUTO_CREATE_NEW_COLUMNS: "false"
+      QDB_SHARED_WORKER_COUNT: 4
+      QDB_CAIRO_COMMIT_MODE: adaptive
+      QDB_CAIRO_ADAPTIVE_COMMIT_GROUP_WINDOW: "0"
+      JAVA_OPTS: "-Xmx1g -XX:ActiveProcessorCount=4"
+    ports: ["127.0.0.1:59000:9000", "127.0.0.1:58812:8812"]
+    volumes:
+      - "${PARITY_HISTORY_LAB_DISK}/quest:/var/lib/questdb"
+    cpus: 4
+    mem_limit: 4g

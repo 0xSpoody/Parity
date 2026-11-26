@@ -1,0 +1,11 @@
+isin,symbol,series,line_key,issuer_key,legal_name,share_form,share_class,paid_status
+XS0000000009,000ABC,EQ,line-a,000ISSUER,"Synthetic, Incorporated",ordinary,A,fully_paid
+XS0000000009,000ABC,BE,line-b,000ISSUER,"Synthetic, Incorporated",ordinary,A,fully_paid
+XS0000000009,RENAMED,EQ,line-a,000ISSUER,"Synthetic, Incorporated",ordinary,A,fully_paid
+XS0000000009,FINAL,EQ,line-a,000ISSUER,"Synthetic, Incorporated",ordinary,A,fully_paid
+XS0000000009,000022,A,line-bse,000ISSUER,"Synthetic, Incorporated",ordinary,A,fully_paid
+XS0000000017,SMEFIX,SM,sme-a,000LOCAL,Synthetic SME,ordinary,A,fully_paid
+XS0000000025,FIXPREF,P1,pref-a,000ISSUER,"Synthetic, Incorporated",preference,B,fully_paid
+XS0000000033,FIXPAID,E1,part-a,000ISSUER,"Synthetic, Incorporated",ordinary,A,partly_paid
+XS0000000108,FINAL,EQ,other-a,000OTHER,Synthetic Other,ordinary,A,fully_paid
+XS0000000116,000LATER,EQ,line-later,000LOCAL,Synthetic SME,ordinary,B,fully_paid

@@ -1,0 +1,177 @@
+syntax = "proto3";
+package parity.gateway.v1;
+option java_outer_classname = "GatewayWire";
+
+message Stamp {
+  // UTC seconds and nanoseconds. Trading dates travel in separate fields.
+  int64 seconds = 1;
+  uint32 nanos = 2;
+}
+
+message Wide {
+  // Two's-complement high limb and unsigned low limb.
+  sfixed64 high = 1;
+  fixed64 low = 2;
+}
+
+message Level {
+  sint64 price = 1;
+  sint64 quantity = 2;
+}
+
+message Change {
+  bool ask = 1;
+  Level level = 2;
+}
+
+message Selector {
+  bytes instrument = 1;
+  bytes listing = 2;
+  bytes provider = 3;
+  bytes dataset = 4;
+  uint32 stream = 5;
+  // 1 quote, 2 depth, 3 statistics, 4 candles, 5 trades.
+  uint32 field = 6;
+  // Zero for non-candles. 1-15 enumerate Timeframe::STANDARD in order.
+  uint32 timeframe = 7;
+}
+
+message Command {
+  uint32 version = 1;
+  // Initial revision is 1. Each accepted replacement increments by one.
+  uint64 revision = 2;
+  repeated Selector selectors = 3;
+}
+
+message Dictionary {
+  uint32 key = 1;
+  Selector selector = 2;
+  uint32 price_scale = 3;
+  uint32 quantity_scale = 4;
+  sint64 tick = 5;
+  sint64 step = 6;
+  Series series = 7;
+}
+
+message Series {
+  uint32 method = 1;
+  bytes calendar = 2;
+  uint32 calendar_revision = 3;
+  uint32 session_kind = 4;
+  bytes specification = 5;
+}
+
+message Quote {
+  optional sint64 last = 1;
+  Level bid = 2;
+  Level ask = 3;
+  optional sint64 volume = 4;
+  optional sint64 open_interest = 5;
+  uint32 freshness = 6;
+  bool last_fresh = 7;
+  bool best_fresh = 8;
+  bool book_synchronized = 9;
+  optional sint32 trading_day = 10;
+  optional uint32 session = 11;
+  optional uint32 status = 12;
+  Stamp exchange = 13;
+  Stamp provider = 14;
+  Stamp received = 15;
+}
+
+message Statistics {
+  optional sint64 open = 1;
+  optional sint64 high = 2;
+  optional sint64 low = 3;
+  optional sint64 previous_close = 4;
+  optional sint64 volume = 5;
+  optional sint64 open_interest = 6;
+  Wide change = 7;
+  optional sint64 ratio_denominator = 8;
+  bool fresh = 9;
+  Stamp received = 10;
+}
+
+message Book {
+  // 0 ordered changes, 1 full image, 2-65 top 1-64 image.
+  uint32 mode = 1;
+  repeated Level bids = 2;
+  repeated Level asks = 3;
+  repeated Change changes = 4;
+}
+
+message Candlestick {
+  Stamp start = 1;
+  Stamp end = 2;
+  sint32 trading_day = 3;
+  optional uint32 session = 4;
+  bool clipped = 5;
+  bool calendar_complete = 6;
+  sint64 open = 7;
+  sint64 high = 8;
+  sint64 low = 9;
+  sint64 close = 10;
+  Wide volume = 11;
+  bool volume_complete = 12;
+  uint64 observations = 13;
+  optional uint64 trades = 14;
+  uint32 phase = 15;
+  uint32 quality = 16;
+  uint64 revision = 17;
+}
+
+message Revision {
+  Stamp start = 1;
+  uint64 revision = 2;
+  Candlestick candle = 3;
+}
+
+message Trade {
+  sint64 price = 1;
+  sint64 quantity = 2;
+  optional uint64 source_sequence = 3;
+  Stamp exchange = 4;
+  Stamp provider = 5;
+  Stamp received = 6;
+  sint32 trading_day = 7;
+}
+
+message Status {
+  uint32 code = 1;
+  Stamp from = 2;
+  Stamp until = 3;
+  uint32 detail = 4;
+}
+
+message Record {
+  uint32 key = 1;
+  oneof data {
+    Quote quote = 10;
+    Statistics statistics = 11;
+    Book book = 12;
+    Candlestick active = 13;
+    Candlestick completed = 14;
+    Revision correction = 15;
+    Trade trade = 16;
+    Status status = 17;
+  }
+}
+
+message Envelope {
+  uint32 version = 1;
+  bytes instance = 2;
+  bytes connection = 3;
+  bytes catalog_generation = 4;
+  int64 catalog_version = 5;
+  uint64 revision = 6;
+  uint64 sequence = 7;
+  // 1 dictionary and snapshot, 2 updates, 3 terminal resync, 4 command error.
+  uint32 kind = 8;
+  uint64 watermark = 9;
+  repeated Dictionary dictionary = 10;
+  // Each field contains a serialized Record. Sharing ends at this envelope.
+  repeated bytes records = 11;
+  uint32 reason = 12;
+  // Current-state recovery does not supply historical event coverage.
+  bool history_complete = 13;
+}

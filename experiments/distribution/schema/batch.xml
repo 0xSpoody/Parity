@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe" package="parity.eval.sbe"
+                   id="210" version="0" semanticVersion="0.1" byteOrder="littleEndian">
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <composite name="groupSizeEncoding">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16" maxValue="512"/>
+        </composite>
+        <type name="U64" primitiveType="uint64"/>
+        <type name="I64" primitiveType="int64"/>
+        <type name="I64x4" primitiveType="int64" length="4"/>
+        <type name="U32" primitiveType="uint32"/>
+        <type name="U16" primitiveType="uint16"/>
+        <type name="U8" primitiveType="uint8"/>
+    </types>
+    <sbe:message name="Batch" id="1">
+        <field name="catalog" id="1" type="U64"/>
+        <field name="session" id="2" type="U64"/>
+        <field name="sequence" id="3" type="U64"/>
+        <group name="records" id="4" dimensionType="groupSizeEncoding">
+            <field name="kind" id="5" type="U8"/>
+            <field name="priceScale" id="6" type="U8"/>
+            <field name="quantityScale" id="7" type="U8"/>
+            <field name="presence" id="8" type="U8"/>
+            <field name="quality" id="9" type="U16"/>
+            <field name="period" id="10" type="U16"/>
+            <field name="instrument" id="11" type="U32"/>
+            <field name="timestamp" id="12" type="I64"/>
+            <field name="revision" id="13" type="U64"/>
+            <field name="prices" id="14" type="I64x4"/>
+            <field name="quantityHigh" id="15" type="I64"/>
+            <field name="quantityLow" id="16" type="U64"/>
+            <field name="evidenceHigh" id="17" type="U64"/>
+            <field name="evidenceLow" id="18" type="U64"/>
+            <field name="extent" id="19" type="I64"/>
+            <field name="observations" id="20" type="U32"/>
+            <field name="trades" id="21" type="U32"/>
+        </group>
+    </sbe:message>
+</sbe:messageSchema>

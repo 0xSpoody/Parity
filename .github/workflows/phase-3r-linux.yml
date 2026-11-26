@@ -1,0 +1,59 @@
+name: Phase 3R matched Linux databases
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Start with smoke. Advance after reviewing its evidence.'
+        type: choice
+        options: [smoke, standard, extended]
+        default: smoke
+        required: true
+      observations:
+        description: 'Optional synthetic observation count. Zero uses the mode default.'
+        type: number
+        default: 0
+      candles:
+        description: 'Optional synthetic candle count. Zero uses the mode default.'
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase-3r-linux
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Run sequential database evaluation
+        env:
+          PARITY_HISTORY_MODE: ${{ inputs.mode }}
+          PARITY_HISTORY_OBSERVATIONS: ${{ inputs.observations }}
+          PARITY_HISTORY_CANDLES: ${{ inputs.candles }}
+        run: |
+          bash experiments/history/run-matched-linux.sh
+      - name: Summarize available evidence
+        if: always()
+        run: |
+          python3 experiments/history/summarize-linux.py target/phase-3r-gh/evidence
+      - name: Archive sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-phase-3r-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/phase-3r-gh/evidence/
+          retention-days: 7
+          if-no-files-found: error

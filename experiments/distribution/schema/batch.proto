@@ -1,0 +1,31 @@
+syntax = "proto3";
+package parity.eval.proto;
+option java_outer_classname = "Wire";
+
+message Batch {
+  uint64 catalog = 1;
+  uint64 session = 2;
+  uint64 sequence = 3;
+  repeated Record records = 4;
+  uint32 version = 5;
+}
+
+message Record {
+  uint32 kind = 1;
+  uint32 price_scale = 2;
+  uint32 quantity_scale = 3;
+  uint32 presence = 4;
+  uint32 quality = 5;
+  uint32 period = 6;
+  uint32 instrument = 7;
+  sint64 timestamp = 8;
+  uint64 revision = 9;
+  repeated sint64 prices = 10 [packed = true];
+  sint64 quantity_high = 11;
+  uint64 quantity_low = 12;
+  fixed64 evidence_high = 13;
+  fixed64 evidence_low = 14;
+  sint64 extent = 15;
+  uint32 observations = 16;
+  uint32 trades = 17;
+}

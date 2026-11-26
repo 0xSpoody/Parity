@@ -1,0 +1,271 @@
+# Phase 3R historical market-data storage evaluation
+
+The evaluation is isolated from the Parity data path and from its authoritative PostgreSQL service. Synthetic data is used throughout. Engine selection requires a matched run and owner approval. [Storage boundary](MARKET_DATA_STORAGE.md) [Evaluation policy](decisions/0004-evidence-based-technology-evaluation.md)
+
+## GitHub Actions checkpoint
+
+The matched Linux workflow is staged for a standard hosted Ubuntu 24.04 runner and a manual dispatch. Existing Windows measurements remain in [Native results](#native-results). The workflow runs all three engines sequentially under 1.5 CPUs and 3 GiB per container, using independent Docker volumes, loopback ports, pinned linux/amd64 images and one synthetic corpus. It preserves partial evidence and checksums. A hosted round is comparative development evidence. Dedicated production hardware, source permissions, Android and multi-hour gateway validation remain separate. [Execution and upload runbook](PHASE_3R_GH_RUNBOOK.md)
+
+| Work | Disposition |
+| --- | --- |
+| Recover interrupted work | Verified the existing manual workflow, added Compose overlay, coordinator, per-engine runner, artifact collector, upload scanner and upload manifest. The earlier dedicated Linux launcher also had a stray argument before output redirection, which was removed. |
+| Git review | Unborn main, empty index, configured remote points to the requested HTTPS repository. A local Codex capture tree is preserved. No commit or upload happened. The authenticated API and noninteractive Git both denied access to the remote. |
+| Reproducibility | Rust 1.99.1, vendor Linux images verified by manifest, manual inputs bounded by mode, all raw outputs collected separately from database volumes. |
+| Adapter verification | Local QuestDB HTTP line protocol and TimescaleDB reused-stage COPY both matched the Windows smoke oracle, including full signed coefficients, missing fields and complete revisions. ClickHouse RowBinary has a local encoding test and awaits engine verification. |
+| Matched engine run | Blocked on verified GitHub access and hosted smoke dispatch. There is no run ID, Linux dataset evidence or final database ranking. |
+
+The hosted workflow uses Timescale COPY with a session-local staging table, QuestDB HTTP line protocol with predeclared exact decimal columns, and ClickHouse RowBinary with exact sign extension. The previous Windows trials used per-transaction staging, QuestDB PG-wire SQL and no ClickHouse server. These transport and batching changes are experimental and require a fresh matched host round. The Rust runner reports generation, serialization, dispatch-to-acknowledgement, scheduled latency, complete visibility and replay or restart separately. Windows continued to use its original comparison configuration. ClickHouse physical and logical counts before merges, Linux backup and restore, warm chart probes, concurrency and additional batch sizes are staged for hosted execution.
+
+| Hosted/Linux selection gate | ClickHouse | TimescaleDB | QuestDB |
+| --- | --- | --- | --- |
+| Exact prices, quantities, timestamps and revision oracle | Pending smoke | Pending smoke | Pending smoke |
+| Durable restart, replay and Linux restore | Pending | Pending | Pending |
+| Sustained 100K/s and scheduled 500K/s burst | Unmeasured | Unmeasured | Unmeasured |
+| Warm 1,000-candle reads and concurrent tails | Unmeasured | Unmeasured | Unmeasured |
+| Final selection | Deferred | Windows reference baseline | Deferred |
+
+Release provenance was verified for checkout v7.0.1 and upload-artifact v7.0.2 using their official tags and signed commit metadata. The pinned setup uses read-only contents permissions, explicit resource caps, a private/main guard, a job timeout, bounded retention and ephemeral credentials. Actionlint 1.7.12, Git Bash syntax and the merged Docker Compose configuration passed local checks. A separate test verified artifact redaction, exclusion of database archives and mismatch detection.
+
+The full local upload scan found 218 eligible paths with zero credential or unexpected-binary indicators. The ignored inventory contained all 50 original source files, generated databases and benchmark outputs, and test credential material. It included 9,874 small text files that were scanned without emitting matched values. Existing Git blobs were inspected for indicators and the local capture refs stay outside the intended upload. The reviewed manifest and exact push and dispatch commands are in the runbook. The index remains empty. [Reviewed upload paths](INITIAL_UPLOAD_FILES.txt) [GitHub runbook](PHASE_3R_GH_RUNBOOK.md)
+
+All 74 baseline Rust tests and four history tests passed locally. Formatting, Clippy with warnings denied, debug and release builds, 167 isolated PostgreSQL checks, catalog backup and restore, Java Protobuf round trip and representative Phase 2A, Phase 2C and Phase 2E workloads passed. The new TimescaleDB and QuestDB bulk smoke fixtures each passed the discarded-receipt replay with 2,248 observations and all 3,200 candle records. It exercises application receipt loss after a successful database response. The separate network-level ambiguity gate remains open. All 64 preserved files matched the Phase 3R checkpoint, with 36 independently documented older hashes also matching.
+
+Local evidence is under the ignored `target/phase-3r-gh/` directory. It includes the full audit and exclusions, isolated staging preview, verified image digests, regression logs and adapter oracle output. After verified access to the private remote, the next action is a reviewed main push and one smoke dispatch. A Linux result with mismatched or missing financial output remains ineligible for an engine recommendation.
+
+## Resumption checklist
+
+- [x] Inspect the environment, published releases, editions, licenses and candidate packages.
+- [x] Start isolated native TimescaleDB 2.32.1 and QuestDB 10.2.0 and verify their reported versions.
+- [x] Pin the three official Linux images and stage the shared resource configuration.
+- [x] Re-run all 167 labeled PostgreSQL checks against a fresh cluster and the root Cargo verification.
+- [x] Compare the base million-row native fixtures against the same exact row, revision and query oracle.
+- [x] Record process-loss recovery, TimescaleDB logical restoration and QuestDB stopped-copy restoration.
+- [x] Verify interrupted-writer replay on both native smoke fixtures.
+- [x] Verify an old-partition correction before and after native conversion.
+- [x] Verify partition retention and the scheduled 500,000/s burst locally on both Windows candidates.
+- [x] Stage the private manual GitHub workflow, local audit, manifest and reproduction instructions.
+- [ ] Verify a network fault that leaves a commit visible without a corresponding acknowledgement.
+- [ ] Execute all three candidates on one Linux filesystem and verify the fair decision matrix.
+- [ ] Obtain approval of the initial historical engine before final storage implementation.
+
+Raw evidence goes in `target/phase-3r/`. Candidate startup logs, failed package attempts, native data directories, database workload JSONL and oracle checks have separate names. Tests use new labels and never recycle prior data directories.
+
+## Execution environment
+
+Windows 11 Home build 26300, AMD Ryzen 7 8845HS with 8 cores and 16 logical processors, 15.31 GiB installed RAM, and NTFS with 4 KiB allocation units and 101.07 GiB free at inspection. The existing PostgreSQL service listens on loopback port 5432. Evaluation uses 55430, 58812, 59000 and 58123 on loopback. Docker and Podman were absent. WSL inventory failed to finish within five seconds and no usable Linux distribution was established. Ubuntu or another supported x86-64 Linux host with Docker Engine and Compose v2 is required for the matched comparison. [ClickHouse platform support](https://clickhouse.com/support/platforms)
+
+| Candidate | Selected Linux image with amd64 manifest digest | Native evidence and edition |
+| --- | --- | --- |
+| ClickHouse | `clickhouse/clickhouse-server:26.8.47.5@sha256:be098b6dafd25e479c31ec6f42c3201f8f17de428f93ef9bdd83568d16ee0d17` | Supported LTS, Apache 2.0 server. Stable 26.11.2.4 is a newer release line. Windows host has no supported native server. [LTS release](https://github.com/ClickHouse/ClickHouse/releases/tag/v26.8.47.5-lts) [License](https://github.com/ClickHouse/ClickHouse/blob/v26.8.47.5-lts/LICENSE) |
+| TimescaleDB | `timescale/timescaledb:2.32.1-pg18@sha256:72838eb4cca0cad96ce524f012661c11a3ccf3749187f9c8d2f13ff37708d629` | Native 2.32.1 Community on private PostgreSQL 18.7. The Apache portion and Timescale License portion have different rights. [Release](https://github.com/timescale/timescaledb/releases/tag/2.32.1) [License terms](https://github.com/timescale/timescaledb/blob/2.32.1/LICENSE) |
+| QuestDB | `questdb/questdb:10.2.0@sha256:76c078a0bbcd7c31c679cb7b4cd65e62647505c8bb56ec7aa8d6c87ca84ff193` | Native Apache 2.0 OSS Java process, using the official no-JRE jar and local JBR 25.0.4. [Release](https://github.com/questdb/questdb/releases/tag/10.2.0) [License](https://github.com/questdb/questdb/blob/10.2.0/LICENSE.txt) |
+
+Native setup used vendor packages staged under the ignored target directory. QuestDB's packaged service launcher returned access denied and the official jar started without a service. TimescaleDB's loader could not run with the copied PostgreSQL 18.6 Windows binaries. Its release-matched PostgreSQL 18.7 copy started and loaded 2.32.1. The existing PostgreSQL service and directories were left alone.
+
+| Native package | SHA-256 |
+| --- | --- |
+| QuestDB 10.2.0 Windows package, unused for execution | 22bb3cbb78b9700dd942fb0f0f989c9708092f49a8c52f23068dbc29b2374d72 |
+| QuestDB 10.2.0 no-JRE package | 04998781fbdf3fb96f1112e3fbe8fd22843f490bca46ab6ce2b351c482235498 |
+| TimescaleDB 2.32.1 PostgreSQL 18 Windows extension | fd0387a77c11080b865e2f584287604ae6ef34c5698721e1202cf0c3d0a0a49c |
+| EDB PostgreSQL 18.7-2 portable Windows binaries, locally computed | 74f3740a2e7844118857f297c2067d226f8f2b0652de96022ce54bb27cd60a79 |
+
+The QuestDB and TimescaleDB digests match GitHub release-asset metadata. EDB provides the Windows binaries separately from its service installer. The Compose file pins linux/amd64 manifests. [EDB binaries](https://www.enterprisedb.com/download-postgresql-binaries)
+
+## Financial contract and dataset
+
+Store observation evidence and candle revisions separately. A genuine trade comes from an appropriate source contract. Last-price and cumulative-volume snapshots, book bases and deltas, index values, open interest, session statistics and gaps are distinct observation classes. Keep source timestamps when available. The Rust corpus exercises eight synthetic asset groups, 4,096 instrument mappings, two candle methodologies, deterministic hot instruments, variable depth, dated specification contexts and absent fields. Two trades can share identical prices, quantities and timestamps. Every fixture observation has a distinct and stable replay identity. The production equivalent keys on source-native identity within its documented scope, or on durable capture identity plus record ordinal and generation when the provider supplies no reliable identifier.
+
+The tables store integer fixture series and event IDs, a UTC microsecond partition timestamp, a revision, an event kind, nullable exact price and quantity coefficients and a canonical lineage payload. The lineage carries permanent instrument and listing UUIDs, source and provider, specification, original optional timestamps, full reception nanoseconds, scales, evidence quality and class-specific fields. Signed price coefficients use decimal precision 20 at scale zero and quantities use precision 39 at scale zero. These cover the signed 64-bit and 128-bit extrema respectively. Per-record scales determine units. Keep aggregate quantities separate from a cumulative provider reading and preserve volume completeness separately from a proven zero. Production requires a separate overflow policy across records and dates. The lab uses synthetic UTC sessions with explicit dates and has no default currency.
+
+Candle identity uses the Phase 2C series scope, timeframe and interval start with calendar, session and specification context. The fixture produces 1m, 5m, 15m, 1h, daily, weekly and monthly lanes with synthetic weekday intraday sessions and aligned longer periods. Revision 3 can arrive before revision 2. Each revision is stored separately. Queries choose the highest revision first and then apply tombstones. Audit reads include all versions and their recorded times. Use bounded chart ranges and a cursor with exclusive interval start and stable identity. A snapshot edition or documented version watermark keeps pages consistent across corrections. Return gaps and source quality while preserving financial highs, lows and cumulative changes. [Phase 2C contract](PHASE_2C.md#engine-and-data-contract)
+
+The smoke loads 2,048 observations, 2,800 candles and 400 revision rows. It submits two concurrent 128-observation subsets and replays two existing candle versions. The larger fixture offers one million observations, 155,000 candles and 22,144 correction rows. The first and last observation windows swap arrival order. A separate writer appends a contiguous prefix during chart reads. The verifier checks counts, exact rows, an independent trade-quantity sum and candle pages across lanes. Performance runs report actual rows delivered. The monthly lane deliberately stretches across centuries at this scale. That stresses partition metadata and distorts comparisons with a typical ten- to twenty-year live history. Add a fixture with the same monthly row count spread across more instruments and fewer partitions before placing an operating bound on chart planning cost.
+
+Timescale uses time hypertables, a composite series/time index and seven-day observation and 90-day candle chunks. The Rust writer stages COPY data and inserts in a transaction with the immutable timestamp, event and revision key. ClickHouse uses monthly MergeTree partitions, series-first sparse ordering and Delta/ZSTD codecs. The staged baseline uses both insert fsync settings and query-time FINAL for exact replay before merges. Compare its cost with grouping and projections in Linux. QuestDB uses a designated UTC timestamp, monthly partitions and WAL with first-write DEDUP SKIP on the timestamp, event and revision. Measure native/Parquet partitions and secondary indexes separately. Fixture integer keys supplement UUIDs stored in the payload. Production compact keys need a durable PostgreSQL mapping and a separate measured UUID comparison. Runtime slots and recycled provider identifiers do not identify durable facts. [ClickHouse MergeTree revisions](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree) [QuestDB exact decimals](https://questdb.com/docs/query/datatypes/decimal/) [QuestDB deduplication](https://questdb.com/docs/concepts/deduplication/)
+
+## Correctness, durability and restoration
+
+Both Windows smoke runs matched all 5,248 observations and candle revisions and passed latest-revision and keyset queries across 14 candle lanes. The independent trade-unit sum was 2,138. The round trips covered negative values, signed extrema, volume greater than 64 bits, explicit zero, missing fields and retained submicrosecond time. Process recovery and restored databases matched the same oracle.
+
+| Local Windows case | Immediate process restart through oracle | Backup | Restore through oracle |
+| --- | --- | --- | --- |
+| TimescaleDB 2.32.1 | 2.43 s, recovered the acknowledged smoke fixture | 409,801-byte logical dump in 0.43 s | New isolated database, 2.83 s |
+| QuestDB 10.2.0 | 4.83 s, recovered the acknowledged smoke fixture | 601,963,563 bytes of logical file lengths in 4.14 s, with the engine stopped | New isolated root, 8.49 s |
+| ClickHouse 26.8.47.5 | Requires Linux | Requires Linux | Requires Linux |
+
+QuestDB explicitly refused managed checkpoint creation on Windows. Its stopped-copy measurement includes system data and sparse logical file lengths. The Timescale archive is a compressed logical dump. The byte counts describe different mechanisms. The smoke tests ran after successful inserts and query visibility. In a separate trial, both processes had acknowledged 1,200 of 4,000 scheduled records before the ingestion client was killed. The visible prefix matched the last acknowledgement in each case. Replaying the full batch series reconciled 6,048 observations with exact matching digests on both candidates. Faults proven to lose the response after a commit, interrupted maintenance, node loss and power interruption remain outstanding. [QuestDB checkpoint backup](https://questdb.com/docs/operations/backup/) [TimescaleDB backup and restore](https://www.tigerdata.com/docs/self-hosted/latest/backup-and-restore/)
+
+The future consumer should acknowledge batches off the live path. Live acceptance, queue admission, local spool fsync, database acknowledgement, verified durable commit, query visibility and physical reconciliation are separate milestones. Evaluate a bounded local journal first. Persist a versioned checksummed batch, stable event IDs and capture cursor before acknowledging the spool. Advance a contiguous checkpoint only at its verified durability boundary. Resend the same payload when acknowledgement is uncertain. The lab tests exact duplicate applications. Rejecting conflicting payloads under the same immutable ID or revision across restarts requires a durable ingress check. ClickHouse can pick a different same-version duplicate after reconciliation. QuestDB SKIP and SQL conflict handling can hide conflicting values without an ingress check. Preserve evidence of each revision and report unresolved gaps.
+
+The versioned storage boundary needs batch observation writes, batch candle and revision writes, replay receipts, scoped checkpoint and gap lookups, and bounded latest-candle, cursor-page and raw-window reads. Surface capabilities for probe, durability and retention rather than claiming common feature availability. Keep engine-specific SQL inside the adapter. Copy resolved identity and specification context before the live catalog generation is released.
+
+An exhausted history queue must pause its own capture or record an explicit history gap and stop advancing its checkpoint. The live engine has no historical-database wait or dependency. Display coalescing cannot drop observations required for approved historical retention. Compare live update P99, gateway tails and bounded memory with representative history load and outages before adopting the consumer. The proposed process-failure RPO is zero unexplained loss under the verified durable acknowledgement contract. Exposure before capture depends on the provider replay capability. Node-loss RPO and service RTO need tested backup and replication budgets.
+
+## Licenses, client options and security
+
+ClickHouse OSS and QuestDB OSS are Apache 2.0 under their release licenses. TimescaleDB's Apache-only build and Community package have different availability and rights. Review the Timescale License before providing the database as a managed service or redistributing it. Community columnstore and retention features must be tested in the evaluated package. QuestDB OSS supports a manual checkpoint workflow on supported hosts, while its automated backups, built-in replication and fine-grained ACLs require the appropriate Enterprise edition. Verify the actual release and entitlement before depending on them. Database licenses do not grant exchange or provider history, retention or redistribution rights. Source grants, evidence, dataset/export scoping and entitlement policy remain Parity boundaries. [TimescaleDB license](https://github.com/timescale/timescaledb/blob/2.32.1/LICENSE) [QuestDB edition boundaries](https://questdb.com/docs/) [QuestDB backup](https://questdb.com/docs/operations/backup/)
+
+The lab uses Rust with SQLx COPY and prepared reads for TimescaleDB. QuestDB uses SQLx PG wire for bounded multi-row SQL and HTTP for query reads, including decimal values returned as exact strings. PG wire compatibility does not add PostgreSQL transactions around separate QuestDB statements. Native QuestDB QWP is a separate throughput and error-handling trial with the maintained Rust client. ClickHouse's staged HTTP adapter sends batches and reads compact JSON. Its official Rust client supports RowBinary and TLS. A comparable RowBinary trial should report server time, decode, serialization, bulk append and retry/cancellation behavior. The isolated harness restricts endpoints to loopback, accepts disposable credentials from process environment and bounds query/connection waits. Remote TLS, client pools, fine-grained role separation and production credential rotation remain unverified. No adapter enters the Parity application dependency graph. [ClickHouse Rust client](https://clickhouse.com/docs/integrations/rust) [QuestDB Rust QWP](https://questdb.com/docs/connect/clients/rust/)
+
+| Finding | Applicability and disposition |
+| --- | --- |
+| ClickHouse CVE-2026-116366 | Selected 26.8.47.5 is newer than the published 26.8.36.3 fix. The selected line receives security updates. Check the exact container and its bundled dependencies before use. [Security changelog](https://clickhouse.com/docs/resources/changelogs/security-changelog) |
+| PostgreSQL CVE-2026-120149 and other 18.7 release fixes | PostgreSQL 18.7 is the Timescale base in the staged image and private native run. The existing separate service was outside the test and update scope. [PostgreSQL security](https://www.postgresql.org/support/security/) |
+| TimescaleDB 2.32.0 security updates and 2.32.1 maintenance fixes | Used 2.32.1 with PostgreSQL 18.7. The release repairs job scheduling with the PostgreSQL minor-version change and advises upgrading. A fresh release and container scan remains an adoption gate. [2.32.1 Release](https://github.com/timescale/timescaledb/releases/tag/2.32.1) |
+| QuestDB CVE-2026-114938 assessment | Vendor reports QuestDB 7.1.4 and later unaffected in this usage. Pin and review the JVM and image separately. [Security disclosure](https://questdb.com/docs/security/vulnerabilities/) |
+| RustSec RUSTSEC-2026-0543 | Local history lockfile has only the Chrono 0.4.45 maintenance warning under advisory snapshot b9b8a3c2. Prior root driver advisories and their applicability remain in the risk register. [Phase 2E review](PHASE_2E.md#dependency-advisories) |
+
+## Native results
+
+<!-- native-results-start -->
+The native results use Windows loopback. TimescaleDB runs with synchronous commit and fsync enabled. QuestDB uses Java 25 and adaptive WAL commits. These results compare the tested adapters and configurations. ClickHouse requires a supported host.
+
+| Candidate / load | Offer / batch | Acknowledged records/s | Batches late >5 ms | Dispatch-to-ACK p50/p95/p99/p99.9/max ms | Peak sampled parent RSS MiB |
+| --- | --- | --- | --- | --- | --- |
+| TimescaleDB observations | 100,000/s / 1,000 | 18,423 | 999/1,000 | 37.72 / 89.34 / 111.69 / 156.25 / 163.71 | 34.1 |
+| TimescaleDB candles | 100,000/s / 1,000 | 5,381 | 154/155 | 45.21 / 516.96 / 946.64 / — / 1,222.56 | 34.1 |
+| QuestDB observations | 100,000/s / 1,000 | 3,456 | 999/1,000 | 259.66 / 388.45 / 505.23 / 603.91 / 730.94 | 1205.7 |
+| QuestDB candles | 100,000/s / 1,000 | 3,075 | 154/155 | 276.45 / 432.45 / 512.77 / — / 542.36 | 1205.7 |
+
+Whole-load RSS samples cover the identified server parent. PostgreSQL backend processes, kernel file cache and other processes are outside that RSS comparison. Raw JSON retains CPU samples for the parent and client.
+
+| Candidate / chart trial | Completed / attempted | Rows per response | After dispatch p50/p95/p99/p99.9/max ms | Scheduled p99 ms |
+| --- | --- | --- | --- | --- |
+| TimescaleDB chart-100 | 40/40 | 100 | 38.82 / 53.31 / 3,539.81 / — / 3,539.81 | 3,544.40 |
+| TimescaleDB chart-500 | 40/40 | 500 | 41.02 / 44.19 / 3,164.04 / — / 3,164.04 | 3,179.26 |
+| TimescaleDB chart-1000 | 40/40 | 1,000 | 44.01 / 50.95 / 3,302.41 / — / 3,302.41 | 3,307.78 |
+| TimescaleDB chart-5000 | 40/40 | 5,000 | 683.47 / 801.20 / 3,602.75 / — / 3,602.75 | 28,750.80 |
+| TimescaleDB chart-10000 | 40/40 | 10,000 | 847.94 / 933.25 / 3,838.92 / — / 3,838.92 | 35,146.57 |
+| TimescaleDB chart-100000 | 3/3 | 100,000 | 1,316.60 / 4,259.23 / 4,259.23 / — / 4,259.23 | 6,842.51 |
+| TimescaleDB paired-chart-1 | 1,000/1,000 | 1,000 | 73.52 / 81.22 / 95.09 / 4,896.81 / 4,916.57 | 7,280.64 |
+| TimescaleDB paired-chart-2 | 1,000/1,000 | 1,000 | 72.55 / 82.10 / 95.08 / 5,087.91 / 5,121.70 | 7,338.73 |
+| TimescaleDB concurrent-chart | 1,600/1,600 | 1,000 | 73.04 / 80.78 / 4,868.57 / 5,036.60 / 5,046.46 | 13,510.22 |
+| QuestDB chart-100 | 40/40 | 100 | 10.40 / 23.90 / 47.16 / — / 47.16 | 61.52 |
+| QuestDB chart-500 | 40/40 | 500 | 12.10 / 27.84 / 38.03 / — / 38.03 | 45.51 |
+| QuestDB chart-1000 | 40/40 | 1,000 | 18.07 / 37.81 / 53.50 / — / 53.50 | 68.34 |
+| QuestDB chart-5000 | 40/40 | 5,000 | 96.01 / 124.71 / 137.50 / — / 137.50 | 2,108.68 |
+| QuestDB chart-10000 | 40/40 | 10,000 | 134.56 / 169.21 / 195.60 / — / 195.60 | 3,740.51 |
+| QuestDB chart-100000 | 3/3 | 100,000 | 746.07 / 779.77 / 779.77 / — / 779.77 | 2,220.79 |
+| QuestDB paired-chart-1 | 1,000/1,000 | 1,000 | 21.77 / 52.13 / 414.24 / 619.40 / 627.21 | 950.95 |
+| QuestDB paired-chart-2 | 1,000/1,000 | 1,000 | 20.14 / 41.13 / 54.89 / 71.63 / 102.36 | 68.07 |
+| QuestDB concurrent-chart | 1,600/1,600 | 1,000 | 23.57 / 46.17 / 63.09 / 102.29 / 114.01 | 97.97 |
+
+Initially, TimescaleDB compared 1,000,000 observations, all 177,144 candle records including revisions, and passed the query oracle.
+
+After concurrent ingestion, TimescaleDB compared 1,020,000 observations, all 177,144 candle records including revisions, and passed the query oracle.
+
+TimescaleDB submitted 258 duplicates and 22,144 distinct correction rows in its large fixture.
+
+TimescaleDB acknowledged 20,000 concurrent appends at 1,986/s.
+
+TimescaleDB reported 2,301,171,392 logical file bytes after the workload, including metadata and WAL. These file lengths precede a controlled maintenance or compression trial.
+
+TimescaleDB reported exit None in concurrent-writer. The partial output and stderr are retained.
+
+Initially, QuestDB compared 1,000,000 observations, all 177,144 candle records including revisions, and passed the query oracle.
+
+After concurrent ingestion, QuestDB compared 1,020,000 observations, all 177,144 candle records including revisions, and passed the query oracle.
+
+QuestDB submitted 258 duplicates and 22,144 distinct correction rows in its large fixture.
+
+QuestDB acknowledged 20,000 concurrent appends at 1,944/s.
+
+QuestDB reported 1,633,742,070 logical file bytes after the workload, including metadata and WAL. These file lengths precede a controlled maintenance or compression trial.
+<!-- native-results-end -->
+
+Each run separates generation before dispatch, wall time from batch dispatch to acknowledgement, lateness against an absolute producer schedule and time for the final read-side count check. That visibility check includes its execution time. It gives an upper observation of complete visibility, with database propagation and counting time still combined. Counters do not claim durable records solely because a write API returned success. A warm client latency combines server query, socket transfer and Rust decoding. Restarting a process cannot establish cold filesystem cache. The 100,000-row chart case has only three observations per engine and reports tail fields as a descriptive sample, with little statistical weight.
+
+The first million-row verification matched all 100 observation chunk hashes and all 16 candle-history chunk hashes between the native candidates. The exact aggregate was 23,568,722 trade units. The 100,000/s observation target was missed by both adapters. The Timescale dispatch achieved 18,423 received acknowledgements/s and the Quest PG-wire SQL path achieved 3,456/s. The 1,000-candle single-reader case observed a 44.0 ms versus 18.1 ms median respectively. Its 40-sample p99 includes the first request and reached 3.30 s versus 53.5 ms respectively. That tail alone cannot establish either engine's warm 1,000-candle p99.
+
+The controlled 500,000/s offer scheduled 125,000 observations over 250 ms after the interrupted-writer fixture was reconciled. TimescaleDB acknowledged the burst in 5.62 s at 22,226/s. QuestDB acknowledged in 36.03 s at 3,470/s. All 125 dispatch samples arrived over 5 ms late on both adapters. Both subsequently verified all 131,048 observations including the existing prefix. Successful eventual persistence leaves the scheduled burst target unmet.
+
+Separate server probes returned 1,000 candles on every attempt. TimescaleDB's 12 new psql sessions reported median planning of 2,794 ms and median execution of 719 ms under EXPLAIN ANALYZE with buffers, which includes instrumentation and uses fresh plans. Most measured Rust requests reuse a prepared statement within a session. QuestDB reported a median execute field of 35.1 ms across 12 HTTP requests. The engine-specific counters have different planning, execution, transfer and serialization boundaries. Keep the complete local Rust after-dispatch and scheduled measurements as the comparative client observations. The combined query and writer test ran 1,600 successful 1,000-candle requests per engine. The 2,000/s offered append reached 1,986/s with TimescaleDB and 1,944/s with QuestDB.
+
+The separate raw-search trial used one reader and 30 scheduled requests for 100 records per class. Each returned bounded verified-format rows on both engines. P99 is the sample maximum in this 30-attempt probe. The four common quote, trade, depth and replay cases are below. Index, open-interest and session-volume scans are in the adjacent raw logs.
+
+| 100 rows | TimescaleDB dispatch median / max | QuestDB dispatch median / max |
+| --- | --- | --- |
+| Quote history | 1.59 / 19.26 ms | 6.29 / 21.76 ms |
+| Trade history | 1.61 / 99.43 ms | 6.58 / 22.70 ms |
+| Depth bases and deltas | 1.71 / 39.69 ms | 5.25 / 22.66 ms |
+| Bounded window replay | 1.38 / 46.73 ms | 11.16 / 65.27 ms |
+
+For the QuestDB baseline, WAL logs recorded rewriting partitions during the out-of-order fixture, including one sampled 1,000-record WAL application that wrote about 22 times its input row count. That observation does not represent whole-run write amplification. The tested path generated multi-row SQL and the server logged its synthetic write statements. QWP and a quieter, equivalent server logging policy need a separate trial. The current results cannot isolate parsing, log I/O and WAL maintenance costs.
+
+A separate co-location smoke measured the existing Phase 2A and Phase 2E binaries while TimescaleDB acknowledged 1,489 observation appends/s and ten history readers completed all 1,800 requests. Phase 2A applied the same 19,996 observations as its standalone run. The gateway completed all 100 sessions, verified all 12,500 required trades and observed 1.78 ms delivery P99. The historical oracle verified all 146,048 observations after the run. This single paired-host sample checks resource interference with independent consumers. It does not establish the overhead of an integrated durable history tap, or cover history outages and a concurrent gateway restart.
+
+### Older partitions
+
+One restored native smoke partition per engine was converted and verified. The Timescale columnstore experiment measured 1,949,696 bytes for the old rowstore chunk and 188,416 bytes in the reported compressed relation bytes. QuestDB's January 2005 native partition fell from 1,430,067 bytes to 107,034 reported Parquet bytes. Each read back the initial complete oracle after conversion, accepted the new fourth revision alongside a replayed older edition, and reconciled all four revisions exactly. The Timescale correction acknowledged in 45.1 ms and verified in 47.9 ms. The Quest correction acknowledged in 27.5 ms and verified in 119.2 ms, including polling. These are single-partition measurements with different physical accounting. They do not establish a general compression winner. [QuestDB Parquet partitions](https://questdb.com/docs/concepts/parquet/)
+
+The first QuestDB retention attempt stopped at a read-side recovery check. The engine opened HTTP before the full 3,201 rows were counted. A restart probe observed 3,200 rows on the early count, then returned all four editions of the corrected candle and WAL transaction 35 at the sequencer, writer and local durable boundary. The separate retry waited for the 3,201-row oracle before applying retention. It verified 672 rows remaining, compared with 674 after TimescaleDB's chunk drop. Month and 90-day chunk boundaries explain the distinct physical deletion sets. Each removed all revisions of the January control candle and preserved the later control row exactly. The failure and retry remain in separate logs. Durable reader readiness must follow the required WAL watermark. [QuestDB WAL durability](https://questdb.com/docs/concepts/durability/)
+
+### Capacity and candidate decision
+
+Use allocated dataset bytes after maintenance, per class and retaining all revisions, before forecasting cost. Windows stopped-copy sizes and tiny archive sizes describe startup and storage format overhead and cannot estimate per-observation production bytes. For sizing, a hypothetical 100 bytes per retained record implies the figures below before candles, revisions, backups or replicas. For example, moving to 200 bytes doubles every estimate.
+
+| Hypothetical input | Daily records and space | Monthly at 22 days | Annual at 252 days |
+| --- | --- | --- | --- |
+| 10K/s for 6.5 hours/day | 234M / 23.4 GB | 514.8 GB | 5.90 TB |
+| 50K/s for 6.5 hours/day | 1.17B / 117 GB | 2.57 TB | 29.48 TB |
+| 100K/s for 6.5 hours/day | 2.34B / 234 GB | 5.15 TB | 58.97 TB |
+
+Apply `average rate × active seconds × permitted retention × measured bytes` to trades, quotes, depth, open interest and statistics separately. Add candle rows and their revisions by interval and methodology. Add every retained replica and independent backup, and reserve measured merge and restore scratch headroom. An allowance of two full copies plus temporary space equal to half a copy is 2.5 times one retained copy before backups. Revisit depth retention first if full-depth capacity dominates, subject to source permissions and required replay semantics. Keep Parquet exports and offline DuckDB queries on a future versioned, licensed and independently restored boundary.
+
+| Mandatory gate or workload | TimescaleDB | QuestDB | ClickHouse |
+| --- | --- | --- | --- |
+| Exact financial values, immutable retry, revision ordering and oracle | Passed native smoke | Passed native smoke | Staged, Linux run required |
+| Acknowledged process restart and verified restore | Passed native logical restore | Passed native stopped copy | Staged, Linux run required |
+| Sustained 100K/s including production-equivalent durability | Comparative gate open | Comparative gate open | Comparative gate open |
+| Bounded warm/cold chart latency during maintenance | Full gate open | Full gate open | Full gate open |
+| Supported license, retention and operational footprint | Separate Community feature review | Separate OSS versus Enterprise review | LTS-based OSS baseline |
+
+No engine clears the full adoption gate. Use TimescaleDB as the reference baseline for the Linux comparison because its native write path was faster and verified a portable logical restore. QuestDB usually returned smaller chart latencies in the measured tests, with substantial tail variation. The storage measurements cover different physical partitions and accounting. ClickHouse remains unevaluated at runtime. The available results do not establish the overall engine, the compression winner or production-scale capacity. Choose one engine after the fair run and owner approval. [Decision gates](decisions/0007-historical-storage-evaluation-gates.md)
+
+## Reproduction and open gates
+
+The standalone harness is in [experiments/history](../experiments/history). Build its locked release and generate the same source and candle stream independently of the database. The JSONL files preserve intended insertion values. Oracle digests use length-prefixed canonical records and are separately reported. Make a fresh label on every attempt to preserve earlier evidence.
+
+```powershell
+$env:CARGO_TARGET_DIR = 'target/phase-2b-verify'
+cargo build --locked --release --manifest-path experiments/history/Cargo.toml
+$bin = 'target/phase-2b-verify/release/parity-history-eval.exe'
+& $bin dataset target/phase-3r/corpus-repro --observations 2048 --candles 2800
+$quest = 'target/phase-3r/quest-tools/questdb-10.2.0-no-jre-bin'
+$pg = 'target/phase-3r/pg187-lab/pgsql'
+./experiments/history/bench-windows.ps1 -Candidate timescale -Tools $pg -Binary $bin -Label trial1 -Observations 1000000 -Candles 155000
+./experiments/history/bench-windows.ps1 -Candidate quest -Tools $quest -Binary $bin -Label trial1 -Observations 1000000 -Candles 155000
+```
+
+Native tools are extracted without installers. Use Java 25 and the authenticated QuestDB database jar. The [Windows launcher](../experiments/history/run-windows.ps1) takes an explicit Java executable path and uses a new ignored data root. For TimescaleDB, extract EDB's version 18.7 Windows archive below the ignored directory. Copy the signed-release package's three Timescale DLL files into that extracted PostgreSQL copy's lib directory and its extension SQL and control files into its share/extension directory. Leave the installed server untouched. The [recovery supervisor](../experiments/history/recovery-windows.ps1) accepts a completed smoke label and checks the restored or restarted datasets before returning success. Its QuestDB path uses the measured stopped-copy workflow.
+
+Run the common comparison on one dedicated x86-64 Linux host with Docker Engine and Compose v2, Rust 1.99.1 or the repository-compatible toolchain, curl, and GNU time and timeout. Start one candidate at a time. Provision a fresh, writable, quota-bounded test disk or directory for each configuration. Start with 20 GiB of dedicated free space for the million-row trial and measure actual allocated and peak bytes before 10M and 50M trials. Path ownership inside containers must permit each image's normal database account to write its data. Use matched resource caps of four CPU cores and 4 GiB of container memory. The Linux Quest configuration sets the adaptive group-commit window to zero for a strict acknowledgement trial. The measured Windows run used the default group window. Compare both settings in separate runs, and verify equivalent persistence milestones before ranking. The staged script records image IDs, disk usage and resource samples. No OS cache settings are altered. [QuestDB group-commit behavior](https://questdb.com/docs/concepts/durability/)
+
+```bash
+read -rsp "Disposable history lab password: " PARITY_HISTORY_LAB_PASSWORD
+export PARITY_HISTORY_LAB_PASSWORD
+export PARITY_HISTORY_LAB_DISK=/mnt/parity-history-test/run1
+for engine in clickhouse timescale quest; do
+  bash experiments/history/bench-linux.sh "$engine" 1000000 155000 1000 100000
+done
+```
+
+Repeat with a fresh disk prefix at rates 10K, 50K, 100K and 250K and batch sizes 100, 1,000, 5,000 and 10,000. Use a separate 125,000-record, 500K/s offered burst and distinguish deadline failure from eventual count completion. Increase sizes only after disk checks. For the cold baseline use a fresh dedicated VM or isolated rebooted host with the dataset on its test disk, perform the first query before warm probes, and capture OS block I/O to confirm cache misses. The current runner measures warm and concurrent client distributions. Collect server-side query timings from EXPLAIN ANALYZE on TimescaleDB, the ClickHouse query log, and supported QuestDB telemetry for the same query shape. The timestamp, status and matching digest must survive candidate-specific maintenance.
+
+For the remaining durability matrix, interrupt a writer with a batch in flight, preserve its deterministic batch and last acknowledged prefix, then replay to the exact oracle. Repeat for database outage, restart during maintenance and connection loss before client acknowledgement. Check count, digest, cold and warm chart pages before and after compressed or compacted old-partition correction. Run ClickHouse BACKUP and RESTORE against a fresh scratch database using the staged path. Run TimescaleDB logical backup with pre-restore and post-restore helpers into a new database. On Linux QuestDB, issue CHECKPOINT CREATE on the dedicated lab, snapshot or copy the checkpointed data according to the pinned release guide, release the checkpoint and restore into a fresh root. Compare retention while readers are active by dropping disjoint dated partitions, checking excluded and retained rows and verifying the pre-retention backup. Adopt no retention durations from these synthetic experiments. [ClickHouse backup](https://clickhouse.com/docs/operations/backup/overview) [TimescaleDB backup](https://www.tigerdata.com/docs/self-hosted/latest/backup-and-restore/) [QuestDB backup](https://questdb.com/docs/operations/backup/)
+
+Phase 3 implementation requires owner approval of one evaluated engine, an authorized and scoped dataset, tested duration and resource budgets, documented RPO and RTO, spool/checkpoint schema, immutable conflict handling, restore and replay sign-off, and live-regression evidence under writer and reader failures. Prior reference publication, provider access, 5,000-client tail and other Phase 2E risks remain open. [Operational risks](OPERATIONAL_RISKS.md)
+
+## Regression verification
+
+| Check | Evidence |
+| --- | --- |
+| Default project | Formatting, Clippy with warnings denied, debug and release builds, and 63 Rust tests passed |
+| Retained experiments | Eight distribution and three messaging tests passed, with independent formatting and Clippy |
+| New experiment | Format, Clippy with warnings denied, debug and release builds and three financial-oracle unit tests passed |
+| PostgreSQL | 167 labels passed against an isolated test cluster with existing SQLx migration validation. Catalog backup restored into a separate database and passed its check |
+| Protobuf interoperability | Official compiler generated Java, Java read Rust's exact payloads, and Rust accepted the generated subscription |
+| Reference digests | Fresh SHA-256 recorded for 14 migrations and 50 original local files. The 36 native-source digests published in older phase documents matched. The previous phase's summary records all 64 baseline matches. No prior per-file manifest was available for independent re-comparison of the other 28 |
+| Representative live regressions | Fresh Phase 2A 10K/s synthetic loopback completed 19,996 market applies from 20,000 records with no continuity loss. Fresh Phase 2E 100-client 10K/s mixed WSS completed at 2.31 ms application P99. Direct Phase 2C release operations completed with 166–292 µs P99 for 1,000-row in-memory ranges. The existing PowerShell wrapper's first attempt stopped on Cargo's stderr compile progress and was preserved. |
+
+Phase 3R also performed the separate co-location smoke described above. A live historical consumer with spool and backpressure needs separate integration tests. No production market-data publisher, storage API, database history dependency or authoritative migration was added.

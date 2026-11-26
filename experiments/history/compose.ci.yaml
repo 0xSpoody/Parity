@@ -1,0 +1,28 @@
+# Disposable Docker volumes on the hosted runner.
+services:
+  clickhouse:
+    cpus: 1.5
+    mem_limit: 3g
+    environment:
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes: !override
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse.xml:/etc/clickhouse-server/config.d/parity-history.xml:ro
+  timescale:
+    cpus: 1.5
+    mem_limit: 3g
+    volumes: !override
+      - timescale-data:/var/lib/postgresql
+  quest:
+    cpus: 1.5
+    mem_limit: 3g
+    volumes: !override
+      - quest-data:/var/lib/questdb
+    environment:
+      QDB_SHARED_WORKER_COUNT: 2
+      QDB_LINE_HTTP_ENABLED: "true"
+      JAVA_OPTS: "-Xmx1g -XX:ActiveProcessorCount=2"
+volumes:
+  clickhouse-data:
+  timescale-data:
+  quest-data:

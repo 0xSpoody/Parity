@@ -1,0 +1,63 @@
+[package]
+name = "parity-db"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+gateway-bench-allocations = []
+gateway-profile = []
+
+[[test]]
+name = "database"
+path = "tests/database.rs"
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1.9.5"
+bytes = "1"
+calamine = { version = "0.38", features = ["chrono"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+log = "0.4"
+prost = "0.14.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio-rustls", "migrate", "bigdecimal", "uuid", "chrono", "json", "macros"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+wide = "1.7.1"
+
+[[bin]]
+name = "parity-ingest"
+path = "src/main.rs"
+
+[[bin]]
+name = "parity-reference"
+path = "src/reference_main.rs"
+
+[[bin]]
+name = "parity-market-data"
+path = "src/market_data_main.rs"
+
+[[bin]]
+name = "parity-kite"
+path = "src/kite_main.rs"
+
+[[bin]]
+name = "parity-gateway"
+path = "src/gateway_main.rs"

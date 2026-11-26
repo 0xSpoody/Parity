@@ -1,0 +1,34 @@
+{
+  "format": "investment-fixture-v1",
+  "fixture": true,
+  "revision": "synthetic-example",
+  "effective_at": "2026-08-01T00:00:00Z",
+  "schemes": [
+    {
+      "manager": "fixture-amc",
+      "key": "synthetic-index-fund",
+      "name": "Synthetic Index Fund",
+      "vehicle": "mutual_fund",
+      "structure": "open",
+      "category": "equity",
+      "benchmark_key": "fixture-total",
+      "benchmark_role": "tracks"
+    }
+  ],
+  "securities": [
+    {
+      "issuer": "fixture-fund",
+      "key": "synthetic-index-fund-direct-growth",
+      "isin": "XS0000000017",
+      "name": "Synthetic Index Fund Direct Growth Unit",
+      "product": {
+        "kind": "fund_unit",
+        "manager": "fixture-amc",
+        "scheme": "synthetic-index-fund",
+        "plan": "direct",
+        "option": "growth",
+        "class": "standard"
+      }
+    }
+  ]
+}

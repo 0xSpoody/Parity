@@ -1,0 +1,26 @@
+# Parity
+
+Parity is an investment and trading platform in development, starting with India. This repository contains its architecture, PostgreSQL foundation, offline instrument ingestion tools and an in-process market-data engine.
+
+- [Product scope](docs/PRODUCT_SCOPE.md) and [architecture](docs/ARCHITECTURE.md)
+- [Domain model and ERD](docs/DOMAIN_MODEL.md), [instrument master rules](docs/INSTRUMENT_MASTER.md), and [database inventory](docs/DATABASE.md)
+- [Source semantics and permissions](docs/DATA_SOURCES.md)
+- [Migration and integration test commands](docs/TESTING.md)
+- [Roadmap](docs/ROADMAP.md) and [architectural decisions](docs/decisions/0001-foundation-boundaries.md)
+- [Phase 1A audit and dispositions](docs/AUDIT_1A.md) and [catalog publication protocol](docs/PUBLICATION.md)
+- [Run the equity importer](docs/INGESTION.md) and [review synthetic benchmarks](docs/BENCHMARKS.md)
+- [Phase 1C local NSE verification and measurements](docs/PHASE_1C.md)
+- [Phase 1D index and derivative reference ingestion](docs/PHASE_1D.md)
+- [Phase 1D-P performance, concurrency and recovery](docs/PHASE_1D_P.md)
+- [Phase 1E investment instrument ingestion and source audit](docs/PHASE_1E.md)
+- [Phase 1F listed commodity, currency and rates derivatives](docs/PHASE_1F.md)
+- [Phase 1G runtime instrument catalog, exact resolution and search](docs/PHASE_1G.md)
+- [Phase 2A market-data engine, replay and measurements](docs/PHASE_2A.md)
+- [Phase 2B Kite Connect market data, offline verification and pilot requirements](docs/PHASE_2B.md)
+- [Phase 2C candle aggregation, analytics and performance](docs/PHASE_2C.md)
+- [Phase 2D-R transport, encoding, distribution and recovery evaluation](docs/PHASE_2D_R.md)
+- [Phase 2D distribution gateway, reference client and performance](docs/PHASE_2D.md)
+- [Phase 2E gateway performance, messaging evaluation and market-session reliability](docs/PHASE_2E.md)
+- [Operational risks and deployment gates](docs/OPERATIONAL_RISKS.md)
+- [Market-data storage boundaries and evaluation plan](docs/MARKET_DATA_STORAGE.md)
+- [Phase 3R historical market-data storage evaluation](docs/PHASE_3R.md)

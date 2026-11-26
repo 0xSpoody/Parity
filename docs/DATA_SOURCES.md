@@ -1,0 +1,40 @@
+# Source semantics and usage
+
+## Verified source behavior
+
+| Source | What Parity can infer from the official documentation |
+| --- | --- |
+| NSE cash market | The official capital-market master describes a token specific to a symbol/series combination and separate fields for symbol, series, instrument type and ISIN. Treat the token and symbol/series as listing identifiers, with distinct source namespaces. The series legend differentiates ordinary, partly paid, preference and SME series, and it also mixes product and settlement categories. Confirm legal issue attributes independently when the series is insufficient. [NSE master-data specification, section 3.1](https://nsearchives.nseindia.com/web/sites/default/files/inline-files/NSE_MasterData_Technical_Specifications.pdf), [NSE series legend](https://betanseapi.nseindia.com/static/market-data/legend-of-series) |
+| NSE derivatives | The F&O snapshot specification documents its contract master and distinguishes futures and options descriptors using contract token, type, symbol and expiry, with strike and option type for options. The contract information page separately publishes specification and permitted-lot information. Normalize from the applicable file version and retain notices that amend terms. [NSE F&O feed specification, section 7.1](https://nsearchives.nseindia.com/web/mediaattachment/2026-01/Snapshot_15_FAO_v15_20260105111657.pdf), [NSE contract information](https://betanseapi.nseindia.com/static/products-services/equity-derivatives-contract-information) |
+| BSE cash market | The public Standardised Security Master specification identifies a numeric Scrip Code, an Instrument Code for the symbol, a Group Name for settlement, and a separate ISIN. Treat these as distinct fields. The scrip code is local to BSE, and the settlement group describes its venue assignment. Confirm actual uniqueness scope, historical changes, missing-value conventions, and SME behavior against authorized sample versions. Public equity listing and bhavcopy access previously returned HTTP 403. No authorized archived rows were available for validation. [BSE Standardised Security Master file format](https://www.bseindia.com/markets/MarketInfo/DownloadAttach.aspx?attachedId=e99e2ca5-95d7-4173-83da-7774412bbb2d&id=20220531-44), [BSE reference and EOD portal](https://marketdata.bseindia.com/) |
+| Global ISIN | ANNA specifies a 12-character identifier and a modulus-10 check digit. A checksum verifies syntax. Assert the instrument and issuer using an authoritative source or independently verified crosswalk. Never treat a prefix as proof of the issuer's jurisdiction. [ANNA identifier guidance](https://anna-web.org/identifiers/), [ANNA ISIN Guidelines](https://anna-web.org/additional-resources/) |
+| AMFI | Direct and regular are plans of the same scheme with separate NAVs. Scheme documents demonstrate distinct options and payout or reinvestment facilities. Match actual units and ISINs using the approved file specification and issuer documents. [AMFI direct plans](https://www.amfiindia.com/investor/knowledge-center-info?zoneName=DirectPlan), [AMFI-hosted scheme information document](https://portal.amfiindia.com/spages/8207.pdf) |
+| Zerodha Kite Connect | The instruments dump documents both exchange and broker instrument tokens and warns about reuse following derivative expiry. The historical API documentation says the live instrument master omits expired tokens. Preserve scoped historical maps and avoid using the broker dump as evidence of legal issue identity. [Kite instrument documentation](https://kite.trade/docs/connect/v3/market-quotes/), [Kite historical data documentation](https://www.kite.trade/docs/connect/v3/historical/) |
+
+These sources guide namespace and data-lineage design. Fixture provider codes, instruments, intervals and permissions are synthetic.
+
+The offline reference audit covers the supplied MII contract, lot-size, freeze, index name and constituent layouts. Source-specific quantities and status codes remain unconverted until their units, semantics and authorized use are verified. [Phase 1D source findings](PHASE_1D.md)
+
+## Ownership, licensing and provenance
+
+An authorized Kite pilot uses a registered stream dataset, a current internal-use grant and a scoped list of verified instruments. Customer-facing use, redistribution and historical retention need terms that explicitly permit each activity. [Phase 2B pilot requirements](PHASE_2B.md#authorized-live-pilot)
+
+The namespace authority governs an identifier. The dataset provider supplies a particular observation. Parity owns the internal IDs, validation decisions and canonical mapping. Assign owners and record a contract or terms reference for each intended use, scope, effective period and decision. Confirm collection, retention, internal use, display, redistribution and derived uses separately. Missing or unknown permission requires resolution before the relevant use. A public download or documented API does not itself establish permission to redistribute. [NSE Data Sharing & Usage Policy](https://betanseapi.nseindia.com/static/market-data/nse-data-policy)
+
+An artifact stores a stable URI without signed query parameters, checksum of original bytes, dataset revision label, format version, size, source publication time if reported, capture time, and the database recording instant. Keep the same source revision with changed bytes as a distinct artifact. If the source reports only a publication date or gives no publication time, keep the reported value in the artifact and leave the optional instant unset. Store parsed record locators as stable, bounded references into the immutable input. Tag evidence as observed, inferred, or derived, and supply a versioned method for inferred or derived records.
+
+`source.dataset_permission` records licensing decisions. The importer must check permission before collection, storage, or publication, and future serving must authorize each request by approved use, audience, territory, time and terms. Deny use if any material input has a missing, expired, unknown or denied grant. Prevent caching an authorization past its scope or expiry, and invalidate affected data when an entitlement changes. The application database role is an internal catalog reader.
+
+Each fact currently retains one primary evidence locator. An equity resolution can cite a separate legal issuer evidence record alongside the security assertion. A compound derived fact that requires multiple artifacts needs a future immutable evidence manifest with one entry per input, each recording its locator and role. Preserve method version, attribution and the most restrictive applicable rights.
+
+## Source lifecycle
+
+Future import order is capture and hash, parse by version, validate scope and identity, record rejects and issues, then commit accepted facts, receipt and checkpoint together. Detect interrupted runs, reconcile record counts, and resume from a durable checkpoint. Use auth-managed artifact storage when authorized and redact sensitive source text in diagnostics. [Publication protocol](PUBLICATION.md)
+
+## Phase 1E investment inputs
+
+The investment CLI audits local NSE and AMFI CSV, semicolon text and XLSX artifacts offline. NSE listings and AMFI NAV observations corroborate identity at ISIN granularity. Publication requires verified legal issuer and scheme mappings, product terms, effective dates and scoped use grants. Warrant and IDR listings remain source observations. BSE still requires authorized representative files. [Phase 1E inventory and evidence](PHASE_1E.md)
+
+## Phase 1F derivatives sources
+
+MCX’s public FUTCOM, FUTIDX, OPTFUT and OPTIDX listings provide observations about listed rows. The MCX member master and dated NSE market masters require approved access and still need format and identity verification. Exchange specifications establish product semantics and their stated applicability. [Phase 1F sources](PHASE_1F.md#source-authority-and-specification-applicability)

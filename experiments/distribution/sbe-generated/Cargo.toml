@@ -1,0 +1,10 @@
+[package]
+name = "parity_eval_sbe"
+version = "0.1.0"
+authors = ["sbetool"]
+description = "null"
+edition = "2021"
+
+[lib]
+name = "parity_eval_sbe"
+path = "src/lib.rs"
