@@ -10,10 +10,13 @@ use uuid::Uuid;
 
 use crate::analytics::{HistoricalRevision, Method, Phase, SeriesKey, Timeframe};
 
-pub use journal::{Capture, Journal, capture};
-pub use store::{History, Progress, StoredEdition};
+pub use journal::{
+    Capture, DrainOptions, DrainReport, Journal, SegmentOptions, Spool, capture, stream_capture,
+};
+pub use store::{BatchProfile, History, Progress, StoredEdition};
 
 pub const MAX_BATCH: usize = 128;
+pub const MAX_CONTINUOUS_BATCH: usize = 512;
 const MAX_EDITIONS: usize = 8;
 pub const FRAME: Timeframe = Timeframe::Seconds(1);
 

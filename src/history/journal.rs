@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 
 use super::{Epoch, Frame, GapReason, MAX_BATCH, MAX_EDITIONS};
 
+mod segments;
+pub use segments::{DrainOptions, DrainReport, SegmentOptions, Spool, stream_capture};
+
 const MAGIC: &[u8] = b"PARHIST1";
 const MAX_RECORD: usize = 16 * 1024;
 const TERMINAL_RESERVE: u64 = 256;
@@ -177,15 +180,23 @@ impl Journal {
 
 fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(message)?;
+    encode_body(&body)
+}
+
+fn encode_body(body: &[u8]) -> Result<Vec<u8>> {
     ensure!(body.len() <= MAX_RECORD, "oversized journal frame");
     let mut bytes = Vec::with_capacity(body.len() + 36);
     bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&Sha256::digest(&body));
-    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(&Sha256::digest(body));
+    bytes.extend_from_slice(body);
     Ok(bytes)
 }
 
-fn read<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>> {
+fn read<T: DeserializeOwned>(file: &mut impl Read) -> Result<Option<T>> {
+    Ok(read_sized(file)?.map(|(value, _)| value))
+}
+
+fn read_sized<T: DeserializeOwned>(file: &mut impl Read) -> Result<Option<(T, usize)>> {
     let mut size = [0; 4];
     if file.read(&mut size[..1])? == 0 {
         return Ok(None);
@@ -207,19 +218,25 @@ fn read<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>> {
         Sha256::digest(&body)[..] == expected,
         "journal checksum mismatch"
     );
-    Ok(Some(serde_json::from_slice(&body)?))
+    Ok(Some((serde_json::from_slice(&body)?, size)))
 }
 
 pub struct Capture {
     sender: SyncSender<Frame>,
     outcome: Arc<AtomicU8>,
     durable: Arc<AtomicI64>,
+    queued: Arc<AtomicI64>,
     worker: JoinHandle<Result<i64>>,
 }
 
 impl Capture {
     pub fn durable_through(&self) -> i64 {
         self.durable.load(Ordering::Acquire)
+    }
+
+    /// Number of trade observations admitted to the volatile capture queue.
+    pub fn queued_trades(&self) -> i64 {
+        self.queued.load(Ordering::Relaxed)
     }
 
     pub fn discontinuity(&self) {
@@ -240,11 +257,15 @@ impl Capture {
             self.discontinuity();
             return false;
         }
+        let trade = frame.trade.is_some();
         if self.sender.try_send(frame).is_err() {
             let _ = self
                 .outcome
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
             return false;
+        }
+        if trade {
+            self.queued.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
@@ -265,11 +286,52 @@ impl Capture {
 }
 
 pub fn capture(path: &Path, epoch: Epoch, queue: usize, byte_limit: u64) -> Result<Capture> {
+    let mut journal = Journal::create(path, epoch, byte_limit)?;
+    start_capture(queue, move |receiver, monitor, acknowledgement| {
+        let mut batch = Vec::with_capacity(MAX_BATCH);
+        let mut full = false;
+        while let Ok(frame) = receiver.recv() {
+            batch.push(frame);
+            batch.extend(receiver.try_iter().take(MAX_BATCH - 1));
+            let written = journal.write_frames(&batch)?;
+            acknowledgement.store(journal.position, Ordering::Release);
+            if written < batch.len() {
+                monitor.store(3, Ordering::Release);
+                full = true;
+                break;
+            }
+            batch.clear();
+        }
+        let gap = if full {
+            Some(GapReason::SpoolFull)
+        } else {
+            capture_gap(&monitor)
+        };
+        journal.write_frames(&[Frame::close(gap)])?;
+        acknowledgement.store(journal.position, Ordering::Release);
+        Ok(journal.position)
+    })
+}
+
+fn capture_gap(outcome: &AtomicU8) -> Option<GapReason> {
+    match outcome.load(Ordering::Acquire) {
+        4 => None,
+        0 => Some(GapReason::ProducerStopped),
+        1 => Some(GapReason::QueueOverflow),
+        _ => Some(GapReason::SourceDiscontinuity),
+    }
+}
+
+fn start_capture(
+    queue: usize,
+    run: impl FnOnce(mpsc::Receiver<Frame>, Arc<AtomicU8>, Arc<AtomicI64>) -> Result<i64>
+    + Send
+    + 'static,
+) -> Result<Capture> {
     ensure!(
         (1..=8192).contains(&queue),
         "invalid history queue capacity"
     );
-    let mut journal = Journal::create(path, epoch, byte_limit)?;
     let (sender, receiver) = mpsc::sync_channel(queue);
     let outcome = Arc::new(AtomicU8::new(0));
     let monitor = Arc::clone(&outcome);
@@ -277,39 +339,12 @@ pub fn capture(path: &Path, epoch: Epoch, queue: usize, byte_limit: u64) -> Resu
     let acknowledgement = Arc::clone(&durable);
     let worker = thread::Builder::new()
         .name("history-journal".into())
-        .spawn(move || {
-            let mut batch = Vec::with_capacity(MAX_BATCH);
-            let mut full = false;
-            while let Ok(frame) = receiver.recv() {
-                batch.push(frame);
-                batch.extend(receiver.try_iter().take(MAX_BATCH - 1));
-                let written = journal.write_frames(&batch)?;
-                acknowledgement.store(journal.position, Ordering::Release);
-                if written < batch.len() {
-                    monitor.store(3, Ordering::Release);
-                    full = true;
-                    break;
-                }
-                batch.clear();
-            }
-            let gap = if full {
-                Some(GapReason::SpoolFull)
-            } else {
-                match monitor.load(Ordering::Acquire) {
-                    4 => None,
-                    0 => Some(GapReason::ProducerStopped),
-                    1 => Some(GapReason::QueueOverflow),
-                    _ => Some(GapReason::SourceDiscontinuity),
-                }
-            };
-            journal.write_frames(&[Frame::close(gap)])?;
-            acknowledgement.store(journal.position, Ordering::Release);
-            Ok(journal.position)
-        })?;
+        .spawn(move || run(receiver, monitor, acknowledgement))?;
     Ok(Capture {
         sender,
         outcome,
         durable,
+        queued: Arc::new(AtomicI64::new(0)),
         worker,
     })
 }

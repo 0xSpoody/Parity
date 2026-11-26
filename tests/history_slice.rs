@@ -9,10 +9,12 @@ use chrono::{DateTime, TimeDelta, Utc};
 use parity_db::{
     analytics::{Ohlc, Phase},
     history::{
-        Capture, Frame, GapReason, History, Journal, ObservationId, Trade, synthetic::Fixture,
+        Capture, DrainOptions, Frame, GapReason, History, Journal, ObservationId, SegmentOptions,
+        Spool, Trade, stream_capture, synthetic::Fixture,
     },
     market_data::synthetic::{Config, Synthetic},
 };
+use sqlx::Connection;
 use uuid::Uuid;
 
 fn time() -> DateTime<Utc> {
@@ -72,8 +74,16 @@ fn history_capture_crash_child() {
 }
 
 fn kill_after_durable_prefix(path: &std::path::Path) -> anyhow::Result<()> {
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["--ignored", "--exact", "history_capture_crash_child"])
+    kill_at_marker(path, "history_capture_crash_child", None)
+}
+
+fn kill_at_marker(path: &std::path::Path, test: &str, phase: Option<&str>) -> anyhow::Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    if let Some(phase) = phase {
+        command.env("PARITY_HISTORY_SEGMENT_PHASE", phase);
+    }
+    let mut child = command
+        .args(["--ignored", "--exact", test])
         .env("PARITY_HISTORY_SLICE_CRASH_FIXTURE", path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -91,6 +101,48 @@ fn kill_after_durable_prefix(path: &std::path::Path) -> anyhow::Result<()> {
     assert!(!child.wait()?.success());
     assert_eq!(std::fs::read(marker)?, b"1");
     Ok(())
+}
+
+#[test]
+#[ignore = "subprocess fixture used by isolated_continuous_history"]
+fn history_segment_crash_child() {
+    let path =
+        std::path::PathBuf::from(std::env::var_os("PARITY_HISTORY_SLICE_CRASH_FIXTURE").unwrap());
+    let phase = std::env::var("PARITY_HISTORY_SEGMENT_PHASE").unwrap();
+    let terminal = phase == "terminal_pending";
+    let fixture = continuous_fixture();
+    let marker = path.with_extension("ready");
+    let (_, capture) = stream_capture(
+        &path,
+        fixture.epoch.clone(),
+        8,
+        SegmentOptions {
+            group_frames: 1,
+            ..SegmentOptions::default()
+        },
+        move |event| {
+            if (terminal
+                && event["terminal"] == true
+                && event["journal_phase"] == "synced_unpublished")
+                || event["journal_phase"] == phase
+                || (phase == "published" && event.get("journal_publish").is_some())
+            {
+                std::fs::write(&marker, b"1").unwrap();
+                std::thread::sleep(Duration::from_secs(15));
+            }
+        },
+    )
+    .unwrap();
+    assert!(capture.offer(Frame::data(
+        Some(sample_trade(fixture.epoch.epoch, 1, fixture.epoch.from)),
+        vec![]
+    )));
+    if terminal {
+        capture.finish(true).unwrap();
+        panic!("parent did not terminate pending terminal control");
+    }
+    std::thread::sleep(Duration::from_secs(15));
+    panic!("parent did not terminate segmented capture fixture");
 }
 
 #[test]
@@ -256,6 +308,7 @@ async fn isolated_vertical_slice() -> anyhow::Result<()> {
     drop(journal);
     drop(db);
     let mut db = History::connect(options).await?;
+    db.reuse_staging().await?;
     let progress = db.replay(&path).await?;
     assert_eq!(progress.through, through);
     assert!(progress.sealed && progress.gap.is_none());
@@ -476,4 +529,282 @@ mod fixture {
     pub(super) fn fresh_epoch() -> parity_db::history::Epoch {
         super::fixture().epoch
     }
+}
+
+fn continuous_fixture() -> Fixture {
+    let mut fixture = fixture();
+    // An independently scoped synthetic series for each spool in the same disposable database.
+    fixture.epoch.series.specification = Uuid::new_v4();
+    fixture
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "uses the fresh disposable TimescaleDB launcher"]
+async fn isolated_continuous_history() -> anyhow::Result<()> {
+    let option: sqlx::postgres::PgConnectOptions =
+        std::env::var("PARITY_HISTORY_SLICE_URL")?.parse()?;
+    let mut db = History::connect(option.clone()).await?;
+    db.migrate().await?;
+    let path = tempfile::tempdir()?;
+    // Construct the normal fixture without modifying the series coming from analytics.
+    let mut fixture = fixture();
+    let spool_path = path.path().join("continuous");
+    let (spool, capture) = stream_capture(
+        &spool_path,
+        fixture.epoch.clone(),
+        8192,
+        SegmentOptions {
+            max_segments: 64,
+            age_ms: 80,
+            ..SegmentOptions::default()
+        },
+        |_| {},
+    )?;
+    let expected = oracle(fixture.epoch.epoch, fixture.epoch.from);
+    let manifest = fixture.epoch.clone();
+    let reader = spool
+        .clone()
+        .spawn_drain(option.clone(), DrainOptions::default(), |_| {})?;
+    let producer = tokio::task::spawn_blocking(move || {
+        let result = fixture.run_paced(3000, 1000, Some(&capture));
+        let through = capture.finish(result.is_ok())?;
+        Ok::<_, anyhow::Error>((result?, through))
+    });
+    let mut observed_before_seal = false;
+    for _ in 0..60 {
+        if db
+            .confirmed(&manifest)
+            .await?
+            .is_some_and(|p| p.through > 0 && !p.sealed)
+        {
+            observed_before_seal = !producer.is_finished();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let (sample, synced) = producer.await??;
+    let result = reader.join().expect("history reader")?;
+    assert!(
+        observed_before_seal,
+        "drainer did not make progress with producer still running"
+    );
+    assert!(result.sealed && result.gap.is_none() && result.reclaimed_segments > 1);
+    assert_eq!(result.through, synced);
+    assert_eq!(result.verified_trade_frames, sample.applied_trades);
+    let saved = db
+        .observations(manifest.stream, manifest.from, manifest.until, 4000)
+        .await?;
+    assert_eq!(saved, expected);
+    let revisions = db
+        .editions(manifest.stream, manifest.from, manifest.until, 20)
+        .await?;
+    assert_eq!(revisions.len(), 6);
+    assert_eq!(result.verified_editions, revisions.len() as u64);
+    let (pairs, remainder) = revisions.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for [provisional, finalised] in pairs {
+        assert_eq!(
+            provisional.revision.value.unwrap().phase,
+            Phase::Provisional
+        );
+        assert_eq!(finalised.revision.value.unwrap().phase, Phase::Final);
+        assert!(finalised.edition > provisional.edition);
+    }
+    assert_eq!(
+        Spool::open(&spool_path)?
+            .drain(option.clone(), DrainOptions::default(), |_| {})
+            .await?
+            .through,
+        synced
+    );
+
+    // Stop the drainer after syncing the local database witness and before removing its segment.
+    let other = continuous_fixture();
+    let with_mark = path.path().join("marked");
+    let (spool, capture) = stream_capture(
+        &with_mark,
+        other.epoch.clone(),
+        8,
+        SegmentOptions::default(),
+        |_| {},
+    )?;
+    let trade = sample_trade(other.epoch.epoch, 17, other.epoch.from);
+    assert!(capture.offer(Frame::data(Some(trade), vec![])));
+    assert_eq!(capture.finish(true)?, 2);
+    let interrupted = spool.spawn_drain(option.clone(), DrainOptions::default(), |event| {
+        assert!(
+            event.get("reclaim_marked").is_none(),
+            "reclamation interruption"
+        );
+    })?;
+    assert!(interrupted.join().is_err());
+    let already = db.confirmed(&other.epoch).await?.unwrap();
+    assert_eq!(already.through, 1);
+    let recovered = Spool::open(&with_mark)?
+        .drain(option.clone(), DrainOptions::default(), |_| {})
+        .await?;
+    assert_eq!(recovered.through, 2);
+    assert_eq!(recovered.verified_trade_frames, 1);
+    assert_eq!(
+        db.observations(other.epoch.stream, other.epoch.from, other.epoch.until, 20)
+            .await?,
+        [trade]
+    );
+
+    let capped = continuous_fixture();
+    let path_capped = path.path().join("capped");
+    let (spool, capture) = stream_capture(
+        &path_capped,
+        capped.epoch.clone(),
+        256,
+        SegmentOptions {
+            max_segments: 1,
+            group_frames: 1,
+            ..SegmentOptions::default()
+        },
+        |_| {},
+    )?;
+    for sequence in 1..=5 {
+        capture.offer(Frame::data(
+            Some(sample_trade(
+                capped.epoch.epoch,
+                sequence,
+                capped.epoch.from,
+            )),
+            vec![],
+        ));
+    }
+    assert_eq!(capture.finish(true)?, 2);
+    let recovered = spool.drain(option, DrainOptions::default(), |_| {}).await?;
+    assert_eq!(recovered.gap, Some(GapReason::SpoolFull));
+    assert_eq!(recovered.verified_trade_frames, 1);
+
+    for (phase, expected) in [
+        ("before_sync", 0),
+        ("synced_unpublished", 0),
+        ("published", 1),
+        ("terminal_pending", 1),
+    ] {
+        let spool_path = path.path().join(phase);
+        kill_at_marker(&spool_path, "history_segment_crash_child", Some(phase))?;
+        let spool = Spool::open(&spool_path)?;
+        let recovered = spool
+            .drain(
+                std::env::var("PARITY_HISTORY_SLICE_URL")?.parse()?,
+                DrainOptions::default(),
+                |_| {},
+            )
+            .await?;
+        assert_eq!(recovered.gap, Some(GapReason::ProducerStopped));
+        assert_eq!(recovered.verified_trade_frames, expected);
+        assert_eq!(
+            spool_path.join("producer.abandoned").exists(),
+            expected == 0
+        );
+    }
+
+    let corrupt = continuous_fixture();
+    let corrupt_path = path.path().join("corrupt-segment");
+    let (spool, capture) = stream_capture(
+        &corrupt_path,
+        corrupt.epoch.clone(),
+        8,
+        SegmentOptions::default(),
+        |_| {},
+    )?;
+    assert!(capture.offer(Frame::data(
+        Some(sample_trade(corrupt.epoch.epoch, 1, corrupt.epoch.from)),
+        vec![]
+    )));
+    capture.finish(true)?;
+    let segment = std::fs::read_dir(&corrupt_path)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("0000000000000000001-")
+        })
+        .unwrap();
+    let mut bytes = std::fs::read(&segment)?;
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&segment, bytes)?;
+    let error = spool
+        .drain(
+            std::env::var("PARITY_HISTORY_SLICE_URL")?.parse()?,
+            DrainOptions::default(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("checksum"));
+    assert!(segment.exists());
+    assert!(db.confirmed(&corrupt.epoch).await?.is_none());
+
+    let fault = continuous_fixture();
+    let fault_path = path.path().join("backend-terminated");
+    let (spool, capture) = stream_capture(
+        &fault_path,
+        fault.epoch.clone(),
+        8,
+        SegmentOptions::default(),
+        |_| {},
+    )?;
+    let trade = sample_trade(fault.epoch.epoch, 1, fault.epoch.from);
+    assert!(capture.offer(Frame::data(Some(trade), vec![])));
+    capture.finish(true)?;
+    let config: sqlx::postgres::PgConnectOptions =
+        std::env::var("PARITY_HISTORY_SLICE_URL")?.parse()?;
+    let mut controller = sqlx::PgConnection::connect_with(&config).await?;
+    let mut lock = controller.begin().await?;
+    sqlx::query("LOCK TABLE history_slice.receipt IN SHARE MODE")
+        .execute(&mut *lock)
+        .await?;
+    let drainer = spool.spawn_drain(
+        config.application_name("parity_history_transaction_fault"),
+        DrainOptions::default(),
+        |_| {},
+    )?;
+    let mut killed = false;
+    for _ in 0..60 {
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(&mut *lock)
+            .await?;
+        let blocked: Option<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+            AND application_name='parity_history_transaction_fault' AND wait_event_type='Lock'
+            AND query LIKE 'INSERT INTO history_slice.receipt%'",
+        )
+        .fetch_optional(&mut *lock)
+        .await?;
+        if let Some(pid) = blocked {
+            killed = sqlx::query_scalar("SELECT pg_terminate_backend($1, 1000)")
+                .bind(pid)
+                .fetch_one(&mut *lock)
+                .await?;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        killed,
+        "did not intercept a database transaction during receipt creation"
+    );
+    assert!(db.confirmed(&fault.epoch).await?.is_none());
+    assert!(
+        db.observations(fault.epoch.stream, fault.epoch.from, fault.epoch.until, 5)
+            .await?
+            .is_empty()
+    );
+    lock.rollback().await?;
+    let recovered = drainer.join().expect("transaction retry worker")?;
+    assert!(recovered.retries >= 1);
+    assert_eq!(recovered.verified_trade_frames, 1);
+    assert_eq!(
+        db.observations(fault.epoch.stream, fault.epoch.from, fault.epoch.until, 5)
+            .await?,
+        [trade]
+    );
+    Ok(())
 }

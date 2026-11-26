@@ -35,6 +35,9 @@ pub struct Sample {
     pub live_p50_ns: u128,
     pub live_p95_ns: u128,
     pub live_p99_ns: u128,
+    pub candle_p99_ns: Option<u128>,
+    pub offer_p99_ns: u128,
+    pub scheduling_p99_ns: Option<u128>,
     pub producer_seconds: f64,
 }
 
@@ -146,8 +149,8 @@ impl Fixture {
     ) -> Result<Sample> {
         use sha2::{Digest, Sha256};
         ensure!(
-            (1..=100_000).contains(&events) && (1..=30_000).contains(&rate),
-            "synthetic slice permits up to 100K frames at 30K/s logical feed time"
+            (1..=100_000).contains(&events) && (1..=100_000).contains(&rate),
+            "synthetic slice permits up to 100K frames at 100K/s logical feed time"
         );
         let start = self.epoch.from;
         ensure!(
@@ -168,6 +171,9 @@ impl Fixture {
             Some(start),
         )?;
         let mut latencies = Vec::with_capacity(events as usize);
+        let mut candle_samples = Vec::with_capacity(events as usize);
+        let mut offer_samples = Vec::with_capacity(events as usize);
+        let mut scheduling = Vec::with_capacity(if paced { events as usize } else { 0 });
         let mut count = 0;
         let mut digest = Sha256::new();
         let producer_start = Instant::now();
@@ -175,6 +181,7 @@ impl Fixture {
         {
             let trade = Cell::new(None);
             let error = Cell::new(None);
+            let candle_sample = Cell::new(None);
             let mut watermark = start;
             let mut bridge = analytics::Bridge::new(1, |update: analytics::Update| {
                 let Value::Trade { price, quantity } = update.input.value else {
@@ -195,6 +202,7 @@ impl Fixture {
                     price,
                     quantity,
                 }));
+                let measured = Instant::now();
                 let next = DateTime::from_timestamp(exchange.timestamp(), 0)
                     .expect("synthetic exchange second");
                 let advanced = if next > watermark {
@@ -203,7 +211,9 @@ impl Fixture {
                 } else {
                     Ok(())
                 };
-                match advanced.and_then(|()| update.apply(&mut self.analytics)) {
+                let result = advanced.and_then(|()| update.apply(&mut self.analytics));
+                candle_sample.set(Some(measured.elapsed().as_nanos()));
+                match result {
                     Ok(()) => true,
                     Err(cause) => {
                         error.set(Some(cause));
@@ -228,13 +238,22 @@ impl Fixture {
                 let received = start + TimeDelta::from_std(record.due)?;
                 let frame = md::Frame::new(record.bytes(), received, Instant::now())?;
                 let timing = Instant::now();
+                if paced {
+                    let due = producer_start + Duration::from_millis(group);
+                    scheduling.push(timing.saturating_duration_since(due).as_nanos());
+                }
                 self.source.on_frame(&frame, &mut bridge)?;
                 if let Some(error) = error.take() {
                     return Err(error.into());
                 }
                 let accepted = trade.take();
+                let offering = Instant::now();
                 drain(&self.notices, &self.notice_health, accepted, history);
+                offer_samples.push(offering.elapsed().as_nanos());
                 latencies.push(timing.elapsed().as_nanos());
+                if let Some(value) = candle_sample.take() {
+                    candle_samples.push(value);
+                }
                 if let Some(value) = accepted {
                     count += 1;
                     digest.update(value.price.to_le_bytes());
@@ -254,8 +273,17 @@ impl Fixture {
         }
         let producer_seconds = producer_start.elapsed().as_secs_f64();
         latencies.sort_unstable();
+        candle_samples.sort_unstable();
+        offer_samples.sort_unstable();
+        scheduling.sort_unstable();
         let quantile =
             |percentile: usize| latencies[(latencies.len() * percentile).div_ceil(100) - 1];
+        let p99 = |samples: &[u128]| {
+            samples
+                .len()
+                .checked_sub(1)
+                .map(|_| samples[(samples.len() * 99).div_ceil(100) - 1])
+        };
         Ok(Sample {
             offered_frames: events,
             applied_trades: count,
@@ -264,6 +292,9 @@ impl Fixture {
             live_p50_ns: quantile(50),
             live_p95_ns: quantile(95),
             live_p99_ns: quantile(99),
+            candle_p99_ns: p99(&candle_samples),
+            offer_p99_ns: p99(&offer_samples).unwrap_or(0),
+            scheduling_p99_ns: p99(&scheduling),
             producer_seconds,
         })
     }

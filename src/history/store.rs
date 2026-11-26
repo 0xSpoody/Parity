@@ -1,4 +1,4 @@
-use std::{fmt, fmt::Write as _, net::IpAddr, path::Path};
+use std::{fmt, fmt::Write as _, net::IpAddr, path::Path, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -9,11 +9,38 @@ use uuid::Uuid;
 
 use crate::analytics::{HistoricalRevision, SeriesKey};
 
-use super::{Epoch, Frame, GapReason, Journal, MAX_BATCH, Trade};
+use super::{Epoch, Frame, GapReason, Journal, MAX_CONTINUOUS_BATCH, Trade};
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./history-migrations");
 
-pub struct History(PgConnection);
+pub struct History(PgConnection, bool);
+
+const STAGE_COLUMNS: &str =
+    "position bigint PRIMARY KEY, digest bytea, effective timestamptz, body jsonb";
+
+#[derive(Default, Serialize)]
+pub struct BatchProfile {
+    pub frames: usize,
+    pub copy_bytes: usize,
+    pub copy_encode_ns: u128,
+    pub transaction_begin_ns: u128,
+    pub stream_lock_ns: u128,
+    pub stage_ns: u128,
+    pub copy_ns: u128,
+    pub receipts_match_ns: u128,
+    pub identity_ns: u128,
+    pub observation_ns: u128,
+    pub candle_ns: u128,
+    pub receipt_write_ns: u128,
+    pub checkpoint_ns: u128,
+    pub commit_ns: u128,
+}
+
+fn lap(timer: &mut Instant) -> u128 {
+    std::mem::replace(timer, Instant::now())
+        .elapsed()
+        .as_nanos()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Progress {
@@ -41,6 +68,21 @@ impl fmt::Display for Conflict {
 impl std::error::Error for Conflict {}
 
 impl History {
+    pub async fn confirmed(&mut self, epoch: &Epoch) -> Result<Option<Progress>> {
+        let result: Option<(Json<Epoch>, i64, bool, Option<String>)> = sqlx::query_as(
+            "SELECT manifest,through,sealed,gap_reason FROM history_slice.epoch WHERE stream=$1 AND id=$2",
+        ).bind(epoch.stream).bind(epoch.epoch).fetch_optional(&mut self.0).await?;
+        result
+            .map(|(manifest, through, sealed, gap)| {
+                ensure!(
+                    manifest.0 == *epoch,
+                    "database epoch differs from journal manifest"
+                );
+                progress(epoch, through, sealed, gap.as_deref())
+            })
+            .transpose()
+    }
+
     pub async fn connect(options: PgConnectOptions) -> Result<Self> {
         let host = options.get_host().parse::<IpAddr>().ok();
         let suffix = options
@@ -72,7 +114,19 @@ impl History {
         )
         .execute(&mut db)
         .await?;
-        Ok(Self(db))
+        Ok(Self(db, false))
+    }
+
+    pub async fn reuse_staging(&mut self) -> Result<()> {
+        if !self.1 {
+            sqlx::raw_sql(&format!(
+                "CREATE TEMP TABLE stage_history({STAGE_COLUMNS}) ON COMMIT DELETE ROWS"
+            ))
+            .execute(&mut self.0)
+            .await?;
+            self.1 = true;
+        }
+        Ok(())
     }
 
     pub async fn migrate(&mut self) -> Result<()> {
@@ -87,25 +141,48 @@ impl History {
 
     /// Replay the finite journal. A connection failure leaves the journal intact for the next attempt.
     pub async fn replay(&mut self, path: &Path) -> Result<Progress> {
+        self.replay_measured(path, |_| {}).await
+    }
+
+    pub async fn replay_measured(
+        &mut self,
+        path: &Path,
+        mut emit: impl FnMut(serde_json::Value),
+    ) -> Result<Progress> {
+        let mut timer = Instant::now();
         let mut journal = Journal::open(path)?;
         journal.recover()?;
+        emit(serde_json::json!({"recovery_scan_ns": lap(&mut timer)}));
         let epoch = journal.epoch().clone();
         let mut progress = None;
         loop {
+            let read = Instant::now();
             let batch = journal.read_batch()?;
             if batch.is_empty() {
                 break;
             }
-            progress = Some(self.persist(&epoch, &batch).await?);
+            let read = read.elapsed().as_nanos();
+            let (recorded, profile) = self.persist_profiled(&epoch, &batch).await?;
+            emit(serde_json::json!({"decode_and_checksum_ns": read,"persist":profile}));
+            progress = Some(recorded);
         }
         progress.context("journal missing terminal receipt")
     }
 
     /// The return value follows a synchronous database commit, including exact replay.
     pub async fn persist(&mut self, epoch: &Epoch, batch: &[(i64, Frame)]) -> Result<Progress> {
+        Ok(self.persist_profiled(epoch, batch).await?.0)
+    }
+
+    pub async fn persist_profiled(
+        &mut self,
+        epoch: &Epoch,
+        batch: &[(i64, Frame)],
+    ) -> Result<(Progress, BatchProfile)> {
+        let mut timer = Instant::now();
         epoch.validate()?;
         ensure!(
-            !batch.is_empty() && batch.len() <= MAX_BATCH,
+            !batch.is_empty() && batch.len() <= MAX_CONTINUOUS_BATCH,
             "invalid history batch size"
         );
         let first = batch[0].0;
@@ -133,11 +210,30 @@ impl History {
                 body.replace('\\', "\\\\")
             )?;
         }
+        let mut profile = BatchProfile {
+            frames: batch.len(),
+            copy_bytes: copy.len(),
+            copy_encode_ns: lap(&mut timer),
+            ..BatchProfile::default()
+        };
         let mut tx = self.0.begin().await?;
-        match apply(&mut tx, epoch, first, &copy).await {
+        profile.transaction_begin_ns = lap(&mut timer);
+        match apply(
+            &mut tx,
+            epoch,
+            first,
+            batch.last().expect("nonempty batch").0,
+            &copy,
+            self.1,
+            &mut profile,
+        )
+        .await
+        {
             Ok(progress) => {
+                let commit = Instant::now();
                 tx.commit().await?;
-                Ok(progress)
+                profile.commit_ns = commit.elapsed().as_nanos();
+                Ok((progress, profile))
             }
             Err(error) => {
                 tx.rollback().await?;
@@ -226,7 +322,16 @@ fn validate_read(from: DateTime<Utc>, until: DateTime<Utc>, limit: i64) -> Resul
     Ok(())
 }
 
-async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> Result<Progress> {
+async fn apply(
+    db: &mut PgConnection,
+    epoch: &Epoch,
+    first: i64,
+    last: i64,
+    copy: &str,
+    reuse_stage: bool,
+    profile: &mut BatchProfile,
+) -> Result<Progress> {
+    let mut timer = Instant::now();
     sqlx::query(
         "INSERT INTO history_slice.stream (id,series) VALUES ($1,$2) ON CONFLICT (id) DO NOTHING",
     )
@@ -288,16 +393,35 @@ async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> 
         return Err(Conflict("history checkpoint would skip positions").into());
     }
 
-    sqlx::raw_sql("CREATE TEMP TABLE stage_history(position bigint PRIMARY KEY, digest bytea, effective timestamptz, body jsonb) ON COMMIT DROP")
-        .execute(&mut *db).await?;
+    profile.stream_lock_ns = lap(&mut timer);
+    if !reuse_stage {
+        sqlx::raw_sql(&format!(
+            "CREATE TEMP TABLE stage_history({STAGE_COLUMNS}) ON COMMIT DROP"
+        ))
+        .execute(&mut *db)
+        .await?;
+    }
+    profile.stage_ns = lap(&mut timer);
     let mut writer = db.copy_in_raw("COPY stage_history FROM STDIN").await?;
     writer.send(copy.as_bytes()).await?;
     writer.finish().await?;
-    let (last, bad_retry): (i64, bool) = sqlx::query_as(
-        "SELECT max(s.position), coalesce(bool_or(s.position <= $3 AND
-                 (r.digest IS DISTINCT FROM s.digest OR r.body IS DISTINCT FROM s.body)), false)
-         FROM stage_history s LEFT JOIN history_slice.receipt r ON r.stream=$1 AND r.epoch=$2 AND r.position=s.position")
-        .bind(epoch.stream).bind(epoch.epoch).bind(through).fetch_one(&mut *db).await?;
+    profile.copy_ns = lap(&mut timer);
+    let bad_retry = if !reuse_stage || first <= through {
+        sqlx::query_scalar(
+            "SELECT coalesce(bool_or(s.position <= $3 AND
+                (r.digest IS DISTINCT FROM s.digest OR r.body IS DISTINCT FROM s.body)), false)
+             FROM stage_history s LEFT JOIN history_slice.receipt r
+             ON r.stream=$1 AND r.epoch=$2 AND r.position=s.position",
+        )
+        .bind(epoch.stream)
+        .bind(epoch.epoch)
+        .bind(through)
+        .fetch_one(&mut *db)
+        .await?
+    } else {
+        false
+    };
+    profile.receipts_match_ns = lap(&mut timer);
     if bad_retry {
         return Err(Conflict("immutable history receipt conflict").into());
     }
@@ -308,7 +432,7 @@ async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> 
         return Err(Conflict("retired history epoch cannot append").into());
     }
 
-    let conflicting_trade: bool = sqlx::query_scalar(
+    const IDENTITY_INSERT: &str =
         "WITH trades AS (
              SELECT position, effective, body->'trade' AS trade FROM stage_history
              WHERE position > $2 AND body->'trade' <> 'null'::jsonb
@@ -318,12 +442,27 @@ async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> 
              INSERT INTO history_slice.observation_identity (stream,identity,effective,body)
              SELECT $1, trade->'id', effective, trade FROM first_trade
              ON CONFLICT DO NOTHING RETURNING identity,body
-         )
+         )";
+    let comparison = if reuse_stage {
+        // An insert already returns the exact stored body. Probe the global identity
+        // index only for keys that existed before this transaction.
+        "SELECT EXISTS (SELECT 1 FROM trades t
+            LEFT JOIN added a ON a.identity=t.trade->'id'
+            WHERE coalesce(a.body,(SELECT i.body FROM history_slice.observation_identity i
+                WHERE i.stream=$1 AND i.identity=t.trade->'id')) IS DISTINCT FROM t.trade)"
+    } else {
+        "
          SELECT EXISTS (SELECT 1 FROM trades t
              LEFT JOIN added a ON a.identity=t.trade->'id'
              LEFT JOIN history_slice.observation_identity i ON i.stream=$1 AND i.identity=t.trade->'id'
-             WHERE coalesce(a.body,i.body) IS DISTINCT FROM t.trade)")
-        .bind(epoch.stream).bind(through).fetch_one(&mut *db).await?;
+             WHERE coalesce(a.body,i.body) IS DISTINCT FROM t.trade)"
+    };
+    let conflicting_trade: bool = sqlx::query_scalar(&format!("{IDENTITY_INSERT} {comparison}"))
+        .bind(epoch.stream)
+        .bind(through)
+        .fetch_one(&mut *db)
+        .await?;
+    profile.identity_ns = lap(&mut timer);
     if conflicting_trade {
         return Err(Conflict("same observation identity with different time or body").into());
     }
@@ -338,6 +477,7 @@ async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> 
     .bind(through)
     .execute(&mut *db)
     .await?;
+    profile.observation_ns = lap(&mut timer);
 
     let (inserted_editions, bad_edition): (i64, bool) = sqlx::query_as(
         "WITH edits AS (
@@ -359,6 +499,7 @@ async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> 
              RETURNING 1
          ) SELECT (SELECT count(*) FROM inserted), EXISTS (SELECT 1 FROM bad)")
         .bind(epoch.stream).bind(epoch.epoch).bind(through).bind(edition).fetch_one(&mut *db).await?;
+    profile.candle_ns = lap(&mut timer);
     if bad_edition {
         return Err(Conflict("candle producer revision did not advance").into());
     }
@@ -371,6 +512,7 @@ async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> 
     .bind(through)
     .execute(&mut *db)
     .await?;
+    profile.receipt_write_ns = lap(&mut timer);
 
     let (sealed, gap): (bool, Option<String>) = sqlx::query_as(
         "SELECT body->'close' <> 'null'::jsonb, body->'close'->>'gap' FROM stage_history WHERE position=$1")
@@ -383,6 +525,7 @@ async fn apply(db: &mut PgConnection, epoch: &Epoch, first: i64, copy: &str) -> 
         .bind(inserted_editions)
         .execute(&mut *db)
         .await?;
+    profile.checkpoint_ns = lap(&mut timer);
     progress(epoch, last, sealed, gap.as_deref())
 }
 
