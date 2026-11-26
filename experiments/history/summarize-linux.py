@@ -128,12 +128,23 @@ def summarize(path):
             for stage in ("crash-prefix", "compressed-correction", "retention"):
                 if not any(row.get("verified") for row in trials.get(stage, [])):
                     raise SystemExit(f"{name} reported success without a verified {stage} probe")
-        if mode == "recovery":
+        if mode in ("recovery", "query"):
             required_reads = ["chart-window-oracle"]
-            if name == "clickhouse":
+            if mode == "recovery" and name == "clickhouse":
                 required_reads.append("unmerged-read-paths")
             if any(not any(row.get("verified") for row in trials.get(stage, [])) for stage in required_reads):
                 raise SystemExit(f"{name} reported success without the required chart and replay reads")
+        if mode == "query":
+            required = ["verify"]
+            for stage in ("chart-window-unbounded", "chart-window-bounded"):
+                if not any(row.get("completed") == 200 and row.get("delivered_rows") == 200000
+                           for row in trials.get(stage, [])):
+                    raise SystemExit(f"{name} reported success without complete {stage} samples")
+            if name == "timescale":
+                required.append("compressed-verify")
+                for stage in ("compressed-correction", "retention", "retained-chart"):
+                    if not any(row.get("verified") for row in trials.get(stage, [])):
+                        raise SystemExit(f"{name} reported success without a verified {stage} probe")
         if any(oracle(trials, stage) is None for stage in required):
             raise SystemExit(f"{name} reported success without all required oracles")
 

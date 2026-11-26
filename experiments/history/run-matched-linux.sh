@@ -10,6 +10,7 @@ case "$mode" in
     standard) default_rows=1000000; default_candles=155000; max_rows=2000000; max_candles=200000; minutes=30; base_gib=10 ;;
     extended) default_rows=10000000; default_candles=200000; max_rows=10000000; max_candles=200000; minutes=40; base_gib=12 ;;
     recovery) default_rows=1000000; default_candles=155000; max_rows=2000000; max_candles=200000; minutes=30; base_gib=10 ;;
+    query) default_rows=10000; default_candles=155000; max_rows=250000; max_candles=200000; minutes=15; base_gib=8 ;;
     *) printf 'Unknown workload mode\n' >&2; exit 2 ;;
 esac
 bounded_number() {
@@ -22,6 +23,7 @@ bounded_number() {
 rows=$(bounded_number "${PARITY_HISTORY_OBSERVATIONS:-0}" "$default_rows" 10000 "$max_rows")
 min_candles=2800
 if [[ "$mode" == recovery ]]; then min_candles=14000; fi
+if [[ "$mode" == query ]]; then min_candles=50000; fi
 candles=$(bounded_number "${PARITY_HISTORY_CANDLES:-0}" "$default_candles" "$min_candles" "$max_candles")
 if [[ "$mode" == extended ]] && ((rows <= 2000000)); then base_gib=10; fi
 [[ "$(uname -s):$(uname -m)" == Linux:x86_64 ]]

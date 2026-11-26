@@ -115,7 +115,7 @@ quest_volume_root() {
 compare_chart_window() {
     trial chart-window-oracle verify-chart-window "$engine" --candles "$candles"
     local from until original bounded from_expr until_expr query variant sample
-    read -r from until < <(python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["from_us"],x["until_us"])' +        "$out/chart-window-oracle.jsonl")
+    read -r from until <<< "$(python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["from_us"],x["until_us"])' "$out/chart-window-oracle.jsonl")"
     [[ "$from" =~ ^[0-9]+$ && "$until" =~ ^[0-9]+$ ]]
     trial chart-window-unbounded read "$engine" --series 1 --count 1000 --samples 200
     trial chart-window-bounded read "$engine" --series 1 --count 1000 --samples 200 \
@@ -176,6 +176,79 @@ compare_chart_window() {
         ch 'SYSTEM FLUSH LOGS' >/dev/null
         ch "SELECT query_id,query_duration_ms,read_rows,read_bytes,result_rows,memory_usage FROM system.query_log WHERE type='QueryFinish' AND startsWith(query_id,'chart-window-') ORDER BY query_id FORMAT JSONEachRow" > "$out/chart-server-plan.jsonl"
     fi
+}
+scoped_maintenance() {
+    local pg_db=$1 chunk from_us until_us retained_from retained_until started_ns
+    started_ns=$(date +%s%N)
+    case "$engine" in
+        clickhouse)
+            ch 'OPTIMIZE TABLE parity_history_restore.history_candles PARTITION 200501 FINAL'
+            ch "SELECT sum(rows),sum(bytes_on_disk),sum(data_uncompressed_bytes) FROM system.parts WHERE active AND database='parity_history_restore' AND table='history_candles' AND partition='200501'" > "$out/compressed-partition.txt"
+            ;;
+        timescale)
+            chunk=$(pg "$pg_db" 'SELECT tableoid::regclass::text FROM history_candles WHERE id=15 AND rev=1')
+            [[ "$chunk" =~ ^_timescaledb_internal\._hyper_[0-9]+_[0-9]+_chunk$ ]]
+            pg "$pg_db" "ALTER TABLE history_candles SET (timescaledb.enable_columnstore=true,timescaledb.segmentby='series',timescaledb.orderby='ts DESC,id DESC,rev DESC')"
+            pg "$pg_db" "CALL convert_to_columnstore('$chunk')"
+            pg "$pg_db" "SELECT * FROM chunk_compression_stats('history_candles') WHERE chunk_name=split_part('$chunk','.',2)" > "$out/compressed-partition.txt"
+            ;;
+        quest)
+            quest "ALTER TABLE history_candles CONVERT PARTITION TO PARQUET LIST '2005-01'"
+            for _ in {1..40}; do
+                quest "SELECT isParquet,diskSize FROM table_partitions('history_candles') WHERE name='2005-01'" > "$out/compressed-partition.json"
+                if python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["dataset"]; sys.exit(not (len(d)==1 and d[0][0] is True))' \
+                    "$out/compressed-partition.json"; then break; fi
+                sleep 1
+            done
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["dataset"][0][0] is True' "$out/compressed-partition.json"
+            ;;
+    esac
+    printf '{"stage":"maintenance","elapsed_ms":%d}\n' "$((($(date +%s%N)-started_ns)/1000000))" \
+        > "$out/maintenance-summary.json"
+    trial compressed-verify verify "$engine" --observations "$rows" --candles "$candles"
+    trial compressed-correction amend-probe "$engine"
+    from_us=$(date -u -d '2005-01-01' +%s)000000
+    until_us=$(date -u -d '2005-02-01' +%s)000000
+    local drop_sql=''
+    if [[ "$engine" == timescale ]]; then
+        until_us=$(pg "$pg_db" "SELECT (extract(epoch FROM range_end)*1000000)::bigint FROM timescaledb_information.chunks WHERE chunk_name=split_part('$chunk','.',2)")
+        [[ "$until_us" =~ ^[0-9]+$ ]]
+        drop_sql="SELECT drop_chunks('history_candles',older_than=>TIMESTAMPTZ 'epoch' + $until_us * INTERVAL '1 microsecond')"
+    fi
+    local -a reader=(read "$engine" --series 6 --count 100 --samples 120 --readers 5)
+    if ((candles >= 50000)); then
+        trial retention-window-oracle verify-chart-window "$engine" --candles "$candles" --series 14
+        read -r retained_from retained_until <<< "$(python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["from_us"],x["until_us"])' "$out/retention-window-oracle.jsonl")"
+        ((retained_from >= until_us && retained_until > retained_from))
+        reader=(read "$engine" --series 14 --count 1000 --samples 120 --readers 5
+            --from-us "$retained_from" --until-us "$retained_until")
+    fi
+    trial retention-readers "${reader[@]}" &
+    writer=$!
+    sleep 0.2
+    local delete_exit=0 reader_exit=0
+    started_ns=$(date +%s%N)
+    case "$engine" in
+        clickhouse) ch 'ALTER TABLE parity_history_restore.history_candles DROP PARTITION 200501' > "$out/retention-operation.txt" ;;
+        timescale) pg "$pg_db" "$drop_sql" > "$out/retention-operation.txt" 2> "$out/retention-operation.stderr" || delete_exit=$? ;;
+        quest) quest "ALTER TABLE history_candles DROP PARTITION LIST '2005-01'" > "$out/retention-operation.txt" ;;
+    esac
+    printf '{"stage":"scoped_delete","elapsed_ms":%d,"first_exit":%d}\n' \
+        "$((($(date +%s%N)-started_ns)/1000000))" "$delete_exit" > "$out/retention-timing.json"
+    wait "$writer" || reader_exit=$?
+    writer=
+    if ((delete_exit || reader_exit)); then
+        printf '{"stage":"concurrent_retention","delete_exit":%d,"reader_exit":%d}\n' "$delete_exit" "$reader_exit" >> "$out/performance-failures.jsonl"
+        performance_failed=1
+    fi
+    if ((delete_exit)); then
+        pg "$pg_db" "$drop_sql" > "$out/retention-after-reader-drain.txt"
+    fi
+    trial retention verify-retention "$engine" --candles "$candles" --from-us "$from_us" --until-us "$until_us"
+    if ((candles >= 50000)); then
+        trial retained-chart verify-chart-window "$engine" --candles "$candles" --series 14
+    fi
+    visible retained-observations "$rows"
 }
 
 case "$engine" in
@@ -254,7 +327,7 @@ if [[ "$engine" == clickhouse ]]; then
 fi
 snapshot before
 
-if [[ "$mode" == recovery ]]; then
+if [[ "$mode" == recovery || "$mode" == query ]]; then
     set +e
     (set -e; compare_chart_window)
     status=$?
@@ -263,6 +336,10 @@ if [[ "$mode" == recovery ]]; then
         printf '{"stage":"bounded_chart_comparison","exit_code":%d}\n' "$status" >> "$out/performance-failures.jsonl"
         performance_failed=1
     fi
+fi
+if [[ "$mode" == query ]]; then
+    if [[ "$engine" == timescale ]]; then scoped_maintenance postgres; fi
+    exit "$performance_failed"
 fi
 
 chart_rows=1000
@@ -492,58 +569,7 @@ trial restored verify "$engine" --observations "$rows" --candles "$candles"
 printf '{"stage":"restore","seconds":%d,"verified_rows":%d}\n' \
     "$(( $(date +%s)-restore_start ))" "$rows" > "$out/restore-summary.json"
 
-if [[ "$mode" != extended && "$mode" != recovery ]]; then exit 0; fi
-case "$engine" in
-    clickhouse)
-        ch 'OPTIMIZE TABLE parity_history_restore.history_candles PARTITION 200501 FINAL'
-        ch "SELECT sum(rows),sum(bytes_on_disk),sum(data_uncompressed_bytes) FROM system.parts WHERE active AND database='parity_history_restore' AND table='history_candles' AND partition='200501'" > "$out/compressed-partition.txt"
-        ;;
-    timescale)
-        chunk=$(pg parity_history_restore 'SELECT tableoid::regclass::text FROM history_candles WHERE id=15 AND rev=1')
-        [[ "$chunk" =~ ^_timescaledb_internal\._hyper_[0-9]+_[0-9]+_chunk$ ]]
-        pg parity_history_restore "ALTER TABLE history_candles SET (timescaledb.enable_columnstore=true,timescaledb.segmentby='series',timescaledb.orderby='ts DESC,id DESC,rev DESC')"
-        pg parity_history_restore "CALL convert_to_columnstore('$chunk')"
-        pg parity_history_restore "SELECT * FROM chunk_compression_stats('history_candles') WHERE chunk_name=split_part('$chunk','.',2)" > "$out/compressed-partition.txt"
-        ;;
-    quest)
-        quest "ALTER TABLE history_candles CONVERT PARTITION TO PARQUET LIST '2005-01'"
-        for _ in {1..40}; do
-            quest "SELECT isParquet,diskSize FROM table_partitions('history_candles') WHERE name='2005-01'" > "$out/compressed-partition.json"
-            if python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["dataset"]; sys.exit(not (len(d)==1 and d[0][0] is True))' \
-                "$out/compressed-partition.json"; then break; fi
-            sleep 1
-        done
-        python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["dataset"][0][0] is True' "$out/compressed-partition.json"
-        ;;
-esac
-trial compressed-verify verify "$engine" --observations "$rows" --candles "$candles"
-trial compressed-correction amend-probe "$engine"
-
-# Measure a scoped deletion only on the restored copy. Exact rows outside the
-# deleted range are checked using each engine's physical partition boundaries.
-from_us=$(date -u -d '2005-01-01' +%s)000000
-until_us=$(date -u -d '2005-02-01' +%s)000000
-retained_series=6
-retained_page=100
-if ((candles>42000)); then retained_series=14; retained_page=1000; fi
-trial retention-readers read "$engine" --series "$retained_series" --count "$retained_page" --samples 120 --readers 5 &
-writer=$!
-sleep 0.2
-case "$engine" in
-    clickhouse)
-        ch 'ALTER TABLE parity_history_restore.history_candles DROP PARTITION 200501' > "$out/retention-operation.txt"
-        ;;
-    timescale)
-        until_us=$(pg parity_history_restore "SELECT (extract(epoch FROM range_end)*1000000)::bigint FROM timescaledb_information.chunks WHERE chunk_name=split_part('$chunk','.',2)")
-        [[ "$until_us" =~ ^[0-9]+$ ]]
-        pg parity_history_restore "SELECT drop_chunks('history_candles',older_than=>TIMESTAMPTZ 'epoch' + $until_us * INTERVAL '1 microsecond')" > "$out/retention-operation.txt"
-        ;;
-    quest)
-        quest "ALTER TABLE history_candles DROP PARTITION LIST '2005-01'" > "$out/retention-operation.txt"
-        ;;
-esac
-wait "$writer"
-writer=
-trial retention verify-retention "$engine" --candles "$candles" --from-us "$from_us" --until-us "$until_us"
-visible retained-observations "$rows"
+if [[ "$mode" == extended || "$mode" == recovery ]]; then
+    scoped_maintenance parity_history_restore
+fi
 exit "$performance_failed"

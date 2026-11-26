@@ -72,6 +72,39 @@ The extended million-row round ran at `4612fd43941bf12489022c89e62d5c9b8e0c4485`
 
 The separate recovery workflow uses the same one-million-observation corpus and all exact oracles. It isolates restoration, active-writer failure, maintenance and retention from exploratory concurrency. QuestDB uses the hosted runner's GNU tar against its label-verified isolated Docker volume while its checkpointed process is paused. It restores into a new labeled volume and checks the checkpoint marker was consumed. The recovery job also compares a bounded calendar window and the original chart query for all three candidates, with independent equality of the returned page and server plan evidence.
 
+### Matched crash and restore
+
+The recovery job ran all three candidates sequentially on one AMD EPYC 9V45 runner at `8d89b6545e0b0be5384c49ef682a9db41ffb6035`. All three matched the initial, post-crash and restored digests. The restored copies held 1,007,400 observations and 177,144 complete candle records, including 22,144 additional editions. During active-writer server failure, each engine retained the exact 100 acknowledged records before replay. The independent query oracle covered fifteen candle series, two pages per series, aggregate trade quantity and all seven raw-history shapes. [Recovery run](https://github.com/0xSpoody/Parity/actions/runs/45815147486)
+
+| Candidate | Backup | Restore through exact oracle | Maintenance and correction | Scoped retention |
+| --- | --- | ---: | --- | --- |
+| ClickHouse | Native directory, 81,087,456 bytes in 7 s | 126 s | January part merge and four exact editions after correction | Passed. Removed 24,979 rows and verified the remaining 152,166. |
+| TimescaleDB | Logical dump, 63,151,438 bytes in 8 s | 63 s | Columnstore conversion and four exact editions after correction | Concurrent unbounded read and chunk-drop lock acquisition deadlocked. |
+| QuestDB | Checkpoint sparse archive, 1,918,556,160 bytes in 11 s | 43 s | January Parquet partition and four exact editions after correction | Passed. Removed 24,979 rows and verified the remaining 152,166 with the same digests as ClickHouse. |
+
+ClickHouse async restore reached `RESTORED` after reading 46,427 files. TimescaleDB restored into a database created from `template0` and passed both restore helpers. The logical dump's SHA-256 was `3f3ee3bde9b094d46acaf044e8478c5bfebc1b342cb0ccb5b72102080aacf336`. QuestDB's source archive contained 55 checkpoint entries and 31,260 database entries. It restored into a fresh volume and consumed the restore marker. The sparse archive's SHA-256 was `727729535672cebf9fca5be20eb74dc632f72aa9a8c054dde043c8e77551456c`. Archive files remained on the disposable runner. The evidence preserves sizes, status, hashes and exact restored-row receipts. Artifact 15116990807 has verified SHA-256 `61b523e623021ae9e429529e4cc85f0ae1d38974d8640cb52b22d5993be37a10`.
+
+With merges stopped, ClickHouse had 1,000,456 physical observations against 1,000,000 logical observations, and 177,149 physical candle rows against 177,144 exact editions. The fixture replayed three editions of candle 41,987, then verified full edition reads, both latest-revision pages in each series, the aggregate and all seven raw shapes. The logical read paths use `FINAL` before revision selection or aggregation. Direct physical counts include retries. Those stored duplicates add bytes, merge work and read-time reconciliation. They must never appear on the public historical query boundary.
+
+The recovery workflow had a nonzero exit for each candidate because a shell argument error stopped the chart timing stage after the verified equal-page stage. TimescaleDB also hit a lock-order deadlock while dropping the oldest portion under the unbounded readers. The targeted follow-up retains the full 155,000-candle fixture, loads 10,000 observations, and compares original and bounded reads on one runner. It tests TimescaleDB retention with explicitly disjoint reader windows and preserves any retry after reader drain as separate evidence. It avoids rerunning the already verified million-row archives.
+
+The extended round acknowledged the initial million observations at 21,047/s for ClickHouse, 19,149/s for TimescaleDB and 24,847/s for QuestDB. These are a second round on different hosted hardware. For later ingestion cells, each engine received 100,000 inputs per setting. All reported cells reached their expected visible counts. ClickHouse stopped before those cells.
+
+| Batch size / offered observations per second | TimescaleDB acknowledged/s | QuestDB acknowledged/s |
+| --- | ---: | ---: |
+| 100 / 10,000 | 9,991 | 9,996 |
+| 1,000 / 50,000 | 22,223 | 33,822 |
+| 5,000 / 100,000 | 19,292 | 49,651 |
+| 10,000 / 250,000 | 20,042 | 62,014 |
+
+The two largest batch cells had only 20 and 10 batches. QuestDB's 62,014/s is a short 100,000-record trial and does not establish a sustainable session rate. At the equivalent 10,000-row batch, after-dispatch maxima were 573 ms for TimescaleDB and 67 ms for QuestDB.
+
+### Chart query planning and pruning
+
+A new bounded query requests the same series, revision semantics, order and 1,000-row limit. Its half-open UTC bounds cover full requested days, from 9 February through 1 March 2005 for this fixture. Both original and bounded results must equal the independent latest-revision page. The times and plan controls are separate from the standard baseline.
+
+An isolated Windows functional check returned the same 1,000-row hash for TimescaleDB and QuestDB. In one TimescaleDB Windows plan sample per setting, the unbounded query used 1,015 chunk index scans and took 2,802 ms to plan. The bounded literal used one chunk and took 8.45 ms to plan. A forced custom plan used one chunk and took 7.99 ms. A newly created forced generic plan used one visible chunk but took 2,902 ms to plan. These single invocations exercise the commands and illustrate plan generation. Cache state varied. They measure neither a stable Windows tail nor reuse of a fully cached parameterized generic plan. The Linux probes hold the source, range and SQL shape constant and report actual plan nodes, chosen indexes, buffer counters and timing. [PostgreSQL prepared plans](https://www.postgresql.org/docs/18/sql-prepare.html) [Lock-table sizing](https://www.postgresql.org/docs/18/runtime-config-locks.html)
+
 ### Million-row latency and resource measurements
 
 | Candidate | Load batch ACK p50 / p95 / p99 / p99.9 / max | Load scheduled to ACK p99 | Late writes over 5 ms | Rust row generation / serialization p50, 1,000 rows |
@@ -113,7 +146,9 @@ These use active compressed parts for ClickHouse, allocated hypertable and index
 - [x] Audit the 218 staged blobs, preserve 64 reference hashes and verify the initial private push.
 - [x] Retrieve and preserve the first smoke failure with both successful candidate outputs.
 - [x] Verify ClickHouse on Linux and pass the full three-engine smoke and restart comparison.
-- [ ] Verify a network fault that leaves a commit visible without a corresponding acknowledgement.
+- [x] Verify network faults that cut off successful responses before the clients receive them.
+- [x] Restore all three Linux candidates and match every observation and candle edition.
+- [ ] Complete the targeted chart and TimescaleDB retention comparison.
 - [ ] Execute all three candidates on one Linux filesystem and verify the fair decision matrix.
 - [ ] Obtain approval of the initial historical engine before final storage implementation.
 
@@ -290,6 +325,10 @@ A 50,000/s input multiplies the estimates by five. At 100,000/s they multiply by
 | 100K/s for 6.5 hours/day | 2.34B / 234 GB | 5.15 TB | 58.97 TB |
 
 Apply `average rate × active seconds × permitted retention × measured bytes` to trades, quotes, depth, open interest and statistics separately. Add candle rows and their revisions by interval and methodology. Add every retained replica and independent backup, and reserve measured merge and restore scratch headroom. An allowance of two full copies plus temporary space equal to half a copy is 2.5 times one retained copy before backups. Revisit depth retention first if full-depth capacity dominates, subject to source permissions and required replay semantics. Keep Parquet exports and offline DuckDB queries on a future versioned, licensed and independently restored boundary.
+
+For a separate hypothetical candle workload, assume 100,000 finalized candles per active day and the standard fixture's 14.29% additional editions. That yields about 28.8 million stored editions over 252 days. Multiplying by observed bytes per edition gives 2.60 GB in ClickHouse parts, 36.86 GB in TimescaleDB rowstore and indexes, and 63.10 GB in QuestDB native partitions. Every additional retained edition carries storage and recovery cost. These estimates exclude ingestion journals, WAL, maintenance, metadata, archive copies, transfers and retention scoped to legal holds. At the standard snapshot, Timescale's WAL alone occupied about 1.06 GB. Size rolling logs from measured log generation, checkpoint, replication and outage history. Avoid scaling the snapshot WAL capacity as a per-row constant.
+
+The ten-million-observation workload faces a separate time limit even if optional runner software frees enough disk. In the standard run ClickHouse verified the first million observation rows in 69.75 s and 1,148,400 post-restart observation rows in 135.56 s, excluding candle and query checks. Straight-line planning estimates based on the latter rate give about 19.7 minutes for one 10M observation pass. The measured code allows 12 minutes per Rust trial and 40 minutes per extended candidate, which must include multiple full oracles and restoration. This is a sizing estimate, not a claim that larger queries scale linearly. A 10M run needs proven scratch headroom and a planned verification time budget before dispatch. A free-disk increase alone does not establish that capacity.
 
 | Mandatory gate or workload | TimescaleDB | QuestDB | ClickHouse |
 | --- | --- | --- | --- |

@@ -158,6 +158,8 @@ enum Command {
         engine: Engine,
         #[arg(long)]
         candles: u64,
+        #[arg(long, default_value_t = 1)]
+        series: i64,
     },
     /// Replay the latest candle's editions and exercise all logical read paths with merges stopped.
     ProbeUnmergedReads {
@@ -476,10 +478,14 @@ async fn main() -> Result<()> {
             }
             std::process::exit(75);
         }
-        Command::VerifyChartWindow { engine, candles } => {
+        Command::VerifyChartWindow {
+            engine,
+            candles,
+            series,
+        } => {
             limits(128, candles)?;
             let mut conn = Database::new(engine)?.session().await?;
-            verify_chart_window(&mut conn, candles).await?;
+            verify_chart_window(&mut conn, candles, series).await?;
         }
         Command::ProbeUnmergedReads {
             engine,
@@ -793,9 +799,13 @@ async fn verify(conn: &mut Session, observations: u64, candles: u64) -> Result<(
     Ok(())
 }
 
-async fn verify_chart_window(conn: &mut Session, candles: u64) -> Result<()> {
-    let lane: Vec<_> = candle_history((1..candles.min(42000)).step_by(14)).collect();
-    let expected = model::latest(&lane, 1, (i64::MAX, i64::MAX), 1000);
+async fn verify_chart_window(conn: &mut Session, candles: u64, series: i64) -> Result<()> {
+    let lane: Vec<_> = match series {
+        1 => candle_history((1..candles.min(42000)).step_by(14)).collect(),
+        14 => candle_history(candles.saturating_sub(1500).max(42000)..candles).collect(),
+        _ => anyhow::bail!("chart probe supports fixture series 1 and 14"),
+    };
+    let expected = model::latest(&lane, series, (i64::MAX, i64::MAX), 1000);
     ensure!(
         expected.len() == 1000,
         "chart fixture needs a complete 1,000-row page"
@@ -804,12 +814,12 @@ async fn verify_chart_window(conn: &mut Session, candles: u64) -> Result<()> {
     let from = expected.last().unwrap().ts.div_euclid(day) * day;
     let until = (expected[0].ts.div_euclid(day) + 1) * day;
     for window in [None, Some((from, until))] {
-        reconcile(&expected, &chart(conn, 1, None, 1000, window).await?)?;
+        reconcile(&expected, &chart(conn, series, None, 1000, window).await?)?;
     }
     println!(
         "{}",
         json!({"stage":"chart_window_oracle","verified":true,
-        "rows":expected.len(),"series":1,"from_us":from,"until_us":until,"sha256":hash(expected)})
+        "rows":expected.len(),"series":series,"from_us":from,"until_us":until,"sha256":hash(expected)})
     );
     Ok(())
 }
