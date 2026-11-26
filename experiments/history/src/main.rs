@@ -44,6 +44,18 @@ impl Shape {
             Self::SessionVolume => "kind=7",
         }
     }
+
+    fn matches_kind(self, kind: i64) -> bool {
+        match self {
+            Self::Chart | Self::Replay => true,
+            Self::Trades => kind == 1,
+            Self::Quotes => kind == 2,
+            Self::Depth => matches!(kind, 3 | 4),
+            Self::Index => kind == 5,
+            Self::OpenInterest => kind == 6,
+            Self::SessionVolume => kind == 7,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -140,6 +152,22 @@ enum Command {
         #[arg(long, default_value_t = 14000)]
         candles: u64,
     },
+    /// Prove that the bounded fixture chart returns the same exact page.
+    VerifyChartWindow {
+        #[arg(value_enum)]
+        engine: Engine,
+        #[arg(long)]
+        candles: u64,
+    },
+    /// Replay the latest candle's editions and exercise all logical read paths with merges stopped.
+    ProbeUnmergedReads {
+        #[arg(value_enum)]
+        engine: Engine,
+        #[arg(long)]
+        observations: u64,
+        #[arg(long)]
+        candles: u64,
+    },
     /// Time bounded chart queries. Use on an already verified dataset.
     Read {
         #[arg(value_enum)]
@@ -156,6 +184,10 @@ enum Command {
         shape: Shape,
         #[arg(long, default_value_t = 10000)]
         observation_prefix: u64,
+        #[arg(long, requires = "until_us")]
+        from_us: Option<i64>,
+        #[arg(long, requires = "from_us")]
+        until_us: Option<i64>,
     },
 }
 
@@ -444,6 +476,35 @@ async fn main() -> Result<()> {
             }
             std::process::exit(75);
         }
+        Command::VerifyChartWindow { engine, candles } => {
+            limits(128, candles)?;
+            let mut conn = Database::new(engine)?.session().await?;
+            verify_chart_window(&mut conn, candles).await?;
+        }
+        Command::ProbeUnmergedReads {
+            engine,
+            observations,
+            candles,
+        } => {
+            limits(observations, candles)?;
+            ensure!(matches!(engine, Engine::Clickhouse), "requires ClickHouse");
+            let mut conn = Database::new(engine)?.session().await?;
+            let index = ((candles.min(42000) - 1) / 14) * 14;
+            let mut editions: Vec<_> = candle_history(std::iter::once(index)).collect();
+            let inserted = conn.insert(Table::Candles, &editions).await?;
+            editions.sort_by_key(|row| row.rev);
+            let relation = conn.relation(Table::Candles);
+            let actual = conn
+                .records(&relation, &format!("WHERE id={} ORDER BY rev", index + 1))
+                .await?;
+            reconcile(&editions, &actual)?;
+            verify_query_paths(&mut conn, observations, candles).await?;
+            println!(
+                "{}",
+                json!({"stage":"unmerged_read_paths","verified":true,
+                "candle_editions_replayed":inserted,"candle_id":index+1})
+            );
+        }
         Command::Read {
             engine,
             samples,
@@ -452,6 +513,8 @@ async fn main() -> Result<()> {
             series,
             shape,
             observation_prefix,
+            from_us,
+            until_us,
         } => {
             ensure!(
                 (1..=5000).contains(&samples)
@@ -466,14 +529,27 @@ async fn main() -> Result<()> {
                     && (128..=100_000_000).contains(&observation_prefix),
                 "invalid read pressure"
             );
+            let window = from_us.zip(until_us);
+            ensure!(
+                window.is_none_or(|(from, until)| {
+                    matches!(shape, Shape::Chart)
+                        && from < until
+                        && chrono::DateTime::from_timestamp_micros(from).is_some()
+                        && chrono::DateTime::from_timestamp_micros(until).is_some()
+                }),
+                "invalid chart window"
+            );
             read(
                 Database::new(engine)?,
                 samples,
                 readers,
-                count,
-                series,
-                shape,
-                observation_prefix,
+                ReadQuery {
+                    count,
+                    series,
+                    shape,
+                    prefix: observation_prefix,
+                    window,
+                },
             )
             .await?;
         }
@@ -629,6 +705,7 @@ async fn chart(
     series: i64,
     before: Option<(i64, i64)>,
     count: usize,
+    window: Option<(i64, i64)>,
 ) -> Result<Vec<Row>> {
     let relation = conn.relation(Table::Candles);
     let before = before
@@ -637,10 +714,19 @@ async fn chart(
             format!("AND (ts < {ts} OR (ts = {ts} AND id < {id}))")
         })
         .unwrap_or_default();
+    let bounds = window
+        .map(|(from, until)| {
+            format!(
+                "AND ts >= {} AND ts < {}",
+                conn.time(from),
+                conn.time(until)
+            )
+        })
+        .unwrap_or_default();
     let subquery = format!(
         "(SELECT ts,id,rev,series,kind,ticks,units,detail,
         row_number() OVER (PARTITION BY ts,id ORDER BY rev DESC) AS rank FROM {relation}
-        WHERE series = {series} {before}) AS history_page"
+        WHERE series = {series} {before} {bounds}) AS history_page"
     );
     conn.records(
         &subquery,
@@ -703,6 +789,33 @@ async fn verify(conn: &mut Session, observations: u64, candles: u64) -> Result<(
             "chunk_sha256":digest,"elapsed_s":started.elapsed().as_secs_f64()})
         );
     }
+    verify_query_paths(conn, observations, candles).await?;
+    Ok(())
+}
+
+async fn verify_chart_window(conn: &mut Session, candles: u64) -> Result<()> {
+    let lane: Vec<_> = candle_history((1..candles.min(42000)).step_by(14)).collect();
+    let expected = model::latest(&lane, 1, (i64::MAX, i64::MAX), 1000);
+    ensure!(
+        expected.len() == 1000,
+        "chart fixture needs a complete 1,000-row page"
+    );
+    let day = 86_400_000_000;
+    let from = expected.last().unwrap().ts.div_euclid(day) * day;
+    let until = (expected[0].ts.div_euclid(day) + 1) * day;
+    for window in [None, Some((from, until))] {
+        reconcile(&expected, &chart(conn, 1, None, 1000, window).await?)?;
+    }
+    println!(
+        "{}",
+        json!({"stage":"chart_window_oracle","verified":true,
+        "rows":expected.len(),"series":1,"from_us":from,"until_us":until,"sha256":hash(expected)})
+    );
+    Ok(())
+}
+
+async fn verify_query_paths(conn: &mut Session, observations: u64, candles: u64) -> Result<()> {
+    let started = Instant::now();
     let lanes = if candles > 42000 { 15 } else { 14 };
     for series in 0..lanes {
         let lane = if series == 14 {
@@ -716,10 +829,10 @@ async fn verify(conn: &mut Session, observations: u64, candles: u64) -> Result<(
                 .collect()
         };
         let expected = model::latest(&lane, series, (i64::MAX, i64::MAX), 200);
-        let first = chart(conn, series, None, 100).await?;
+        let first = chart(conn, series, None, 100, None).await?;
         reconcile(&expected[..expected.len().min(100)], &first)?;
         if let Some(last) = first.last() {
-            let prior = chart(conn, series, Some((last.ts, last.id)), 100).await?;
+            let prior = chart(conn, series, Some((last.ts, last.id)), 100, None).await?;
             reconcile(&expected[first.len()..], &prior)?;
         }
     }
@@ -739,18 +852,30 @@ async fn verify(conn: &mut Session, observations: u64, candles: u64) -> Result<(
         aggregate.parse::<i128>()? == expected,
         "aggregate differed from reference"
     );
-    let raw_expected = (0..observations)
-        .rev()
-        .map(source)
-        .filter(|r| r.series == 0)
-        .take(100)
-        .collect::<Vec<_>>();
-    let raw_actual = raw_page(conn, 0, 100, Shape::Replay, observations).await?;
-    reconcile(&raw_expected, &raw_actual)?;
+    for shape in [
+        Shape::Replay,
+        Shape::Trades,
+        Shape::Quotes,
+        Shape::Depth,
+        Shape::Index,
+        Shape::OpenInterest,
+        Shape::SessionVolume,
+    ] {
+        let expected = (0..observations)
+            .rev()
+            .map(source)
+            .filter(|r| r.series == 0 && shape.matches_kind(r.kind))
+            .take(100)
+            .collect::<Vec<_>>();
+        reconcile(
+            &expected,
+            &raw_page(conn, 0, 100, shape, observations).await?,
+        )?;
+    }
     println!(
         "{}",
         json!({"stage":"query_oracle","chart_lanes":lanes,"pages_per_lane":2,"trade_units_series_zero":aggregate,
-        "verified":true,"elapsed_s":started.elapsed().as_secs_f64()})
+        "verified":true,"raw_shapes":7,"elapsed_s":started.elapsed().as_secs_f64()})
     );
     Ok(())
 }
@@ -772,15 +897,23 @@ fn reconcile(expected: &[Row], actual: &[Row]) -> Result<()> {
     Ok(())
 }
 
-async fn read(
-    db: Database,
-    samples: usize,
-    readers: usize,
+#[derive(Clone, Copy)]
+struct ReadQuery {
     count: usize,
     series: i64,
     shape: Shape,
     prefix: u64,
-) -> Result<()> {
+    window: Option<(i64, i64)>,
+}
+
+async fn read(db: Database, samples: usize, readers: usize, query: ReadQuery) -> Result<()> {
+    let ReadQuery {
+        count,
+        series,
+        shape,
+        prefix,
+        window,
+    } = query;
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..readers {
         let mut conn = db.session().await?;
@@ -793,7 +926,7 @@ async fn read(
                 let dispatch = Instant::now();
                 let lag = dispatch.saturating_duration_since(due.into()).as_micros();
                 let result = if matches!(shape, Shape::Chart) {
-                    chart(&mut conn, series, None, count).await
+                    chart(&mut conn, series, None, count, window).await
                 } else {
                     raw_page(&mut conn, series, count, shape, prefix).await
                 };
@@ -819,7 +952,7 @@ async fn read(
         json!({"stage":"read","shape":format!("{shape:?}"),"requested":count,"series":series,"readers":readers,"attempts":samples*readers,
         "completed":data.len(),"failed":samples*readers-data.len(),"delivered_rows":data.iter().map(|p|p.2).sum::<usize>(),
         "after_dispatch_us":quantiles(data.iter().map(|p|p.0).collect()),
-        "dispatch_lag_us":quantiles(data.iter().map(|p|p.3).collect()),
+        "dispatch_lag_us":quantiles(data.iter().map(|p|p.3).collect()),"window_us":window,
         "scheduled_us":quantiles(data.iter().map(|p|p.1).collect())})
     );
     ensure!(data.len() == samples * readers, "failed chart requests");

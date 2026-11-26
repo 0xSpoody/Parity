@@ -2,12 +2,11 @@
 set -Eeuo pipefail
 engine=$1 mode=$2 rows=$3 candles=$4 bin=$5 out=$6
 compose=(docker compose -f experiments/history/compose.yaml -f experiments/history/compose.ci.yaml --profile "$engine")
-sampler= writer= db_pid= archive_helper= paused=
+sampler= writer= db_pid= paused=
 performance_failed=0
 cleanup() {
     [[ -z "$writer" ]] || kill "$writer" 2>/dev/null || true
     [[ -z "$sampler" ]] || kill "$sampler" 2>/dev/null || true
-    [[ -z "$archive_helper" ]] || docker rm -f "$archive_helper" >/dev/null 2>&1 || true
     [[ -z "$paused" ]] || docker unpause "$paused" >/dev/null 2>&1 || true
     "${compose[@]}" logs --no-color --tail 80 "$engine" > "$out/engine.log" 2>&1 || true
     if [[ "$engine" == clickhouse && -n "$db_pid" ]]; then
@@ -105,6 +104,79 @@ count_at_least() {
     done
     return 1
 }
+quest_volume_root() {
+    local volume="${COMPOSE_PROJECT_NAME}_quest-data" metadata path
+    path="$docker_root/volumes/$volume/_data"
+    metadata=$(docker volume inspect --format '{{.Driver}}|{{.Mountpoint}}|{{index .Labels "com.docker.compose.project"}}' "$volume")
+    [[ "$metadata" == "local|$path|$COMPOSE_PROJECT_NAME" ]] || return 1
+    [[ "$(sudo -n realpath -e "$path")" == "$path" ]] || return 1
+    printf '%s\n' "$path"
+}
+compare_chart_window() {
+    trial chart-window-oracle verify-chart-window "$engine" --candles "$candles"
+    local from until original bounded from_expr until_expr query variant sample
+    read -r from until < <(python3 -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["from_us"],x["until_us"])' +        "$out/chart-window-oracle.jsonl")
+    [[ "$from" =~ ^[0-9]+$ && "$until" =~ ^[0-9]+$ ]]
+    trial chart-window-unbounded read "$engine" --series 1 --count 1000 --samples 200
+    trial chart-window-bounded read "$engine" --series 1 --count 1000 --samples 200 \
+        --from-us "$from" --until-us "$until"
+    case "$engine" in
+        clickhouse)
+            original='parity_history.history_candles FINAL'
+            from_expr="fromUnixTimestamp64Micro($from,'UTC')"
+            until_expr="fromUnixTimestamp64Micro($until,'UTC')"
+            ;;
+        timescale)
+            original='history_candles'
+            from_expr="TIMESTAMPTZ 'epoch' + $from * INTERVAL '1 microsecond'"
+            until_expr="TIMESTAMPTZ 'epoch' + $until * INTERVAL '1 microsecond'"
+            pg postgres "SHOW max_locks_per_transaction; SHOW plan_cache_mode" > "$out/plan-config.txt"
+            ;;
+        quest)
+            original='history_candles'
+            from_expr="CAST($from AS TIMESTAMP)"
+            until_expr="CAST($until AS TIMESTAMP)"
+            ;;
+    esac
+    local projection='ts,id,rev,series,kind,ticks,units,detail'
+    local head="SELECT $projection FROM (SELECT $projection,row_number() OVER (PARTITION BY ts,id ORDER BY rev DESC) AS rank FROM $original WHERE series=1"
+    local tail=') AS history_page WHERE rank=1 AND kind=1 ORDER BY ts DESC,id DESC LIMIT 1000'
+    bounded="$head AND ts >= $from_expr AND ts < $until_expr$tail"
+    original="$head$tail"
+    for sample in {1..12}; do
+        for variant in unbounded bounded; do
+            if [[ "$variant" == bounded ]]; then query=$bounded; else query=$original; fi
+            case "$engine" in
+                timescale)
+                    pg postgres "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, VERBOSE, FORMAT JSON) $query" | \
+                        python3 experiments/history/chart-plan.py "$variant" "$sample" "$out" >> "$out/chart-server-plan.jsonl"
+                    ;;
+                quest)
+                    curl --silent --show-error --fail --max-time 25 -G \
+                        --user "parity_history:$PARITY_HISTORY_LAB_PASSWORD" --data-urlencode timings=true \
+                        --data-urlencode "query=$query" http://127.0.0.1:59000/api/v1/sql/execute | \
+                        python3 -c 'import json,sys; r=json.load(sys.stdin); assert len(r["dataset"])==1000; print(json.dumps({"variant":sys.argv[1],"rows":1000,"timings":r["timings"]}))' \
+                        "$variant" >> "$out/chart-server-plan.jsonl"
+                    ;;
+                clickhouse)
+                    curl --silent --show-error --fail --max-time 25 --user "parity_history:$PARITY_HISTORY_LAB_PASSWORD" \
+                        --header "X-ClickHouse-Query-Id: chart-window-$variant-$sample" \
+                        --data-binary "$query FORMAT Null" http://127.0.0.1:58123/ >/dev/null
+                    ;;
+            esac
+        done
+        if [[ "$engine" == timescale ]]; then
+            for variant in custom generic; do
+                pg postgres "SET plan_cache_mode=force_${variant}_plan; PREPARE history_page(timestamptz,timestamptz) AS $head AND ts >= \$1 AND ts < \$2$tail; EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, VERBOSE, FORMAT JSON) EXECUTE history_page($from_expr,$until_expr)" | \
+                    python3 experiments/history/chart-plan.py "$variant" "$sample" "$out" >> "$out/chart-server-plan.jsonl"
+            done
+        fi
+    done
+    if [[ "$engine" == clickhouse ]]; then
+        ch 'SYSTEM FLUSH LOGS' >/dev/null
+        ch "SELECT query_id,query_duration_ms,read_rows,read_bytes,result_rows,memory_usage FROM system.query_log WHERE type='QueryFinish' AND startsWith(query_id,'chart-window-') ORDER BY query_id FORMAT JSONEachRow" > "$out/chart-server-plan.jsonl"
+    fi
+}
 
 case "$engine" in
     clickhouse) data=/var/lib/clickhouse; expected_version=26.8.47.5 ;;
@@ -168,6 +240,12 @@ trial verify verify "$engine" --observations "$rows" --candles "$candles"
 if [[ "$engine" == clickhouse ]]; then
     ch 'SYSTEM STOP MERGES parity_history.history_observations' >/dev/null
     trial replay-pre-merge append "$engine" --start 0 --rows 100 --batch 100
+    if [[ "$mode" == recovery ]]; then
+        ch 'SYSTEM STOP MERGES parity_history.history_candles' >/dev/null
+        trial replay-readable-tail append "$engine" --start "$((rows-100))" --rows 100 --batch 100
+        trial unmerged-read-paths probe-unmerged-reads "$engine" --observations "$rows" --candles "$candles"
+        ch 'SELECT count() FROM parity_history.history_candles' > "$out/physical-candles-pre-merge.txt"
+    fi
     ch 'SELECT count() FROM parity_history.history_observations' > "$out/physical-count-pre-merge.txt"
     visible logical-count-pre-merge "$rows"
     trial reads-pre-merge read "$engine" --shape replay --count 100 --samples 40 --observation-prefix "$rows"
@@ -176,12 +254,23 @@ if [[ "$engine" == clickhouse ]]; then
 fi
 snapshot before
 
+if [[ "$mode" == recovery ]]; then
+    set +e
+    (set -e; compare_chart_window)
+    status=$?
+    set -e
+    if ((status)); then
+        printf '{"stage":"bounded_chart_comparison","exit_code":%d}\n' "$status" >> "$out/performance-failures.jsonl"
+        performance_failed=1
+    fi
+fi
+
 chart_rows=1000
 if [[ "$mode" == smoke ]]; then chart_rows=100; fi
 trial chart read "$engine" --series 1 --count "$chart_rows" --samples 40
 trial raw-replay read "$engine" --shape replay --count 100 --samples 30 --observation-prefix "$rows"
 
-if [[ "$mode" != smoke ]]; then
+if [[ "$mode" == standard || "$mode" == extended ]]; then
     chart_base="FROM (SELECT ts,id,rev,series,kind,ticks,units,detail,row_number() OVER (PARTITION BY ts,id ORDER BY rev DESC) AS rank FROM history_candles WHERE series=1) AS history_page WHERE rank=1 AND kind=1 ORDER BY ts DESC,id DESC LIMIT 1000"
     for sample in {1..12}; do
         case "$engine" in
@@ -288,7 +377,7 @@ if [[ "$mode" != smoke ]]; then
 fi
 
 begin=$(date +%s)
-if [[ "$mode" == extended ]]; then
+if [[ "$mode" == extended || "$mode" == recovery ]]; then
     trial crash-writer append "$engine" --start "$rows" --rows 4000 --batch 100 --rate 1000 --checkpoint-every 100 &
     writer=$!
     for _ in {1..50}; do
@@ -298,7 +387,7 @@ if [[ "$mode" == extended ]]; then
     grep -q acknowledged_inputs "$out/crash-writer.jsonl"
 fi
 "${compose[@]}" kill -s SIGKILL "$engine"
-if [[ "$mode" == extended ]]; then
+if [[ "$mode" == extended || "$mode" == recovery ]]; then
     status=0
     wait "$writer" || status=$?
     writer=
@@ -307,7 +396,7 @@ if [[ "$mode" == extended ]]; then
 fi
 "${compose[@]}" up -d "$engine"
 ready
-if [[ "$mode" == extended ]]; then
+if [[ "$mode" == extended || "$mode" == recovery ]]; then
     survived=$(count_at_least crash-visible "$((rows+acknowledged))")
     ((survived <= rows + acknowledged + 100))
     trial crash-prefix verify-observation-range "$engine" --start "$rows" --rows "$((survived-rows))"
@@ -333,24 +422,26 @@ case "$engine" in
         "${compose[@]}" exec -T -e PGPASSWORD="$PARITY_HISTORY_LAB_PASSWORD" timescale \
             pg_dump -Fc -h 127.0.0.1 -U parity_history -d postgres > "$out/history.pgdump"
         bytes=$(stat -c %s "$out/history.pgdump")
+        sha256sum "$out/history.pgdump" | cut -d ' ' -f 1 > "$out/backup-sha256.txt"
         ;;
     quest)
         quest 'CHECKPOINT CREATE' > "$out/backup.txt"
         quest 'SELECT * FROM checkpoint_status()' >> "$out/backup.txt"
         # Keep housekeeping and system files stable throughout the sparse copy.
+        volume_root=$(quest_volume_root)
         paused=$db_pid
         docker pause "$paused" > "$out/archive-pause.txt"
-        archive_helper="${COMPOSE_PROJECT_NAME}-archive"
         saved=0
-        docker run --rm --name "$archive_helper" --network none --cpus 1.5 --memory 512m \
-            --user 0 --volumes-from "$paused:ro" --entrypoint tar "$(cat "$out/images.txt")" \
-            --sparse -C "$data" -cf - . > "$out/history.tar" 2> "$out/backup.stderr" || saved=$?
-        archive_helper=
+        sudo -n tar --sparse --numeric-owner -C "$volume_root" -cf - . \
+            > "$out/history.tar" 2> "$out/backup.stderr" || saved=$?
         docker unpause "$paused" >> "$out/archive-pause.txt"
         paused=
         quest 'CHECKPOINT RELEASE' >> "$out/backup.txt"
         ((saved==0))
         bytes=$(stat -c %s "$out/history.tar")
+        tar -tf "$out/history.tar" | awk '/^\.\/\.checkpoint\// {checkpoint++} /^\.\/db\// {database++} END {print "checkpoint_entries=" checkpoint, "database_entries=" database; exit !(checkpoint && database)}' \
+            > "$out/backup-layout.txt"
+        sha256sum "$out/history.tar" | cut -d ' ' -f 1 > "$out/backup-sha256.txt"
         ;;
 esac
 printf '{"stage":"backup","seconds":%d,"bytes":%d}\n' "$(( $(date +%s)-backup_start ))" "$bytes" > "$out/backup-summary.json"
@@ -387,11 +478,13 @@ case "$engine" in
         "${compose[@]}" logs --no-color --tail 80 quest > "$out/primary-engine.log" 2>&1
         "${compose[@]}" stop quest
         export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-restore"
-        "${compose[@]}" run -T --rm --no-deps --user root --entrypoint sh quest \
-            -c 'tar -C /var/lib/questdb -xpf - && touch /var/lib/questdb/_restore' < "$out/history.tar"
+        "${compose[@]}" create quest
+        volume_root=$(quest_volume_root)
+        sudo -n tar --extract --numeric-owner --preserve-permissions -C "$volume_root" -f "$out/history.tar"
+        sudo -n touch "$volume_root/_restore"
         "${compose[@]}" up -d quest
         ready
-        "${compose[@]}" exec -T quest test ! -e /var/lib/questdb/_restore
+        "${compose[@]}" exec -T quest sh -c 'test ! -e /var/lib/questdb/_restore'
         ;;
 esac
 visible restore-visible "$rows"
@@ -399,7 +492,7 @@ trial restored verify "$engine" --observations "$rows" --candles "$candles"
 printf '{"stage":"restore","seconds":%d,"verified_rows":%d}\n' \
     "$(( $(date +%s)-restore_start ))" "$rows" > "$out/restore-summary.json"
 
-if [[ "$mode" != extended ]]; then exit 0; fi
+if [[ "$mode" != extended && "$mode" != recovery ]]; then exit 0; fi
 case "$engine" in
     clickhouse)
         ch 'OPTIMIZE TABLE parity_history_restore.history_candles PARTITION 200501 FINAL'

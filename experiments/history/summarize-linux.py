@@ -57,7 +57,8 @@ def outcome(directory):
             stage = record.get("stage")
             if stage not in ("load", "visible", "read", "chart", "concurrent_replay",
                              "row_oracle", "query_oracle", "compressed_partition_revision",
-                             "wire_receipt_loss", "retention", "recovered_observation_prefix"):
+                             "wire_receipt_loss", "retention", "recovered_observation_prefix",
+                             "chart_window_oracle", "unmerged_read_paths"):
                 continue
             entries.setdefault(path.stem, []).append(record)
     status = next(read_rows(directory / "status.json"), {})
@@ -116,17 +117,23 @@ def summarize(path):
             continue
         trials = candidate["trials"]
         required = ["verify", "recovery"]
-        if mode in ("standard", "extended"):
+        if mode in ("standard", "extended", "recovery"):
             required.append("restored")
             if not trials.get("interrupted_summary") or not trials.get("wire-receipt"):
                 raise SystemExit(f"{name} reported success without both interruption receipts")
-        if mode == "extended":
+        if mode in ("extended", "recovery"):
             required.append("compressed-verify")
             if not trials.get("crash_summary"):
                 raise SystemExit(f"{name} reported success without an active-writer crash receipt")
             for stage in ("crash-prefix", "compressed-correction", "retention"):
                 if not any(row.get("verified") for row in trials.get(stage, [])):
                     raise SystemExit(f"{name} reported success without a verified {stage} probe")
+        if mode == "recovery":
+            required_reads = ["chart-window-oracle"]
+            if name == "clickhouse":
+                required_reads.append("unmerged-read-paths")
+            if any(not any(row.get("verified") for row in trials.get(stage, [])) for stage in required_reads):
+                raise SystemExit(f"{name} reported success without the required chart and replay reads")
         if any(oracle(trials, stage) is None for stage in required):
             raise SystemExit(f"{name} reported success without all required oracles")
 

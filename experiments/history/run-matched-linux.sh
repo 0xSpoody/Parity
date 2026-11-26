@@ -9,6 +9,7 @@ case "$mode" in
     smoke) default_rows=100000; default_candles=14000; max_rows=250000; max_candles=42000; minutes=12; base_gib=8 ;;
     standard) default_rows=1000000; default_candles=155000; max_rows=2000000; max_candles=200000; minutes=30; base_gib=10 ;;
     extended) default_rows=10000000; default_candles=200000; max_rows=10000000; max_candles=200000; minutes=40; base_gib=12 ;;
+    recovery) default_rows=1000000; default_candles=155000; max_rows=2000000; max_candles=200000; minutes=30; base_gib=10 ;;
     *) printf 'Unknown workload mode\n' >&2; exit 2 ;;
 esac
 bounded_number() {
@@ -19,7 +20,9 @@ bounded_number() {
     printf '%s\n' "$value"
 }
 rows=$(bounded_number "${PARITY_HISTORY_OBSERVATIONS:-0}" "$default_rows" 10000 "$max_rows")
-candles=$(bounded_number "${PARITY_HISTORY_CANDLES:-0}" "$default_candles" 2800 "$max_candles")
+min_candles=2800
+if [[ "$mode" == recovery ]]; then min_candles=14000; fi
+candles=$(bounded_number "${PARITY_HISTORY_CANDLES:-0}" "$default_candles" "$min_candles" "$max_candles")
 if [[ "$mode" == extended ]] && ((rows <= 2000000)); then base_gib=10; fi
 [[ "$(uname -s):$(uname -m)" == Linux:x86_64 ]]
 command -v docker >/dev/null
@@ -37,6 +40,14 @@ floor=$(( (base_gib + (rows + 999999)/1000000) * 1024**3 ))
     docker info --format 'storage_driver={{.Driver}} docker_root={{.DockerRootDir}}'
     printf 'Mode=%s observations=%s candles=%s disk_floor_bytes=%s\n' "$mode" "$rows" "$candles" "$floor"
 } > "$artifacts/environment.txt"
+if [[ "${GITHUB_ACTIONS:-false}" == true ]]; then
+    # These preinstalled toolchains are outside this Rust, Python and Docker job.
+    for optional in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup; do
+        if [[ -d "$optional" && ! -L "$optional" ]]; then
+            du -skx "$optional" >> "$artifacts/optional-tools-disk.txt" 2>/dev/null || true
+        fi
+    done
+fi
 if ((available < floor)); then
     printf 'Insufficient free disk: have %s bytes; require %s. Lower the row override before retrying.\n' \
         "$available" "$floor" | tee "$artifacts/preflight.txt" >&2

@@ -56,9 +56,21 @@ The standard workload ran all three engines on one Intel Xeon Platinum 8370C Ubu
 | TimescaleDB | 23,786 | 54.57 ms, 200/200 | 329.36 ms / 40.34 s, 1,000/1,000 | 39 s | Logical backup, 70,812,833 bytes in 13 s. The target inherited the installed TimescaleDB extension and explicit creation aborted before import. |
 | QuestDB | 28,764 | 28.52 ms, 200/200 | 208.90 ms / 3.39 s, 1,000/1,000 | 40 s | Checkpoint creation and release succeeded. The live archive process returned 1, so no restore was attempted. |
 
-The 20,000-observation concurrent writer overlapped the start of the five-reader trial. Some readers continued draining scheduled queries after the writer completed. The TimescaleDB server-plan JSON exceeded the artifact text cap, so its server timing is unavailable from this round. Preserve this artifact as a completed workload and restart comparison with three failed restore gates. Artifact 15111496302 has verified SHA-256 `1fc8d1d4790dcb5c33e1585bbaaf6b538581ce70d33dae3a32060b0a07af9c27`.
+The 20,000-observation concurrent writer overlapped the start of the five-reader trial. Some readers continued draining scheduled queries after the writer completed. The TimescaleDB plan trees exceeded the artifact text cap. The collector preserved all twelve timing footers and each top-level row count. Preserve this artifact as a completed workload and restart comparison with three failed restore gates. Artifact 15111496302 has verified SHA-256 `1fc8d1d4790dcb5c33e1585bbaaf6b538581ce70d33dae3a32060b0a07af9c27`.
 
 The follow-up uses ClickHouse native directory backup with asynchronous restore state and progress, a clean PostgreSQL template for logical restore, and a read-only sparse archive of the paused QuestDB checkpoint volume. The initial 12.03 GiB of free disk on the standard runner was below the default ten-million-row profile's 22 GiB preflight. The extended checks run at one million observations and 155,000 candles. [Extended workload](https://github.com/0xSpoody/Parity/actions/runs/45810712165)
+
+### Extended workload and recovery isolation
+
+The extended million-row round ran at `4612fd43941bf12489022c89e62d5c9b8e0c4485` on one AMD EPYC 7763 VM. The initial exact counts and digests matched across all three. No candidate completed archive and restore. Artifact 15113429092 has verified SHA-256 `3febd3d9091095e49a45b3e39073fc7b592f596231617fe717e36b5b408e5fbe`. [Extended run](https://github.com/0xSpoody/Parity/actions/runs/45810712165)
+
+| Candidate | Actual failure boundary | Valid evidence retained |
+| --- | --- | --- |
+| ClickHouse | The 2 GiB internal memory limit rejected 1,643 of 2,000 ten-reader chart requests. The harness exited before recovery. | 357 completed reads had 1.19 s p99 after dispatch. The initial precision, full revision and query oracle matched. |
+| TimescaleDB | The server reported shared-memory lock table exhaustion and identified `max_locks_per_transaction`. The interrupted writer then failed before the intended timeout. | At 50 readers, 129 of 1,500 requests completed, with 7.39 s p99 among completed requests. The 100-reader test also failed. |
+| QuestDB | The 100-reader trial hit its connection deadline. The archive failed because the image had no `tar` executable. | Ten readers completed 2,000/2,000 at 449 ms p99 after dispatch and 20.06 s scheduled p99. At 50 readers, 1,500/1,500 completed at 1.45 s p99 after dispatch. The active-writer crash recovered all 300 acknowledged records before replay, and the full 1,632,400-observation restart oracle passed. |
+
+The separate recovery workflow uses the same one-million-observation corpus and all exact oracles. It isolates restoration, active-writer failure, maintenance and retention from exploratory concurrency. QuestDB uses the hosted runner's GNU tar against its label-verified isolated Docker volume while its checkpointed process is paused. It restores into a new labeled volume and checks the checkpoint marker was consumed. The recovery job also compares a bounded calendar window and the original chart query for all three candidates, with independent equality of the returned page and server plan evidence.
 
 ### Million-row latency and resource measurements
 
@@ -76,7 +88,7 @@ Batch ACK after dispatch includes serialization, transport and database work. Sc
 | TimescaleDB | 48.10 / 52.06 / 54.57 / 584.34 ms | 5/5 / 1.18 s | 1.75 / 1.44 / 1.66 ms | 96.3% / 152.4%, n=41 | 752 MiB |
 | QuestDB | 20.10 / 24.29 / 28.52 / 33.19 ms | 5/5 / 0.83 s | 5.48 / 5.19 / 5.07 ms | 122.7% / 153.5%, n=29 | 1,835 MiB |
 
-All three missed the 20 ms Rust chart p99 target in this round. ClickHouse's 12 server-side samples ranged from 66 to 176 ms. QuestDB's 12 HTTP execution timings ranged from 15.7 to 43.5 ms. These samples use different instrumentation scopes and are too few to establish a server p99. TimescaleDB's large JSON plans were truncated during collection. The follow-up records compact planning, execution and buffer counters. No cold filesystem-cache conclusion follows from these warm probes or process restarts. The 100, 500, 1,000, 5,000, 10,000 and 100,000-candle requests, separate raw history shapes and all scheduling histograms are in the artifact.
+All three missed the 20 ms Rust chart p99 target in this round. ClickHouse's 12 server-side samples ranged from 66 to 176 ms. QuestDB's 12 HTTP execution timings ranged from 15.7 to 43.5 ms. The 12 TimescaleDB execution footers ranged from 46.7 to 51.0 ms, with another 499.2 to 598.1 ms in the separate unprepared planning probes. The large unbounded interval and many candidate chunks explain why planning matters. Prepared Rust reads amortize that cost. The probes use different instrumentation scopes and are too few to establish a server p99. The follow-up records compact planning, execution and buffer counters. No cold filesystem-cache conclusion follows from these warm probes or process restarts. The 100, 500, 1,000, 5,000, 10,000 and 100,000-candle requests, separate raw history shapes and all scheduling histograms are in the artifact.
 
 | Candidate | Observation data bytes / logical row | Candle data bytes / stored edition | Allocated database root after restart |
 | --- | ---: | ---: | ---: |

@@ -6,7 +6,7 @@ on:
       mode:
         description: 'Start with smoke. Advance after reviewing its evidence.'
         type: choice
-        options: [smoke, standard, extended]
+        options: [smoke, standard, extended, recovery]
         default: smoke
         required: true
       observations:
