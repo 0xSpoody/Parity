@@ -34,6 +34,18 @@ Local evidence is under the ignored `target/phase-3r-gh/` directory. It includes
 
 The first runner exposed about 12.5 GiB free before setup. The lowest sampled free capacity was 7.7 GiB after all three images had been pulled. The revised runner reclaims only candidate images it introduced and retains its 4 GiB runtime abort floor. The ClickHouse patch removes a manual eight-thread merge pool that was incompatible with the release's mutation threshold. Candidate failures now capture ClickHouse's server error log. [MergeTree setting limits](https://github.com/ClickHouse/ClickHouse/blob/v26.8.47.5-lts/src/Storages/MergeTree/MergeTreeSettings.cpp)
 
+### Matched smoke measurements
+
+The successful smoke loaded 100,000 observations and 14,000 base candles, with 2,000 additional revisions. All three matched the independent query and exact-row oracles, then matched again at 100,200 observations after retry and process restart. ClickHouse's pre-merge physical count was 100,356 while its ReplacingMergeTree `FINAL` query returned 100,000 logical rows. Versions, memory caps, restart evidence and the per-candidate logs are in artifact 15110405198, SHA-256 `0b466c591e5dadfc5831cbc547f2f94dcb37b440a8ef661033ca26b6168d430c`. [Successful smoke run](https://github.com/0xSpoody/Parity/actions/runs/45805098638)
+
+| Candidate | Acknowledged observations/s, offered 10,000/s | Completed 100-candle reads | Read p50 / p95 / max after dispatch | Pre- to post-restart oracle |
+| --- | ---: | ---: | ---: | ---: |
+| ClickHouse | 9,987 | 40/40 | 25.84 / 41.24 / 60.95 ms | 15 s |
+| TimescaleDB | 9,964 | 40/40 | 20.65 / 28.69 / 282.15 ms | 6 s |
+| QuestDB | 9,974 | 40/40 | 12.13 / 29.16 / 41.77 ms | 13 s |
+
+At 40 samples the calculated p99 is the maximum. This warm loopback smoke exercised runtime behavior and recovery on one VM. It had no archive/restore stage. The first standard dispatch was cancelled when GitHub assigned it the preceding main revision. Its archive remains separate from the replacement round. [Cancelled dispatch](https://github.com/0xSpoody/Parity/actions/runs/45806090541)
+
 ## Resumption checklist
 
 - [x] Inspect the environment, published releases, editions, licenses and candidate packages.

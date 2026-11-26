@@ -3,6 +3,7 @@ set -Eeuo pipefail
 engine=$1 mode=$2 rows=$3 candles=$4 bin=$5 out=$6
 compose=(docker compose -f experiments/history/compose.yaml -f experiments/history/compose.ci.yaml --profile "$engine")
 sampler= writer= db_pid=
+performance_failed=0
 cleanup() {
     [[ -z "$writer" ]] || kill "$writer" 2>/dev/null || true
     [[ -z "$sampler" ]] || kill "$sampler" 2>/dev/null || true
@@ -77,6 +78,29 @@ visible() {
         sleep 1
     done
     printf '%s did not reach expected visibility %s\n' "$label" "$expected" >&2
+    return 1
+}
+interrupted_prefix() {
+    local label=$1 batch=$2
+    python3 -c '
+import json, sys
+receipts = [json.loads(line)["acknowledged_inputs"] for line in open(sys.argv[1])]
+batch = int(sys.argv[2])
+assert receipts == list(range(100, max(receipts, default=0)+1, 100)) and 0 < max(receipts, default=0) < batch
+print(max(receipts))
+' "$out/$label.jsonl" "$batch"
+}
+count_at_least() {
+    local label=$1 expected=$2 observed=0
+    for _ in {1..60}; do
+        trial "$label" count "$engine"
+        observed=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["observation_count"])' "$out/$label.jsonl")
+        if ((observed >= expected)); then
+            printf '%s\n' "$observed"
+            return 0
+        fi
+        sleep 1
+    done
     return 1
 }
 
@@ -215,7 +239,13 @@ if [[ "$mode" != smoke ]]; then
             visible "visible-$profile_batch-$profile_rate" "$rows"
         done
         for population in 1 10 50 100; do
-            trial "chart-readers-$population" read "$engine" --series 1 --count 1000 --samples 30 --readers "$population"
+            status=0
+            trial "chart-readers-$population" read "$engine" --series 1 --count 1000 --samples 30 \
+                --readers "$population" || status=$?
+            if ((status)); then
+                printf '{"readers":%d,"exit_code":%d}\n' "$population" "$status" >> "$out/performance-failures.jsonl"
+                performance_failed=1
+            fi
         done
     fi
 fi
@@ -235,20 +265,10 @@ if [[ "$mode" != smoke ]]; then
         --batch 100 --rate 1000 --checkpoint-every 100 \
         > "$out/interrupted.jsonl" 2> "$out/interrupted.stderr" || status=$?
     [[ "$status" == 124 ]]
-    acknowledged=$(python3 -c '
-import json, sys
-receipts = [json.loads(line)["acknowledged_inputs"] for line in open(sys.argv[1])]
-assert receipts == list(range(100, max(receipts, default=0)+1, 100)) and 0 < max(receipts, default=0) < 3000
-print(max(receipts))
-' "$out/interrupted.jsonl")
-    interrupted_visible=0
-    for _ in {1..60}; do
-        trial interrupted-visible count "$engine"
-        interrupted_visible=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["observation_count"])' "$out/interrupted-visible.jsonl")
-        if ((interrupted_visible >= rows + acknowledged)); then break; fi
-        sleep 1
-    done
-    ((interrupted_visible >= rows + acknowledged && interrupted_visible <= rows + acknowledged + 100))
+    acknowledged=$(interrupted_prefix interrupted 3000)
+    interrupted_visible=$(count_at_least interrupted-visible "$((rows+acknowledged))")
+    ((interrupted_visible <= rows + acknowledged + 100))
+    trial interrupted-prefix verify-observation-range "$engine" --start "$rows" --rows "$((interrupted_visible-rows))"
     printf '{"stage":"writer_interruption","acknowledged":%d,"visible_before_replay":%d,"client_exit_code":%d}\n' \
         "$acknowledged" "$((interrupted_visible-rows))" "$status" > "$out/interrupted-summary.json"
     trial recover-interrupted append "$engine" --start "$rows" --rows 3000 --batch 100 --rate 1000
@@ -264,9 +284,34 @@ print(max(receipts))
 fi
 
 begin=$(date +%s)
+if [[ "$mode" == extended ]]; then
+    trial crash-writer append "$engine" --start "$rows" --rows 4000 --batch 100 --rate 1000 --checkpoint-every 100 &
+    writer=$!
+    for _ in {1..50}; do
+        if grep -q acknowledged_inputs "$out/crash-writer.jsonl" 2>/dev/null; then break; fi
+        sleep 0.04
+    done
+    grep -q acknowledged_inputs "$out/crash-writer.jsonl"
+fi
 "${compose[@]}" kill -s SIGKILL "$engine"
+if [[ "$mode" == extended ]]; then
+    status=0
+    wait "$writer" || status=$?
+    writer=
+    ((status != 0))
+    acknowledged=$(interrupted_prefix crash-writer 4000)
+fi
 "${compose[@]}" up -d "$engine"
 ready
+if [[ "$mode" == extended ]]; then
+    survived=$(count_at_least crash-visible "$((rows+acknowledged))")
+    ((survived <= rows + acknowledged + 100))
+    trial crash-prefix verify-observation-range "$engine" --start "$rows" --rows "$((survived-rows))"
+    printf '{"stage":"server_crash_during_write","acknowledged":%d,"visible_before_replay":%d,"client_exit_code":%d}\n' \
+        "$acknowledged" "$((survived-rows))" "$status" > "$out/crash-summary.json"
+    trial recover-server-crash append "$engine" --start "$rows" --rows 4000 --batch 100 --rate 1000
+    rows=$((rows+4000))
+fi
 visible restart-visible "$rows"
 trial recovery verify "$engine" --observations "$rows" --candles "$candles"
 printf '{"stage":"process_recovery","seconds":%d,"verified_rows":%d}\n' "$(( $(date +%s)-begin ))" "$rows" \
@@ -352,3 +397,32 @@ case "$engine" in
 esac
 trial compressed-verify verify "$engine" --observations "$rows" --candles "$candles"
 trial compressed-correction amend-probe "$engine"
+
+# Measure a scoped deletion only on the restored copy. Exact rows outside the
+# deleted range are checked using each engine's physical partition boundaries.
+from_us=$(date -u -d '2005-01-01' +%s)000000
+until_us=$(date -u -d '2005-02-01' +%s)000000
+retained_series=6
+retained_page=100
+if ((candles>42000)); then retained_series=14; retained_page=1000; fi
+trial retention-readers read "$engine" --series "$retained_series" --count "$retained_page" --samples 120 --readers 5 &
+writer=$!
+sleep 0.2
+case "$engine" in
+    clickhouse)
+        ch 'ALTER TABLE parity_history_restore.history_candles DROP PARTITION 200501' > "$out/retention-operation.txt"
+        ;;
+    timescale)
+        until_us=$(pg parity_history_restore "SELECT (extract(epoch FROM range_end)*1000000)::bigint FROM timescaledb_information.chunks WHERE chunk_name=split_part('$chunk','.',2)")
+        [[ "$until_us" =~ ^[0-9]+$ ]]
+        pg parity_history_restore "SELECT drop_chunks('history_candles',older_than=>TIMESTAMPTZ 'epoch' + $until_us * INTERVAL '1 microsecond')" > "$out/retention-operation.txt"
+        ;;
+    quest)
+        quest "ALTER TABLE history_candles DROP PARTITION LIST '2005-01'" > "$out/retention-operation.txt"
+        ;;
+esac
+wait "$writer"
+writer=
+trial retention verify-retention "$engine" --candles "$candles" --from-us "$from_us" --until-us "$until_us"
+visible retained-observations "$rows"
+exit "$performance_failed"

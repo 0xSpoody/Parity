@@ -48,7 +48,7 @@ The whitespace check excludes the unchanged generated SBE sources and the origin
 
 1. On GitHub open **Actions** → **Phase 3R matched Linux databases**. Confirm the workflow is on main and approved actions are permitted.
 2. Choose **Run workflow**, then branch **main** and mode **smoke**. Leave both numerical overrides at zero for the defaults. Confirm available included runner minutes and the repository's spending controls before choosing **Run workflow**.
-3. Open the run and record its URL, run ID, attempt number and commit. Check all three workloads, both financial oracle comparisons and each candidate's cleanup.
+3. Open the run and record its URL, run ID, attempt number and commit. Verify the run's head SHA against the intended Git commit. GitHub can briefly dispatch against the previous main revision after a push. Cancel a stale dispatch, retain its run and logs, wait for the GitHub branch API to report the intended SHA and verify the replacement run. Check all three workloads, financial oracles and each candidate's cleanup.
 4. Download the artifact named **parity-phase-3r-linux-RUN_ID-RUN_ATTEMPT** from the run summary. Keep the original archive and hash it locally before extracting. Artifacts expire after seven days. Save approved synthetic summaries separately and keep the raw archive out of Git.
 5. Inspect **summary.md**, **summary.json**, **dataset.json** and each candidate directory. Compare stage/exit status before chart or ingestion metrics. Open the corresponding failure output when evidence is missing.
 

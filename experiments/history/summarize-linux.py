@@ -57,11 +57,11 @@ def outcome(directory):
             stage = record.get("stage")
             if stage not in ("load", "visible", "read", "chart", "concurrent_replay",
                              "row_oracle", "query_oracle", "compressed_partition_revision",
-                             "wire_receipt_loss"):
+                             "wire_receipt_loss", "retention", "recovered_observation_prefix"):
                 continue
             entries.setdefault(path.stem, []).append(record)
     status = next(read_rows(directory / "status.json"), {})
-    for label in ("recovery", "backup", "restore", "interrupted"):
+    for label in ("recovery", "backup", "restore", "interrupted", "crash"):
         data = next(read_rows(directory / f"{label}-summary.json"), None)
         if data:
             entries[label + "_summary"] = data
@@ -120,6 +120,13 @@ def summarize(path):
             required.append("restored")
             if not trials.get("interrupted_summary") or not trials.get("wire-receipt"):
                 raise SystemExit(f"{name} reported success without both interruption receipts")
+        if mode == "extended":
+            required.append("compressed-verify")
+            if not trials.get("crash_summary"):
+                raise SystemExit(f"{name} reported success without an active-writer crash receipt")
+            for stage in ("crash-prefix", "compressed-correction", "retention"):
+                if not any(row.get("verified") for row in trials.get(stage, [])):
+                    raise SystemExit(f"{name} reported success without a verified {stage} probe")
         if any(oracle(trials, stage) is None for stage in required):
             raise SystemExit(f"{name} reported success without all required oracles")
 

@@ -20,6 +20,7 @@ bounded_number() {
 }
 rows=$(bounded_number "${PARITY_HISTORY_OBSERVATIONS:-0}" "$default_rows" 10000 "$max_rows")
 candles=$(bounded_number "${PARITY_HISTORY_CANDLES:-0}" "$default_candles" 2800 "$max_candles")
+if [[ "$mode" == extended ]] && ((rows <= 2000000)); then base_gib=10; fi
 [[ "$(uname -s):$(uname -m)" == Linux:x86_64 ]]
 command -v docker >/dev/null
 docker_root=$(docker info --format '{{.DockerRootDir}}')

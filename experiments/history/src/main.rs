@@ -68,6 +68,17 @@ enum Command {
         #[arg(value_enum)]
         engine: Engine,
     },
+    /// Reconcile all surviving candle revisions after the lab drops one old partition.
+    VerifyRetention {
+        #[arg(value_enum)]
+        engine: Engine,
+        #[arg(long)]
+        candles: u64,
+        #[arg(long)]
+        from_us: i64,
+        #[arg(long)]
+        until_us: i64,
+    },
     /// Apply a fixed prefix and a deliberate duplicate, late and correction fixture.
     Load {
         #[arg(value_enum)]
@@ -100,6 +111,15 @@ enum Command {
     Count {
         #[arg(value_enum)]
         engine: Engine,
+    },
+    /// Verify which observations survived a fault before reissuing the batch.
+    VerifyObservationRange {
+        #[arg(value_enum)]
+        engine: Engine,
+        #[arg(long)]
+        start: u64,
+        #[arg(long)]
+        rows: u64,
     },
     /// Write on an isolated engine, then discard the application receipt to exercise replay.
     DiscardReceipt {
@@ -220,6 +240,50 @@ async fn main() -> Result<()> {
                 "ack_us":ack.as_micros(),"visibility_and_verification_us":send.elapsed().as_micros(),"revisions":amended.len()})
             );
         }
+        Command::VerifyRetention {
+            engine,
+            candles,
+            from_us,
+            until_us,
+        } => {
+            limits(128, candles)?;
+            let removed = from_us..until_us;
+            ensure!(
+                removed.contains(&candle(14, 4).ts),
+                "retention fixture must include the amended candle"
+            );
+            let mut conn = Database::new(engine)?.session().await?;
+            let relation = conn.relation(Table::Candles);
+            let before = candles + candles.div_ceil(14) * 2 + 1;
+            let after = candle_history(0..candles)
+                .filter(|row| !removed.contains(&row.ts))
+                .count() as u64;
+            ensure!(
+                after > 0 && after < before,
+                "invalid scoped retention fixture"
+            );
+            wait_for_count_bounded(&mut conn, &relation, after, before).await?;
+            let mut digest = Vec::new();
+            for from in (0..candles).step_by(10000) {
+                let to = (from + 10000).min(candles);
+                let expected: Vec<_> = candle_history(from..to)
+                    .filter(|row| !removed.contains(&row.ts))
+                    .collect();
+                let actual = conn
+                    .records(
+                        &relation,
+                        &format!("WHERE id > {from} AND id <= {to} ORDER BY id,rev"),
+                    )
+                    .await?;
+                reconcile(&expected, &actual)?;
+                digest.push(hash(actual));
+            }
+            println!(
+                "{}",
+                json!({"stage":"retention","verified":true,"rows_before":before,"rows_after":after,
+                    "removed":before-after,"from_us":from_us,"until_us":until_us,"chunk_sha256":digest})
+            );
+        }
         Command::Load {
             engine,
             observations,
@@ -326,6 +390,36 @@ async fn main() -> Result<()> {
             let query = format!("SELECT {} FROM {raw}", conn.as_string("count(*)"));
             let count = conn.scalar(&query).await?.parse::<u64>()?;
             println!("{}", json!({"observation_count":count}));
+        }
+        Command::VerifyObservationRange {
+            engine,
+            start,
+            rows,
+        } => {
+            ensure!(
+                (1..=10000).contains(&rows) && start <= 100_000_000 - rows,
+                "invalid recovery fixture range"
+            );
+            let mut conn = Database::new(engine)?.session().await?;
+            let relation = conn.relation(Table::Observations);
+            let end = start + rows;
+            let earliest = conn.time(model::observed_time(start));
+            let latest = conn.time(model::observed_time(end - 1));
+            let actual = conn
+                .records(
+                    &relation,
+                    &format!(
+                        "WHERE id > {start} AND id <= {end} AND ts >= {earliest} AND ts <= {latest} ORDER BY id,rev"
+                    ),
+                )
+                .await?;
+            let expected: Vec<_> = (start..end).map(source).collect();
+            reconcile(&expected, &actual)?;
+            println!(
+                "{}",
+                json!({"stage":"recovered_observation_prefix","verified":true,
+                    "first_index":start,"rows":rows,"sha256":hash(actual)})
+            );
         }
         Command::DiscardReceipt {
             engine,
@@ -461,6 +555,7 @@ async fn write_batches(
     let mut accepted = 0;
     let mut latencies = Vec::new();
     let mut scheduled = Vec::new();
+    let mut dispatch_lag = Vec::new();
     let mut encode = Vec::new();
     let mut serialized = Vec::new();
     let mut late = 0;
@@ -472,9 +567,9 @@ async fn write_batches(
         let due = start + Duration::from_nanos(to * 1_000_000_000 / rate);
         tokio::time::sleep_until(due).await;
         let dispatched = Instant::now();
-        late += usize::from(
-            dispatched.saturating_duration_since(due.into()) > Duration::from_millis(5),
-        );
+        let lag = dispatched.saturating_duration_since(due.into());
+        late += usize::from(lag > Duration::from_millis(5));
+        dispatch_lag.push(lag.as_micros());
         accepted += conn
             .insert(table, &rows)
             .await
@@ -498,12 +593,22 @@ async fn write_batches(
         "acknowledged_inputs_per_second":total as f64/write_elapsed,"elapsed_s":write_elapsed,
         "late_dispatches_over_5ms":late,
         "generation_us":quantiles(encode),"serialization_us":quantiles(serialized),"after_dispatch_us":quantiles(latencies),
+        "dispatch_lag_us":quantiles(dispatch_lag),
         "scheduled_to_ack_us":quantiles(scheduled)})
     );
     Ok(acknowledged)
 }
 
 async fn wait_for_count(conn: &mut Session, relation: &str, expected: u64) -> Result<u64> {
+    wait_for_count_bounded(conn, relation, expected, expected).await
+}
+
+async fn wait_for_count_bounded(
+    conn: &mut Session,
+    relation: &str,
+    expected: u64,
+    upper_bound: u64,
+) -> Result<u64> {
     let sql = format!("SELECT {} FROM {relation}", conn.as_string("count(*)"));
     let started = Instant::now();
     loop {
@@ -512,7 +617,7 @@ async fn wait_for_count(conn: &mut Session, relation: &str, expected: u64) -> Re
             return Ok(visible);
         }
         ensure!(
-            visible < expected && started.elapsed() < Duration::from_secs(30),
+            visible <= upper_bound && started.elapsed() < Duration::from_secs(30),
             "unexpected visible rows in {relation}: {visible} expected {expected}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -686,6 +791,7 @@ async fn read(
                 let due = start + Duration::from_millis(step as u64 * 50);
                 tokio::time::sleep_until(due).await;
                 let dispatch = Instant::now();
+                let lag = dispatch.saturating_duration_since(due.into()).as_micros();
                 let result = if matches!(shape, Shape::Chart) {
                     chart(&mut conn, series, None, count).await
                 } else {
@@ -694,7 +800,9 @@ async fn read(
                 let actual = dispatch.elapsed().as_micros();
                 let scheduled = due.elapsed().as_micros();
                 match result {
-                    Ok(rows) if !rows.is_empty() => results.push((actual, scheduled, rows.len())),
+                    Ok(rows) if !rows.is_empty() => {
+                        results.push((actual, scheduled, rows.len(), lag))
+                    }
                     Ok(_) => eprintln!("empty chart sample {step}"),
                     Err(error) => eprintln!("failed chart sample {step}: {error:#}"),
                 }
@@ -711,6 +819,7 @@ async fn read(
         json!({"stage":"read","shape":format!("{shape:?}"),"requested":count,"series":series,"readers":readers,"attempts":samples*readers,
         "completed":data.len(),"failed":samples*readers-data.len(),"delivered_rows":data.iter().map(|p|p.2).sum::<usize>(),
         "after_dispatch_us":quantiles(data.iter().map(|p|p.0).collect()),
+        "dispatch_lag_us":quantiles(data.iter().map(|p|p.3).collect()),
         "scheduled_us":quantiles(data.iter().map(|p|p.1).collect())})
     );
     ensure!(data.len() == samples * readers, "failed chart requests");
