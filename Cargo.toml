@@ -61,3 +61,7 @@ path = "src/kite_main.rs"
 [[bin]]
 name = "parity-gateway"
 path = "src/gateway_main.rs"
+
+[[bin]]
+name = "parity-history-slice"
+path = "src/history_main.rs"

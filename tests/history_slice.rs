@@ -1,0 +1,479 @@
+use std::{
+    collections::BTreeMap,
+    io::Write as _,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use parity_db::{
+    analytics::{Ohlc, Phase},
+    history::{
+        Capture, Frame, GapReason, History, Journal, ObservationId, Trade, synthetic::Fixture,
+    },
+    market_data::synthetic::{Config, Synthetic},
+};
+use uuid::Uuid;
+
+fn time() -> DateTime<Utc> {
+    DateTime::from_timestamp(1_769_904_000, 0).unwrap()
+}
+
+fn fixture() -> Fixture {
+    Fixture::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        None,
+        time(),
+        time() + TimeDelta::seconds(3),
+    )
+    .unwrap()
+}
+
+fn sample_trade(epoch: Uuid, sequence: u64, exchange: DateTime<Utc>) -> Trade {
+    Trade {
+        id: ObservationId::SourceSequence {
+            scope: epoch,
+            sequence,
+        },
+        exchange,
+        provider: None,
+        received: exchange,
+        trading_date: exchange.date_naive(),
+        price: 20_000,
+        quantity: 7,
+    }
+}
+
+fn stream_to_disk(capture: &Capture, trade: Trade, count: usize) {
+    for _ in 0..count {
+        capture.offer(Frame::data(Some(trade), vec![]));
+    }
+}
+
+#[test]
+#[ignore = "subprocess fixture used by isolated_vertical_slice"]
+fn history_capture_crash_child() {
+    let path =
+        std::path::PathBuf::from(std::env::var_os("PARITY_HISTORY_SLICE_CRASH_FIXTURE").unwrap());
+    let mut epoch = fixture().epoch;
+    epoch.series.specification = Uuid::new_v4();
+    let capture = parity_db::history::capture(&path, epoch.clone(), 128, 8192).unwrap();
+    let trade = sample_trade(epoch.epoch, 1, epoch.from);
+    assert!(capture.offer(Frame::data(Some(trade), vec![])));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while capture.durable_through() < 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(path.with_extension("ready"), b"1").unwrap();
+    std::thread::sleep(Duration::from_secs(15));
+    panic!("parent did not terminate capture fixture");
+}
+
+fn kill_after_durable_prefix(path: &std::path::Path) -> anyhow::Result<()> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", "history_capture_crash_child"])
+        .env("PARITY_HISTORY_SLICE_CRASH_FIXTURE", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let marker = path.with_extension("ready");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() && Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            anyhow::bail!("capture fixture exited before its durable acknowledgement");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.kill()?;
+    assert!(!child.wait()?.success());
+    assert_eq!(std::fs::read(marker)?, b"1");
+    Ok(())
+}
+
+#[test]
+fn journal_corruption_and_unclean_end_fail_or_account_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unfinished");
+    let fixture = fixture();
+    drop(Journal::create(&path, fixture.epoch.clone(), 4096).unwrap());
+    let mut reopened = Journal::open(&path).unwrap();
+    reopened.recover().unwrap();
+    let terminal = reopened.read_batch().unwrap();
+    assert_eq!(
+        terminal,
+        [(1, Frame::close(Some(GapReason::ProducerStopped)))]
+    );
+    drop(reopened);
+
+    let corrupt = dir.path().join("corrupt");
+    let capture = fixture.capture(&corrupt, 128, 8192).unwrap();
+    stream_to_disk(&capture, sample_trade(fixture.epoch.epoch, 1, time()), 1);
+    assert_eq!(capture.finish(true).unwrap(), 2);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&corrupt)
+        .unwrap();
+    file.write_all(&[6, 1]).unwrap();
+    drop(file);
+    assert!(
+        Journal::open(&corrupt)
+            .unwrap()
+            .recover()
+            .unwrap_err()
+            .to_string()
+            .contains("torn")
+    );
+
+    let bytes = std::fs::read(&corrupt).unwrap();
+    let flip = dir.path().join("bad-digest");
+    let mut bytes = bytes[..bytes.len() - 2].to_vec();
+    let index = bytes.len() - 3;
+    bytes[index] ^= 1;
+    std::fs::write(&flip, bytes).unwrap();
+    assert!(
+        Journal::open(&flip)
+            .unwrap()
+            .recover()
+            .unwrap_err()
+            .to_string()
+            .contains("checksum")
+    );
+}
+
+#[test]
+fn spool_capacity_preserves_prefix_and_live_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("small");
+    let mut capture_fixture = fixture();
+    let capture = capture_fixture.capture(&path, 8192, 2048).unwrap();
+    let observed = capture_fixture.run(3000, 1000, Some(&capture)).unwrap();
+    let baseline = fixture().run(3000, 1000, None).unwrap();
+    assert_eq!(observed.applied_trades, baseline.applied_trades);
+    assert_eq!(observed.live_digest, baseline.live_digest);
+    let through = capture.finish(true).unwrap();
+    assert!(through > 1 && through < observed.applied_trades as i64);
+    let mut journal = Journal::open(&path).unwrap();
+    let frames = journal.read_batch().unwrap();
+    assert_eq!(
+        frames.last().unwrap(),
+        &(through, Frame::close(Some(GapReason::SpoolFull)))
+    );
+    assert!(std::fs::metadata(&path).unwrap().len() <= 2048);
+}
+
+#[test]
+fn capture_rejects_an_unbounded_frame_before_enqueue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded");
+    let fixture = fixture();
+    let capture = fixture.capture(&path, 2, 8192).unwrap();
+    let oversized = Vec::with_capacity(1024);
+    assert!(!capture.offer(Frame::data(
+        Some(sample_trade(fixture.epoch.epoch, 1, time())),
+        oversized
+    )));
+    assert_eq!(capture.finish(true).unwrap(), 1);
+    assert_eq!(
+        Journal::open(&path).unwrap().read_batch().unwrap(),
+        [(1, Frame::close(Some(GapReason::SourceDiscontinuity)))]
+    );
+}
+
+fn oracle(epoch: Uuid, start: DateTime<Utc>) -> Vec<Trade> {
+    let fixture = Synthetic::new(
+        Config {
+            instruments: 1,
+            events: 3000,
+            rate: 1000,
+            trade_share: 100,
+            depth_every: 0,
+            ..Config::default()
+        },
+        start.date_naive(),
+        Some(start),
+    )
+    .unwrap();
+    // Parse the generated wire evidence independently of Scratch, the engine and Bridge.
+    fixture
+        .filter(|record| record.bytes()[0] == 3)
+        .map(|record| {
+            let bytes = record.bytes();
+            let int = |at| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let exchange = DateTime::from_timestamp_micros(int(17)).unwrap();
+            Trade {
+                id: ObservationId::SourceSequence {
+                    scope: epoch,
+                    sequence: int(5) as u64,
+                },
+                exchange,
+                provider: None,
+                received: start + TimeDelta::from_std(record.due).unwrap(),
+                trading_date: start.date_naive(),
+                price: int(31),
+                quantity: int(39),
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "uses the fresh disposable TimescaleDB launcher"]
+async fn isolated_vertical_slice() -> anyhow::Result<()> {
+    let options: sqlx::postgres::PgConnectOptions =
+        std::env::var("PARITY_HISTORY_SLICE_URL")?.parse()?;
+    let mut db = History::connect(options.clone()).await?;
+    db.migrate().await?;
+    let dir = tempfile::tempdir()?;
+    let interrupted = dir.path().join("interrupted");
+    kill_after_durable_prefix(&interrupted)?;
+    let killed = Journal::open(&interrupted)?.epoch().clone();
+    let recovered = db.replay(&interrupted).await?;
+    assert!(recovered.sealed);
+    assert_eq!(recovered.through, 2);
+    assert_eq!(recovered.gap, Some(GapReason::ProducerStopped));
+    assert_eq!(
+        db.observations(killed.stream, killed.from, killed.until, 20)
+            .await?,
+        [sample_trade(killed.epoch, 1, killed.from)]
+    );
+    assert_eq!(db.replay(&interrupted).await?, recovered);
+    let path = dir.path().join("first");
+    let mut fixture = fixture();
+    let expected = oracle(fixture.epoch.epoch, fixture.epoch.from);
+    let capture = fixture.capture(&path, 8192, 16 * 1024 * 1024)?;
+    let measured = fixture.run(3000, 1000, Some(&capture))?;
+    let through = capture.finish(true)?;
+    assert_eq!(measured.applied_trades, expected.len() as u64);
+    let mut journal = Journal::open(&path)?;
+    let first = journal.read_batch()?;
+    let prefix = db.persist(&fixture.epoch, &first).await?;
+    assert_eq!(prefix.through, 128);
+    assert!(!prefix.sealed);
+    // Restart the storage client while preserving the spool and committed prefix.
+    drop(journal);
+    drop(db);
+    let mut db = History::connect(options).await?;
+    let progress = db.replay(&path).await?;
+    assert_eq!(progress.through, through);
+    assert!(progress.sealed && progress.gap.is_none());
+    assert_eq!(db.replay(&path).await?, progress);
+    let read = db
+        .observations(
+            fixture.epoch.stream,
+            fixture.epoch.from,
+            fixture.epoch.until,
+            10_000,
+        )
+        .await?;
+    assert_eq!(read, expected);
+    assert!(
+        read.windows(2).any(|p| p[0].price == p[1].price
+            && p[0].quantity == p[1].quantity
+            && p[0].id != p[1].id)
+    );
+
+    let editions = db
+        .editions(
+            fixture.epoch.stream,
+            fixture.epoch.from,
+            fixture.epoch.until,
+            200,
+        )
+        .await?;
+    let latest: BTreeMap<_, _> = editions
+        .iter()
+        .map(|row| (row.revision.key.start, row.revision.value.unwrap()))
+        .collect();
+    let mut buckets = BTreeMap::<_, Vec<Trade>>::new();
+    for trade in expected {
+        buckets
+            .entry(DateTime::from_timestamp(trade.exchange.timestamp(), 0).unwrap())
+            .or_default()
+            .push(trade);
+    }
+    assert_eq!(latest.len(), buckets.len());
+    for (key, bucket) in buckets {
+        let seen = latest[&key];
+        let versions: Vec<_> = editions
+            .iter()
+            .filter(|row| row.revision.key.start == key)
+            .collect();
+        assert_eq!(versions.len(), 2);
+        assert!(versions[0].edition < versions[1].edition);
+        assert_eq!(
+            versions[0].revision.value.unwrap().phase,
+            Phase::Provisional
+        );
+        assert_eq!(versions[0].revision.value.unwrap().prices, seen.prices);
+        assert_eq!(versions[0].revision.value.unwrap().volume, seen.volume);
+        assert_eq!(seen.phase, Phase::Final);
+        assert_eq!(
+            seen.prices,
+            Ohlc {
+                open: bucket.first().unwrap().price,
+                high: bucket.iter().map(|t| t.price).max().unwrap(),
+                low: bucket.iter().map(|t| t.price).min().unwrap(),
+                close: bucket.last().unwrap().price,
+            }
+        );
+        assert_eq!(
+            seen.volume.confirmed,
+            Some(bucket.iter().map(|t| i128::from(t.quantity)).sum())
+        );
+        assert_eq!(seen.trade_count, Some(bucket.len() as u64));
+    }
+
+    let mut new = Fixture::new(
+        fixture.epoch.stream,
+        Uuid::new_v4(),
+        Some(fixture.epoch.epoch),
+        fixture.epoch.until,
+        fixture.epoch.until + TimeDelta::seconds(3),
+    )?;
+    assert_ne!(
+        new.epoch.catalog_generation,
+        fixture.epoch.catalog_generation
+    );
+    let next_path = dir.path().join("next");
+    let capture = new.capture(&next_path, 8192, 16 * 1024 * 1024)?;
+    new.run(3000, 1000, Some(&capture))?;
+    capture.finish(true)?;
+    db.replay(&next_path).await?;
+    let next = db
+        .editions(new.epoch.stream, new.epoch.from, new.epoch.until, 200)
+        .await?;
+    assert!(next.first().unwrap().edition > editions.last().unwrap().edition);
+    assert_eq!(db.replay(&path).await?, progress);
+    let retired = db
+        .persist(&fixture.epoch, &[(through + 1, Frame::close(None))])
+        .await
+        .unwrap_err();
+    assert!(retired.to_string().contains("retired"));
+    assert_eq!(
+        db.editions(
+            fixture.epoch.stream,
+            fixture.epoch.from,
+            fixture.epoch.until,
+            200
+        )
+        .await?,
+        editions
+    );
+
+    let mut bad = new.epoch.clone();
+    bad.epoch = Uuid::new_v4();
+    bad.predecessor = Some(new.epoch.epoch);
+    assert!(
+        db.persist(&bad, &[(1, Frame::close(None))])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("overlaps")
+    );
+
+    let mut epoch = fixture::fresh_epoch();
+    epoch.series.specification = Uuid::new_v4();
+    epoch.until += TimeDelta::days(15);
+    let t = sample_trade(epoch.epoch, 12, epoch.from);
+    let equal = Trade {
+        id: ObservationId::Capture {
+            epoch: epoch.epoch,
+            ordinal: 7,
+        },
+        ..t
+    };
+    let consecutive = |trades: &[Trade]| {
+        trades
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i as i64 + 1, Frame::data(Some(*t), vec![])))
+            .collect::<Vec<_>>()
+    };
+    let initial = consecutive(&[t, equal]);
+    assert_eq!(db.persist(&epoch, &initial).await?.through, 2);
+    assert_eq!(
+        db.persist(&epoch, &[(3, Frame::data(Some(t), vec![]))])
+            .await?
+            .through,
+        3
+    );
+    let conflict = Trade {
+        price: t.price + 1,
+        ..t
+    };
+    let across_chunk = Trade {
+        exchange: t.exchange + TimeDelta::days(9),
+        ..t
+    };
+    let valid = sample_trade(epoch.epoch, 15, epoch.from + TimeDelta::days(8));
+    for changed in [conflict, across_chunk] {
+        assert!(
+            db.persist(
+                &epoch,
+                &[
+                    (4, Frame::data(Some(valid), vec![])),
+                    (5, Frame::data(Some(changed), vec![])),
+                ]
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different time or body")
+        );
+        assert_eq!(db.persist(&epoch, &initial).await?.through, 3);
+        assert_eq!(
+            db.observations(epoch.stream, epoch.from, epoch.until, 100)
+                .await?
+                .len(),
+            2
+        );
+    }
+    assert!(
+        db.persist(&epoch, &[(2, Frame::data(Some(t), vec![]))])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("receipt conflict")
+    );
+    let explicit = db
+        .persist(
+            &epoch,
+            &[(4, Frame::close(Some(GapReason::SourceDiscontinuity)))],
+        )
+        .await?;
+    assert_eq!(explicit.gap, Some(GapReason::SourceDiscontinuity));
+    assert!(explicit.sealed);
+
+    let mut nanos = crate::fixture().epoch;
+    nanos.series.specification = Uuid::new_v4();
+    let time = nanos.from + TimeDelta::nanoseconds(901);
+    let trade = sample_trade(nanos.epoch, 1, time);
+    db.persist(
+        &nanos,
+        &[
+            (1, Frame::data(Some(trade), vec![])),
+            (2, Frame::close(None)),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        db.observations(
+            nanos.stream,
+            nanos.from,
+            nanos.from + TimeDelta::microseconds(1),
+            10
+        )
+        .await?,
+        [trade]
+    );
+    Ok(())
+}
+
+mod fixture {
+    pub(super) fn fresh_epoch() -> parity_db::history::Epoch {
+        super::fixture().epoch
+    }
+}

@@ -1,6 +1,6 @@
 # Phase 3 historical storage implementation specification
 
-**Status** Proposed implementation specification. The owner approved TimescaleDB 2.32.1 on PostgreSQL 18.7 as the initial scoped database on 26 November 2026. Development entry remains blocked. Implementing this specification requires satisfying the existing entry gates or an explicit owner-approved change to them. Production release requires its separate verification. [Approved ADR 0007](decisions/0007-historical-storage-evaluation-gates.md) · [Entry status and owner decisions](PHASE_3R_DECISION_REVIEW.md#phase-3-development-entry)
+**Status** Proposed full implementation specification. The owner approved TimescaleDB 2.32.1 on PostgreSQL 18.7 as the initial scoped database on 26 November 2026 and subsequently authorized the first integrated synthetic slice in isolation. Its scope and durability contract are recorded separately. Further development remains subject to the existing gates or a further explicit owner-approved amendment. [Approved ADR 0007](decisions/0007-historical-storage-evaluation-gates.md) · [Limited development entry](PHASE_3_SLICE.md) · [Entry status and owner decisions](PHASE_3R_DECISION_REVIEW.md#phase-3-development-entry)
 
 ## Scope and authority
 
@@ -110,7 +110,7 @@ Expose counts, distributions, high water and errors for offered/accepted batches
 
 ## Recommended sequence
 
-1. Through Phase 3R evaluation, collect the remaining gate evidence, reconcile the original open requirements, and get an explicit owner decision on scope, grants, topology, numerical recovery goals and any requested gate change. Isolated synthetic evaluation can prove schemas and workloads using existing evaluation artifacts. This proposal leaves Phase 3 feature development blocked until entry sign-off.
+1. The owner has approved an isolated synthetic first slice. Use its evidence and the Phase 3R evaluations to continue reconciling open requirements. Broader implementation requires entry sign-off for scope, grants, topology and numerical recovery goals, or an explicit owner-approved amendment. [First slice](PHASE_3_SLICE.md)
 2. After entry, design and independently verify the versioned schema, exact financial and identity rules, and the storage interface using deterministic synthetic fixtures. Measure the physical identity guard, time partitions, optional cold layout and authorization and compatibility tests before enabling policy automation.
 3. Develop and exercise the bounded spool, batch receipt/checkpoint transaction, idempotent replay, gap reporting, and fenced candle revision mapping in isolation. Add bounded scoped reads, pagination and repeatable restore/oracle workflows.
 4. Integrate the optional history consumer with the existing nonblocking paths under synthetic load. Verify live and maintenance contention, restart, storage loss boundary, shadow rebuild and rollback before enabling any existing authorized provider path. Validate aged layout, updates, plan reuse, retention and host budgets in the intended configuration.

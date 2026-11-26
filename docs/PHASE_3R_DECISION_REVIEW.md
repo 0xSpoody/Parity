@@ -1,6 +1,6 @@
 # Phase 3R final decision review
 
-**Owner decision** TimescaleDB 2.32.1 on PostgreSQL 18.7 was approved on 2026-11-26 for Parity's initial scoped history store. This closes technology selection. Development entry and production deployment remain blocked. The verified benchmark baseline is `255aefcf80c61e0b5963aba62af24a0e29cd7c2b`. [Phase 3R report](PHASE_3R.md) · [Original requirements audit](REQUIREMENTS_TRACEABILITY.md) · [Accepted ADR 0007](decisions/0007-historical-storage-evaluation-gates.md)
+**Owner decision** TimescaleDB 2.32.1 on PostgreSQL 18.7 was approved on 2026-11-26 for Parity's initial scoped history store. This closes technology selection. The subsequent amendment authorizes the first isolated synthetic development slice. Authorized live integration and production deployment have separate gates. The verified benchmark baseline is `255aefcf80c61e0b5963aba62af24a0e29cd7c2b`. [Phase 3R report](PHASE_3R.md) · [Original requirements audit](REQUIREMENTS_TRACEABILITY.md) · [Accepted ADR 0007](decisions/0007-historical-storage-evaluation-gates.md) · [Limited development entry](PHASE_3_SLICE.md)
 
 ## Storage efficiency
 
@@ -71,7 +71,7 @@ TimescaleDB leads the approved chart-first scope because exact recovery and scop
 
 ## Phase 3 development entry
 
-**Entry blocked.** All pre-development gates remain in force. Independent synthetic Phase 3R evaluation and design review can supply parts of the evidence. An approved isolated hosted smoke, local restore, synthetic grant or specification supplies only its stated scope.
+The Phase 3R review ended with entry blocked. The subsequent owner amendment allows the first isolated synthetic Phase 3 slice. The register below preserves the prior evidence requirements and applies to any further scope. Live source integration and production qualification retain their existing gates. [Limited development entry](PHASE_3_SLICE.md#limited-development-entry)
 
 | Entry condition | Status and evidence required | Inputs and authorization |
 | --- | --- | --- |

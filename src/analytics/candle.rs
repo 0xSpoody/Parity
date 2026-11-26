@@ -31,7 +31,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Method {
     Trades,
     LastPrice,
@@ -47,7 +47,9 @@ pub enum Clock {
     ExchangeOrReception,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum TimeQuality {
     Exchange,
     Provider,
@@ -74,7 +76,7 @@ impl Clock {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SeriesKey {
     pub instrument: Uuid,
     pub listing: Option<Uuid>,
@@ -153,7 +155,7 @@ pub struct Input {
     pub value: Value,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ohlc {
     pub open: i64,
     pub high: i64,
@@ -161,21 +163,21 @@ pub struct Ohlc {
     pub close: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Volume {
     /// Exact attributable quantity. Some(0) is an established zero.
     pub confirmed: Option<i128>,
     pub complete: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
     Active,
     Provisional,
     Final,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Quality {
     pub time: TimeQuality,
     pub complete: bool,
@@ -183,7 +185,7 @@ pub struct Quality {
     pub unresolved: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Candle {
     pub interval: Interval,
     pub prices: Ohlc,
@@ -221,7 +223,7 @@ pub enum EmptyInterval {
     OutsideRetention,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CandleKey {
     pub series: SeriesKey,
     pub frame: Timeframe,
@@ -277,7 +279,7 @@ pub trait HistoricalStore {
     ) -> std::result::Result<Vec<HistoricalRevision>, Self::Failure>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistoricalRevision {
     pub key: CandleKey,
     pub revision: u64,
