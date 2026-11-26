@@ -56,11 +56,12 @@ def outcome(directory):
         for record in read_rows(path):
             stage = record.get("stage")
             if stage not in ("load", "visible", "read", "chart", "concurrent_replay",
-                             "row_oracle", "query_oracle", "compressed_partition_revision"):
+                             "row_oracle", "query_oracle", "compressed_partition_revision",
+                             "wire_receipt_loss"):
                 continue
             entries.setdefault(path.stem, []).append(record)
     status = next(read_rows(directory / "status.json"), {})
-    for label in ("recovery", "backup", "restore"):
+    for label in ("recovery", "backup", "restore", "interrupted"):
         data = next(read_rows(directory / f"{label}-summary.json"), None)
         if data:
             entries[label + "_summary"] = data
@@ -86,7 +87,10 @@ def summarize(path):
         outputs = [oracle(candidate["trials"], name) for candidate in candidates.values()]
         matrix[name] = ("not_run_or_incomplete" if any(o is None for o in outputs)
                         else "match" if outputs[0] == outputs[1] == outputs[2] else "mismatch")
-    summary = {"source": "GitHub-hosted Linux lab", "oracle_comparison": matrix,
+    mode = next((line.split()[0].removeprefix("Mode=")
+                 for line in (path / "environment.txt").read_text(encoding="utf-8").splitlines()
+                 if line.startswith("Mode=")), None) if (path / "environment.txt").is_file() else None
+    summary = {"source": "GitHub-hosted Linux lab", "mode": mode, "oracle_comparison": matrix,
                "dataset": next(read_rows(path / "dataset.json"), None), "candidates": candidates}
     (path / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     md = ["# Phase 3R GitHub-hosted Linux evidence", "",
@@ -108,11 +112,16 @@ def summarize(path):
     if "mismatch" in matrix.values():
         raise SystemExit("Financial oracle mismatch between candidates")
     for name, candidate in candidates.items():
-        if candidate["exit_code"] == 0 and (
-            oracle(candidate["trials"], "verify") is None
-            or oracle(candidate["trials"], "recovery") is None
-        ):
-            raise SystemExit(f"{name} reported success without both required oracles")
+        if candidate["exit_code"] != 0:
+            continue
+        trials = candidate["trials"]
+        required = ["verify", "recovery"]
+        if mode in ("standard", "extended"):
+            required.append("restored")
+            if not trials.get("interrupted_summary") or not trials.get("wire-receipt"):
+                raise SystemExit(f"{name} reported success without both interruption receipts")
+        if any(oracle(trials, stage) is None for stage in required):
+            raise SystemExit(f"{name} reported success without all required oracles")
 
 
 if __name__ == "__main__":

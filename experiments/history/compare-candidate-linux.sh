@@ -14,6 +14,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 124' TERM
+trap 'printf "Failed line %s with exit %s\n" "$LINENO" "$?" >&2' ERR
 ch() {
     curl --silent --show-error --fail-with-body --max-time 150 \
         --user "parity_history:$PARITY_HISTORY_LAB_PASSWORD" --data-binary "$1" http://127.0.0.1:58123/
@@ -51,13 +52,18 @@ snapshot() {
     local label=$1
     case "$engine" in
     clickhouse)
-            ch "SELECT table, sum(rows) AS rows, sum(bytes_on_disk) AS bytes, sum(data_uncompressed_bytes) AS uncompressed FROM system.parts WHERE active AND database='parity_history' GROUP BY table FORMAT JSONEachRow" > "$out/parts-$label.jsonl"
+            ch "SELECT table, sum(rows) AS rows, sum(bytes_on_disk) AS bytes, sum(data_compressed_bytes) AS compressed, sum(data_uncompressed_bytes) AS uncompressed FROM system.parts WHERE active AND database='parity_history' GROUP BY table FORMAT JSONEachRow" > "$out/parts-$label.jsonl"
             ;;
         timescale)
             pg postgres "SELECT row_to_json(t) FROM (SELECT hypertable_name, hypertable_size(format('%I.%I',hypertable_schema,hypertable_name)::regclass) AS bytes FROM timescaledb_information.hypertables) t" > "$out/parts-$label.jsonl"
+            pg postgres "SELECT json_build_object('wal_files',count(*),'wal_bytes',sum(size)) FROM pg_ls_waldir()" > "$out/wal-$label.json"
             ;;
         quest)
             quest 'SELECT * FROM wal_tables()' > "$out/wal-$label.json"
+            for table in history_observations history_candles; do
+                quest "SELECT sum(diskSize) AS bytes FROM table_partitions('$table')" \
+                    > "$out/parts-${table#history_}-$label.json"
+            done
             ;;
     esac
     "${compose[@]}" exec -T "$engine" sh -c 'du -sk "$1"' sh "$data" > "$out/disk-$label.txt"
@@ -89,6 +95,7 @@ docker_root=$(docker info --format '{{.DockerRootDir}}')
 parent=$$
 (
     while kill -0 "$parent" 2>/dev/null; do
+        printf '{"sample_unix_seconds":%s}\n' "$(date +%s.%N)"
         docker stats --no-stream --format '{{json .}}' "$db_pid" || true
         df -PB1 "$docker_root" | awk 'NR == 2 {printf "{\"free_disk_bytes\":%s}\n",$4}'
         free=$(df -PB1 "$docker_root" | awk 'NR == 2 {print $4}')
@@ -222,19 +229,32 @@ visible ambiguous-visible "$((rows+100))"
 trial uncertain-replay append "$engine" --start "$rows" --rows 200 --batch 100
 rows=$((rows+200))
 visible replay-visible "$rows"
-if [[ "$mode" == extended ]]; then
-    trial interrupted append "$engine" --start "$rows" --rows 3000 --batch 100 --rate 1000 --checkpoint-every 100 &
-    writer=$!
-    sleep 1
-    # Signal the isolated append process, including the timeout subtree.
-    pkill -TERM -P "$writer" timeout || true
-    wait "$writer" || true
-    writer=
+if [[ "$mode" != smoke ]]; then
+    status=0
+    timeout --kill-after=2 2s "$bin" append "$engine" --start "$rows" --rows 3000 \
+        --batch 100 --rate 1000 --checkpoint-every 100 \
+        > "$out/interrupted.jsonl" 2> "$out/interrupted.stderr" || status=$?
+    [[ "$status" == 124 ]]
+    acknowledged=$(python3 -c '
+import json, sys
+receipts = [json.loads(line)["acknowledged_inputs"] for line in open(sys.argv[1])]
+assert receipts == list(range(100, max(receipts, default=0)+1, 100)) and 0 < max(receipts, default=0) < 3000
+print(max(receipts))
+' "$out/interrupted.jsonl")
+    interrupted_visible=0
+    for _ in {1..60}; do
+        trial interrupted-visible count "$engine"
+        interrupted_visible=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["observation_count"])' "$out/interrupted-visible.jsonl")
+        if ((interrupted_visible >= rows + acknowledged)); then break; fi
+        sleep 1
+    done
+    ((interrupted_visible >= rows + acknowledged && interrupted_visible <= rows + acknowledged + 100))
+    printf '{"stage":"writer_interruption","acknowledged":%d,"visible_before_replay":%d,"client_exit_code":%d}\n' \
+        "$acknowledged" "$((interrupted_visible-rows))" "$status" > "$out/interrupted-summary.json"
     trial recover-interrupted append "$engine" --start "$rows" --rows 3000 --batch 100 --rate 1000
     rows=$((rows+3000))
-fi
+    visible interrupted-replay-visible "$rows"
 
-if [[ "$mode" != smoke ]]; then
     python3 experiments/history/drop-receipt-linux.py "$engine" "$bin" "$rows" \
         > "$out/wire-receipt.jsonl" 2> "$out/wire-receipt.stderr"
     visible wire-receipt-visible "$((rows+100))"
