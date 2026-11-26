@@ -12,9 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
 
-use super::{
-    Capture, MAX_FILE, Record, capture_gap, encode, encode_body, read, read_sized, start_capture,
-};
+use super::{Capture, MAX_FILE, Record, capture_gap, encode, read, read_sized, start_capture};
 use crate::history::{Epoch, Frame, GapReason, History, MAX_CONTINUOUS_BATCH, Progress};
 
 const MANIFEST: &str = "manifest";
@@ -307,10 +305,13 @@ impl Spool {
             .write(true)
             .create_new(true)
             .open(&pending)?;
+        let open_ns = append.elapsed().as_nanos();
+        let write = Instant::now();
         file.write_all(MAGIC)?;
         file.write_all(&header)?;
         file.write_all(data)?;
         let append_ns = append.elapsed().as_nanos();
+        let write_ns = write.elapsed().as_nanos();
         emit(
             serde_json::json!({"journal_phase":"before_sync","through":group.through,"terminal":group.sealed}),
         );
@@ -330,7 +331,8 @@ impl Spool {
         sync_directory(&self.path)?;
         emit(serde_json::json!({"journal_publish": {
             "first": group.first, "through": group.through, "bytes": MAGIC.len()+header.len()+data.len(),
-            "append_ns": append_ns, "sync_ns": sync_ns, "publish_ns": publishing.elapsed().as_nanos()
+            "append_ns": append_ns, "open_ns":open_ns,"write_ns":write_ns,
+            "sync_ns": sync_ns, "publish_ns": publishing.elapsed().as_nanos()
         }}));
         Ok(())
     }
@@ -779,21 +781,28 @@ pub fn stream_capture(
 ) -> Result<(Spool, Capture)> {
     let (spool, guard) = Spool::create(path, epoch, options)?;
     let publisher = spool.clone();
-    let capture = start_capture(queue, move |receiver, monitor, durable| {
+    let capture = start_capture(queue, move |receiver, monitor, durable, metrics| {
         let _guard = guard;
         let mut through = 0_i64;
         let mut pending = None;
         let mut full = false;
-        while let Some(first) = pending.take().or_else(|| receiver.recv().ok()) {
+        let mut data = Vec::with_capacity(options.segment_bytes.min(128 * 1024));
+        let mut json = Vec::with_capacity(1024);
+        while let Some(first) = pending
+            .take()
+            .or_else(|| receiver.recv().ok().map(|f| metrics.dequeue(f)))
+        {
+            let scan = Instant::now();
             if publisher.parts()?.len() >= options.max_segments {
                 monitor.store(3, Ordering::Release);
                 full = true;
                 break;
             }
+            let quota_scan_ns = scan.elapsed().as_nanos();
             let age_started = Instant::now();
             let opened = Utc::now();
             let start = through + 1;
-            let mut data = Vec::with_capacity(options.segment_bytes.min(128 * 1024));
+            data.clear();
             let mut n = 0;
             let mut trades = 0;
             let mut encoding_ns = 0;
@@ -802,20 +811,23 @@ pub fn stream_capture(
             loop {
                 candidate.validate(publisher.epoch())?;
                 let clock = Instant::now();
-                let json = serde_json::to_vec(&Record {
-                    position: through + 1,
-                    frame: &candidate,
-                })?;
+                json.clear();
+                serde_json::to_writer(
+                    &mut json,
+                    &Record {
+                        position: through + 1,
+                        frame: &candidate,
+                    },
+                )?;
                 encoding_ns += clock.elapsed().as_nanos();
-                let clock = Instant::now();
-                let frame = encode_body(&json)?;
-                checksum_ns += clock.elapsed().as_nanos();
-                if data.len() + frame.len() + 1024 > options.segment_bytes {
+                if data.len() + 36 + json.len() + 1024 > options.segment_bytes {
                     ensure!(n > 0, "single record exceeds configured segment");
                     pending = Some(candidate);
                     break;
                 }
-                data.extend_from_slice(&frame);
+                let clock = Instant::now();
+                super::append_encoded(&mut data, &json)?;
+                checksum_ns += clock.elapsed().as_nanos();
                 n += 1;
                 through += 1;
                 trades += u64::from(candidate.is_trade());
@@ -825,7 +837,7 @@ pub fn stream_capture(
                     break;
                 }
                 match receiver.recv_timeout(left) {
-                    Ok(frame) => candidate = frame,
+                    Ok(frame) => candidate = metrics.dequeue(frame),
                     Err(_) => break,
                 }
             }
@@ -843,6 +855,7 @@ pub fn stream_capture(
             durable.store(through, Ordering::Release);
             emit(serde_json::json!({"journal_group": {
                 "frames": n, "trades": trades, "encoding_ns": encoding_ns, "checksum_ns": checksum_ns,
+                "quota_scan_ns":quota_scan_ns,"queue_depth":metrics.occupancy.load(Ordering::Relaxed),
                 "construction_wall_ns": age_started.elapsed().as_nanos()
             }}));
         }

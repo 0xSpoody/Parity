@@ -184,12 +184,20 @@ fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>> {
 }
 
 fn encode_body(body: &[u8]) -> Result<Vec<u8>> {
-    ensure!(body.len() <= MAX_RECORD, "oversized journal frame");
     let mut bytes = Vec::with_capacity(body.len() + 36);
+    append_encoded(&mut bytes, body)?;
+    Ok(bytes)
+}
+
+fn append_encoded(bytes: &mut Vec<u8>, body: &[u8]) -> Result<()> {
+    ensure!(
+        !body.is_empty() && body.len() <= MAX_RECORD,
+        "invalid journal frame size"
+    );
     bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&Sha256::digest(body));
     bytes.extend_from_slice(body);
-    Ok(bytes)
+    Ok(())
 }
 
 fn read<T: DeserializeOwned>(file: &mut impl Read) -> Result<Option<T>> {
@@ -222,14 +230,52 @@ fn read_sized<T: DeserializeOwned>(file: &mut impl Read) -> Result<Option<(T, us
 }
 
 pub struct Capture {
-    sender: SyncSender<Frame>,
+    sender: SyncSender<Captured>,
     outcome: Arc<AtomicU8>,
     durable: Arc<AtomicI64>,
     queued: Arc<AtomicI64>,
+    queue: Arc<QueueProfile>,
     worker: JoinHandle<Result<i64>>,
 }
 
+struct Captured {
+    frame: Frame,
+    offered: std::time::Instant,
+}
+
+struct QueueProfile {
+    started: std::time::Instant,
+    occupancy: AtomicI64,
+    high_water: AtomicI64,
+    admitted: AtomicI64,
+    first_full_ns: AtomicI64,
+    max_wait_ns: AtomicI64,
+}
+
+impl QueueProfile {
+    fn elapsed_ns(since: std::time::Instant) -> i64 {
+        since.elapsed().as_nanos().min(i64::MAX as u128) as i64
+    }
+
+    fn dequeue(&self, record: Captured) -> Frame {
+        self.occupancy.fetch_sub(1, Ordering::Relaxed);
+        self.max_wait_ns
+            .fetch_max(Self::elapsed_ns(record.offered), Ordering::Relaxed);
+        record.frame
+    }
+}
+
 impl Capture {
+    pub fn queue_metrics(&self) -> serde_json::Value {
+        let full = self.queue.first_full_ns.load(Ordering::Relaxed);
+        serde_json::json!({
+            "admitted_frames":self.queue.admitted.load(Ordering::Relaxed),
+            "occupancy":self.queue.occupancy.load(Ordering::Relaxed),
+            "high_water_frames":self.queue.high_water.load(Ordering::Relaxed),
+            "first_full_since_attach_ns":(full >= 0).then_some(full),
+            "max_queue_wait_ns":self.queue.max_wait_ns.load(Ordering::Relaxed)
+        })
+    }
     pub fn durable_through(&self) -> i64 {
         self.durable.load(Ordering::Acquire)
     }
@@ -262,11 +308,34 @@ impl Capture {
             return false;
         }
         let trade = frame.is_trade();
-        if self.sender.try_send(frame).is_err() {
-            let _ = self
-                .outcome
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
-            return false;
+        let offered = std::time::Instant::now();
+        let occupancy = self.queue.occupancy.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.sender.try_send(Captured { frame, offered }) {
+            Ok(()) => {
+                self.queue
+                    .high_water
+                    .fetch_max(occupancy, Ordering::Relaxed);
+                self.queue.admitted.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                self.queue.occupancy.fetch_sub(1, Ordering::Relaxed);
+                let status = match error {
+                    mpsc::TrySendError::Full(_) => {
+                        let _ = self.queue.first_full_ns.compare_exchange(
+                            -1,
+                            QueueProfile::elapsed_ns(self.queue.started),
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                        1
+                    }
+                    mpsc::TrySendError::Disconnected(_) => 5,
+                };
+                let _ =
+                    self.outcome
+                        .compare_exchange(0, status, Ordering::AcqRel, Ordering::Acquire);
+                return false;
+            }
         }
         if trade {
             self.queued.fetch_add(1, Ordering::Relaxed);
@@ -291,12 +360,17 @@ impl Capture {
 
 pub fn capture(path: &Path, epoch: Epoch, queue: usize, byte_limit: u64) -> Result<Capture> {
     let mut journal = Journal::create(path, epoch, byte_limit)?;
-    start_capture(queue, move |receiver, monitor, acknowledgement| {
+    start_capture(queue, move |receiver, monitor, acknowledgement, metrics| {
         let mut batch = Vec::with_capacity(MAX_BATCH);
         let mut full = false;
         while let Ok(frame) = receiver.recv() {
-            batch.push(frame);
-            batch.extend(receiver.try_iter().take(MAX_BATCH - 1));
+            batch.push(metrics.dequeue(frame));
+            batch.extend(
+                receiver
+                    .try_iter()
+                    .take(MAX_BATCH - 1)
+                    .map(|f| metrics.dequeue(f)),
+            );
             let written = journal.write_frames(&batch)?;
             acknowledgement.store(journal.position, Ordering::Release);
             if written < batch.len() {
@@ -320,7 +394,7 @@ pub fn capture(path: &Path, epoch: Epoch, queue: usize, byte_limit: u64) -> Resu
 fn capture_gap(outcome: &AtomicU8) -> Option<GapReason> {
     match outcome.load(Ordering::Acquire) {
         4 => None,
-        0 => Some(GapReason::ProducerStopped),
+        0 | 5 => Some(GapReason::ProducerStopped),
         1 => Some(GapReason::QueueOverflow),
         _ => Some(GapReason::SourceDiscontinuity),
     }
@@ -328,7 +402,12 @@ fn capture_gap(outcome: &AtomicU8) -> Option<GapReason> {
 
 fn start_capture(
     queue: usize,
-    run: impl FnOnce(mpsc::Receiver<Frame>, Arc<AtomicU8>, Arc<AtomicI64>) -> Result<i64>
+    run: impl FnOnce(
+        mpsc::Receiver<Captured>,
+        Arc<AtomicU8>,
+        Arc<AtomicI64>,
+        Arc<QueueProfile>,
+    ) -> Result<i64>
     + Send
     + 'static,
 ) -> Result<Capture> {
@@ -341,14 +420,24 @@ fn start_capture(
     let monitor = Arc::clone(&outcome);
     let durable = Arc::new(AtomicI64::new(0));
     let acknowledgement = Arc::clone(&durable);
+    let metrics = Arc::new(QueueProfile {
+        started: std::time::Instant::now(),
+        occupancy: AtomicI64::new(0),
+        high_water: AtomicI64::new(0),
+        admitted: AtomicI64::new(0),
+        max_wait_ns: AtomicI64::new(0),
+        first_full_ns: AtomicI64::new(-1),
+    });
+    let worker_metrics = Arc::clone(&metrics);
     let worker = thread::Builder::new()
         .name("history-journal".into())
-        .spawn(move || run(receiver, monitor, acknowledgement))?;
+        .spawn(move || run(receiver, monitor, acknowledgement, worker_metrics))?;
     Ok(Capture {
         sender,
         outcome,
         durable,
         queued: Arc::new(AtomicI64::new(0)),
+        queue: metrics,
         worker,
     })
 }

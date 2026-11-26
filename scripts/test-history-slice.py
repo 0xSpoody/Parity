@@ -1,6 +1,7 @@
 """Verify the first synthetic history slice against a fresh local TimescaleDB cluster."""
 import argparse
 import asyncio
+import hashlib
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import json
@@ -103,7 +104,7 @@ def main():
     parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--gateway-colocation", action="store_true",
                         help="run a matched TLS gateway fixture alone and during lifecycle integration")
-    parser.add_argument("--scale-observations", type=int, choices=(100_000, 1_000_000), default=0,
+    parser.add_argument("--scale-observations", type=int, choices=(10_000, 100_000, 1_000_000), default=0,
                         help="paced trade-only integrated scale diagnostic, including independent reconciliation")
     parser.add_argument("--scale-rate", type=int, choices=(1500, 2000), default=2000,
                         help="offered input frames per second in the local scale diagnostic")
@@ -391,18 +392,63 @@ def scale(target, rate, run, database, postgres, command, checkpoint, record):
                    (SELECT through FROM bounds)""")
         facts, identities, receipts, editions, through = map(int, row.split("|"))
         drain = result["drain"]
+        expected = trade_scale_oracle(start, rate, seconds * rate)
+        mids = int(start.timestamp()) * 1_000_000
+        original = postgres(f"{label}-exact-trades", database, f"""
+            SELECT encode(sha256(convert_to(coalesce(string_agg(
+              concat_ws('|',o.identity->'SourceSequence'->>'sequence',
+                  (extract(epoch FROM o.effective)*1000000)::bigint,o.price,o.quantity),
+              E'\n' ORDER BY (o.identity->'SourceSequence'->>'sequence')::bigint),''),'UTF8')),'hex')
+            FROM history_slice.observation o WHERE o.stream='{stream}'
+              AND o.identity->'SourceSequence'->>'scope'='{epoch}'
+              AND effective >= to_timestamp({mids}/1000000) AND effective < to_timestamp({mids}/1000000+{seconds})""")
+        exact_trades = original == hashlib.sha256("\n".join(expected[:facts]).encode()).hexdigest()
+        exact_candles = None
+        if drain["gap"] is None:
+            candles = postgres(f"{label}-exact-candles", database, f"""
+                SELECT (extract(epoch FROM start_at))::bigint,
+                  value->'value'->'prices'->>'open',value->'value'->'prices'->>'high',
+                  value->'value'->'prices'->>'low',value->'value'->'prices'->>'close',
+                  value->'value'->'volume'->>'confirmed',value->'value'->>'trade_count',
+                  value->'value'->>'phase'
+                FROM history_slice.candle WHERE stream='{stream}' AND epoch='{epoch}'
+                ORDER BY start_at,edition""")
+            totals = {}
+            for entry in expected:
+                _, micros, _, quantity = map(int,entry.split("|"))
+                sec = micros // 1_000_000
+                volume,count = totals.get(sec,(0,0))
+                totals[sec] = (volume+quantity,count+1)
+            bars = [f"{sec}|10000|10000|10000|10000|{volume}|{count}|{phase}"
+                    for sec,(volume,count) in sorted(totals.items()) for phase in ("Provisional","Final")]
+            exact_candles = candles.splitlines() == bars
         progress.append({"epoch": str(epoch), "offered": seconds * rate, "facts": facts,
                          "identities": identities, "receipts": receipts, "editions": editions,
-                         "result": result})
+                         "exact_trade_prefix": exact_trades,"exact_complete_candles":exact_candles,"result": result})
         record("scale", progress)
         if not (facts == identities == drain["verified_trade_frames"] == result["live"]["applied_trades"]
                 and receipts == through == drain["through"] == result["synced_frames_including_close"]
-                and editions == drain["verified_editions"] and drain["gap"] is None):
+                and editions == drain["verified_editions"] and exact_trades and exact_candles
+                and drain["gap"] is None):
             raise AssertionError(f"scale coverage is incomplete at {label}; see persistent disposition")
         total += facts
         checkpoint(f"{label}: {facts} exact-count observations, {total} cumulative against {target} requested.")
         predecessor, start = epoch, start + timedelta(seconds=seconds)
 
+def trade_scale_oracle(start,rate,frames):
+    """Independent reconstruction of the single-listing PAR2 trade fixture."""
+    sequence,state,mask = 0,88,(1 << 64)-1
+    start_us = int(start.timestamp())*1_000_000
+    records = []
+    for i in range(frames):
+        state ^= (state << 13)&mask
+        state ^= state >> 7
+        state ^= (state << 17)&mask
+        if i % (rate//2+1) == 1:
+            continue
+        sequence += 1
+        records.append(f"{sequence}|{start_us+i*1_000_000//rate}|10000|{state % 100+1}")
+    return records
 
 def continuous(binary, run, database, port, env, connect, postgres, server,
                command, checkpoint, record):

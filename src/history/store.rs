@@ -459,6 +459,19 @@ async fn apply(
     if sealed || (current.is_some() && current != Some(epoch.epoch) && through > 0) {
         return Err(Conflict("retired history epoch cannot append").into());
     }
+    if epoch.backfill.is_some() {
+        let stale: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM stage_history WHERE position>$1 AND
+                (body->>'rebuild_at')::bigint<>$2)",
+        )
+        .bind(through)
+        .bind(visible)
+        .fetch_one(&mut *db)
+        .await?;
+        if stale {
+            return Err(Conflict("historical inputs changed during reconstruction").into());
+        }
+    }
     let visible = visible
         .checked_add(1)
         .context("history visibility exhausted")?;

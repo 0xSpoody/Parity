@@ -298,7 +298,7 @@ async fn expire_transaction(
     .execute(&mut *db)
     .await?;
     sqlx::query(
-        "UPDATE history_slice.stream SET retention_version=retention_version+1 WHERE id=$1",
+        "UPDATE history_slice.stream SET retention_version=retention_version+1,visible=visible+1 WHERE id=$1",
     )
     .bind(stream)
     .execute(&mut *db)

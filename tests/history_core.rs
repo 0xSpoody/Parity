@@ -20,8 +20,14 @@ use serde_json::json;
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions, types::Json};
 use uuid::Uuid;
 
+#[path = "history_core/chain.rs"]
+mod chain;
 #[path = "history_core/lifecycle.rs"]
 mod lifecycle;
+#[path = "history_core/rebuild.rs"]
+mod rebuild;
+#[path = "history_core/same_feed.rs"]
+mod same_feed;
 
 const USES: [GrantUse; 12] = [
     GrantUse::Receive,
@@ -165,6 +171,9 @@ async fn isolated_history_core() -> Result<()> {
     let mut inspect = PgConnection::connect_with(&cfg).await?;
     let service = HistoryService::connect(cfg.clone(), auth.clone(), KEY).await?;
     service.ready().await?;
+    rebuild::verify(&service, &cfg, &mut store).await?;
+    same_feed::verify(&service, &cfg, Path::new(&evidence_path)).await?;
+    chain::verify(&service, &cfg, Path::new(&evidence_path)).await?;
     let start = DateTime::parse_from_rfc3339("2025-04-02T09:00:00Z")?.to_utc();
     let end = start + TimeDelta::seconds(32);
     let n = 3_000;
@@ -978,6 +987,13 @@ async fn collect_storage(
           'receipt_indexes',pg_indexes_size('history_slice.receipt'),
           'checkpoint',pg_total_relation_size('history_slice.epoch')+pg_total_relation_size('history_slice.stream'),
           'conflicts',pg_total_relation_size('history_slice.conflict'),
+          'regular_relations',(SELECT jsonb_object_agg(c.relname,jsonb_build_object(
+               'allocated',pg_total_relation_size(c.oid),'indexes',pg_indexes_size(c.oid)))
+               FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+               WHERE n.nspname='history_slice' AND c.relkind='r' AND c.relname NOT IN ('observation','candle')),
+          'database_bytes',pg_database_size(current_database()),
+          'wal_allocated',(SELECT sum(size) FROM pg_ls_waldir()),
+          'temporary_bytes',(SELECT coalesce(sum(size),0) FROM pg_ls_tmpdir()),
           'uuid',pg_column_size(gen_random_uuid()),'bigint',pg_column_size(1::bigint),
           'by_class',(SELECT jsonb_object_agg(kind,jsonb_build_object('count',n,'bytes',size)) FROM
             (SELECT o.kind,count(*) n,sum(pg_column_size(i.body)) size FROM history_slice.observation o

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     analytics::{self, HistoricalRevision, Notice, SeriesConfig, Value},
-    market_data as md,
+    gateway, market_data as md,
 };
 
 pub struct Fixture {
@@ -41,6 +41,9 @@ pub struct Sample {
     pub candle_p99_ns: Option<u128>,
     pub offer_p99_ns: u128,
     pub scheduling_p99_ns: Option<u128>,
+    pub normalization_p99_ns: Option<u128>,
+    pub market_apply_p99_ns: Option<u128>,
+    pub scheduling_max_ns: Option<u128>,
     pub producer_seconds: f64,
 }
 
@@ -222,6 +225,8 @@ impl Fixture {
         let mut candle_samples = Vec::with_capacity(events as usize);
         let mut offer_samples = Vec::with_capacity(events as usize);
         let mut scheduling = Vec::with_capacity(if paced { events as usize } else { 0 });
+        let mut normalization = Vec::with_capacity(events as usize);
+        let mut market_apply = Vec::with_capacity(events as usize);
         let mut count = 0;
         let mut digest = Sha256::new();
         let producer_start = Instant::now();
@@ -290,7 +295,13 @@ impl Fixture {
                     let due = producer_start + Duration::from_millis(group);
                     scheduling.push(timing.saturating_duration_since(due).as_nanos());
                 }
-                self.source.on_frame(&frame, &mut bridge)?;
+                if let Some(stages) = self.source.on_frame(&frame, &mut bridge)? {
+                    normalization
+                        .push(u128::from(stages.decode_ns) + u128::from(stages.normalize_ns));
+                    market_apply.push(u128::from(
+                        stages.apply_ns.saturating_sub(stages.handoff_ns),
+                    ));
+                }
                 if let Some(error) = error.take() {
                     return Err(error.into());
                 }
@@ -301,6 +312,7 @@ impl Fixture {
                     &self.notice_health,
                     Frame::data(accepted, Vec::new()),
                     history,
+                    None,
                 );
                 offer_samples.push(offering.elapsed().as_nanos());
                 latencies.push(timing.elapsed().as_nanos());
@@ -321,6 +333,7 @@ impl Fixture {
             &self.notice_health,
             Frame::data(None, Vec::new()),
             history,
+            None,
         );
         self.analytics
             .advance(self.epoch.until + TimeDelta::seconds(1))?;
@@ -329,6 +342,7 @@ impl Fixture {
             &self.notice_health,
             Frame::data(None, Vec::new()),
             history,
+            None,
         );
         let page = self.analytics.reader().latest_n(self.series, FRAME, 1024)?;
         for value in page.candles {
@@ -339,6 +353,8 @@ impl Fixture {
         candle_samples.sort_unstable();
         offer_samples.sort_unstable();
         scheduling.sort_unstable();
+        normalization.sort_unstable();
+        market_apply.sort_unstable();
         let quantile =
             |percentile: usize| latencies[(latencies.len() * percentile).div_ceil(100) - 1];
         let p99 = |samples: &[u128]| {
@@ -358,6 +374,9 @@ impl Fixture {
             candle_p99_ns: p99(&candle_samples),
             offer_p99_ns: p99(&offer_samples).unwrap_or(0),
             scheduling_p99_ns: p99(&scheduling),
+            normalization_p99_ns: p99(&normalization),
+            market_apply_p99_ns: p99(&market_apply),
+            scheduling_max_ns: scheduling.last().copied(),
             producer_seconds,
         })
     }
@@ -391,6 +410,38 @@ impl Fixture {
         evidence: Evidence,
         history: Option<&Capture>,
     ) -> Result<MixedSample> {
+        self.forward_samples(samples, evidence, history, None)
+    }
+
+    pub fn gateway_routes(
+        &self,
+    ) -> [(md::Binding, gateway::Field, Option<analytics::SeriesKey>); 5] {
+        let binding = md::synthetic::binding(
+            reference_slot(self.epoch.series.method),
+            self.epoch.catalog_generation,
+            self.epoch.catalog_version,
+        );
+        [
+            (binding, gateway::Field::Quote, None),
+            (binding, gateway::Field::Statistics, None),
+            (binding, gateway::Field::Trades, None),
+            (binding, gateway::Field::Depth, None),
+            (
+                binding,
+                gateway::Field::Candles(FRAME),
+                Some(self.epoch.series),
+            ),
+        ]
+    }
+
+    /// Feed the existing gateway and history subscribers from one normalized callback.
+    pub fn forward_samples(
+        &mut self,
+        samples: impl IntoIterator<Item = (DateTime<Utc>, chrono::NaiveDate)>,
+        evidence: Evidence,
+        history: Option<&Capture>,
+        gateway: Option<&gateway::FeedSender>,
+    ) -> Result<MixedSample> {
         let start = self.epoch.from;
         let slot = reference_slot(self.epoch.series.method);
         let lease = self
@@ -401,6 +452,11 @@ impl Fixture {
         let mut latencies = Vec::with_capacity(samples.size_hint().0.min(100_000));
         let started = Instant::now();
         let mut watermark = start;
+        let mut output = gateway.map(|sink| gateway::MarketConsumer {
+            reader: self.source.engine.reader(),
+            sink: sink.clone(),
+        });
+        let notice_sink = gateway.map(|sink| (self.epoch.catalog_generation, sink));
         {
             let mut bridge = analytics::Bridge::new(1, |update: analytics::Update| {
                 if let Some(at) = update.input.times.exchange
@@ -426,6 +482,7 @@ impl Fixture {
                     bridge: &mut bridge,
                     record: None,
                     capture: history.map(|_| (&self.epoch, evidence)),
+                    output: output.as_mut(),
                 };
                 self.source.on_frame(&frame, &mut subscriber)?;
                 let record = subscriber.record.transpose()?;
@@ -437,6 +494,7 @@ impl Fixture {
                         |record| Frame::observed(record, Vec::new()),
                     ),
                     history,
+                    notice_sink,
                 );
                 latencies.push(now.elapsed().as_nanos());
             }
@@ -447,6 +505,7 @@ impl Fixture {
             &self.notice_health,
             Frame::data(None, Vec::new()),
             history,
+            notice_sink,
         );
         self.analytics
             .advance(self.epoch.until + TimeDelta::seconds(2))?;
@@ -455,6 +514,7 @@ impl Fixture {
             &self.notice_health,
             Frame::data(None, Vec::new()),
             history,
+            notice_sink,
         );
         let live = self
             .analytics
@@ -542,6 +602,7 @@ struct MixedSubscriber<'a, C> {
     bridge: &'a mut C,
     capture: Option<(&'a Epoch, Evidence)>,
     record: Option<Result<ObservationRecord>>,
+    output: Option<&'a mut gateway::MarketConsumer>,
 }
 
 impl<C: md::Consumer> md::Consumer for MixedSubscriber<'_, C> {
@@ -560,6 +621,10 @@ impl<C: md::Consumer> md::Consumer for MixedSubscriber<'_, C> {
             ));
         }
         self.bridge.consume(binding, event, applied)
+            & self
+                .output
+                .as_mut()
+                .is_none_or(|output| output.consume(binding, event, applied))
     }
 }
 
@@ -568,6 +633,7 @@ fn drain(
     health: &analytics::Delivery,
     mut frame: Frame,
     capture: Option<&Capture>,
+    gateway: Option<(Uuid, &gateway::FeedSender)>,
 ) {
     if health.needs_snapshot()
         && let Some(capture) = capture
@@ -575,6 +641,16 @@ fn drain(
         capture.discontinuity();
     }
     for notice in notices.try_iter() {
+        if let Some((generation, sink)) = gateway {
+            sink.submit(
+                gateway::Update::Candle {
+                    generation,
+                    notice,
+                    frame: FRAME,
+                },
+                Some(Instant::now()),
+            );
+        }
         let edition = match notice {
             Notice::Completed(key, value) => HistoricalRevision {
                 key,

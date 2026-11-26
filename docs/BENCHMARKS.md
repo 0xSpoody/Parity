@@ -79,3 +79,5 @@ The GitHub workflow completed the matched smoke, million-observation comparison,
 ## Phase 3 integrated history lifecycle
 
 The lifecycle harness measures rowstore and columnstore within the same integrated schema. It preserves warm bounded chart execution, end-to-end Rust latency, complete restore digests, and matched batch drain and source-permission timings as separate evidence. The Windows co-location probe runs the TLS gateway and integrated history as independent processes. The private Linux smoke workflow needs a verified no-cost runner allocation before dispatch. [Lifecycle workload and results](PHASE_3_LIFECYCLE.md)
+
+The closeout adds an exact one-million-trade Windows diagnostic, queue and journal stage timing, a TLS/WebSocket same-feed test, a small historical derivative-chain oracle and raw-amendment reconstruction. Keep scope and failed attempts when using the numbers. [Final benchmarks and acceptance status](PHASE_3_FINAL.md)

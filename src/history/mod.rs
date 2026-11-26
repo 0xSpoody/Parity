@@ -1,6 +1,7 @@
 //! Isolated synthetic history slice. Journal I/O and database calls stay off the market writer.
 mod journal;
 mod lifecycle;
+mod rebuild;
 mod records;
 mod service;
 mod store;
@@ -17,6 +18,7 @@ pub use journal::{
     Capture, DrainOptions, DrainReport, Journal, SegmentOptions, Spool, capture, stream_capture,
 };
 pub use lifecycle::{AgedTable, Maintenance, Retention, RetentionHold, RetentionResult};
+pub use rebuild::Rebuild;
 pub use records::{
     Evidence, HistoryEvent, ObservationKind, ObservationRecord, Payload, Quality, StoredObservation,
 };
@@ -135,6 +137,8 @@ pub struct Frame {
     pub missing: Option<GapRepair>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_gap: Option<Gap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +164,7 @@ impl Frame {
             repair: None,
             missing: None,
             quality_gap: None,
+            rebuild_at: None,
         }
     }
 
@@ -173,6 +178,7 @@ impl Frame {
             repair: None,
             missing: None,
             quality_gap: None,
+            rebuild_at: None,
         }
     }
 
@@ -186,6 +192,7 @@ impl Frame {
             repair: None,
             missing: None,
             quality_gap: None,
+            rebuild_at: None,
         }
     }
 
@@ -206,6 +213,13 @@ impl Frame {
     }
 
     fn validate(&self, epoch: &Epoch) -> Result<()> {
+        ensure!(
+            self.rebuild_at.is_none_or(|at| at >= 0
+                && epoch.backfill.is_some()
+                && !self.has_observation()
+                && !self.editions.is_empty()),
+            "invalid rebuild frontier"
+        );
         if self.close.is_some() {
             ensure!(
                 !self.has_data() && self.supersedes.is_none(),

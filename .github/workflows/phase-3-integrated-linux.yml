@@ -42,11 +42,13 @@ jobs:
             target/integrated-linux/evidence/chart-plan-cache.json
             target/integrated-linux/evidence/conversion.json
             target/integrated-linux/evidence/correctness.json
+            target/integrated-linux/evidence/derivative-chain.json
             target/integrated-linux/evidence/environment.txt
             target/integrated-linux/evidence/mixed.json
             target/integrated-linux/evidence/mixed-pressure.json
             target/integrated-linux/evidence/mixed-profiles.json
             target/integrated-linux/evidence/retention.json
+            target/integrated-linux/evidence/same-feed.json
             target/integrated-linux/evidence/series-key-layout.json
             target/integrated-linux/evidence/storage.json
           if-no-files-found: warn

@@ -1,4 +1,13 @@
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Instant,
+};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -110,10 +119,51 @@ async fn local_history() -> Result<History> {
     History::connect(history_options()?).await
 }
 
-fn events(profile: bool) -> impl FnMut(serde_json::Value) + Send + 'static {
-    move |value| {
-        if profile || value.get("state").is_some() {
-            eprintln!("{value}");
+struct Profile {
+    sender: Option<mpsc::SyncSender<serde_json::Value>>,
+    dropped: Arc<AtomicU64>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Profile {
+    fn new() -> Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(256);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_on_worker = Arc::clone(&dropped);
+        let worker = thread::Builder::new()
+            .name("history-profile".into())
+            .spawn(move || {
+                for value in receiver {
+                    eprintln!("{value}");
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"profile_dropped":dropped_on_worker.load(Ordering::Relaxed)})
+                );
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            dropped,
+            worker: Some(worker),
+        })
+    }
+
+    fn events(&self, profile: bool) -> impl FnMut(serde_json::Value) + Send + 'static {
+        let sender = self.sender.as_ref().expect("profile is running").clone();
+        let dropped = Arc::clone(&self.dropped);
+        move |value| {
+            if (profile || value.get("state").is_some()) && sender.try_send(value).is_err() {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -141,6 +191,7 @@ async fn main() -> Result<()> {
             bytes,
             paced,
         } => {
+            let diagnostics = Profile::new()?;
             let until = from
                 .checked_add_signed(TimeDelta::seconds(events.div_ceil(rate.into()) as i64))
                 .context("fixture coverage outside supported time")?;
@@ -159,7 +210,7 @@ async fn main() -> Result<()> {
                             group_frames,
                             age_ms: group_age_ms,
                         },
-                        self::events(profile),
+                        diagnostics.events(profile),
                     )
                 })
                 .transpose()?;
@@ -167,7 +218,7 @@ async fn main() -> Result<()> {
             let drain = spool
                 .zip(options)
                 .map(|(spool, options)| {
-                    spool.spawn_drain(options, worker.into(), self::events(profile))
+                    spool.spawn_drain(options, worker.into(), diagnostics.events(profile))
                 })
                 .transpose()?;
             let capture = capture.or(journal
@@ -181,6 +232,7 @@ async fn main() -> Result<()> {
                 fixture.run(events, rate, capture.as_ref())
             };
             let queued_trades = capture.as_ref().map(|capture| capture.queued_trades());
+            let capture_queue = capture.as_ref().map(|capture| capture.queue_metrics());
             let synced_frames = capture
                 .map(|capture| capture.finish(result.is_ok()))
                 .transpose();
@@ -196,6 +248,7 @@ async fn main() -> Result<()> {
                 "{}",
                 serde_json::json!({
                     "live": result?, "queued_trades": queued_trades,
+                    "capture_queue":capture_queue,
                     "synced_frames_including_close": synced_frames?,
                     "elapsed_through_journal_sync_seconds": elapsed_through_journal_sync_seconds,
                     "drain": drained
@@ -209,8 +262,13 @@ async fn main() -> Result<()> {
             worker,
         } => {
             let spool = Spool::open(&spool)?;
+            let diagnostics = Profile::new()?;
             let result = spool
-                .drain(history_options()?, worker.into(), events(profile))
+                .drain(
+                    history_options()?,
+                    worker.into(),
+                    diagnostics.events(profile),
+                )
                 .await?;
             println!("{}", serde_json::to_string(&result)?);
         }
