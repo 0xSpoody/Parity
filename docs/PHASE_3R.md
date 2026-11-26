@@ -46,6 +46,20 @@ The successful smoke loaded 100,000 observations and 14,000 base candles, with 2
 
 At 40 samples the calculated p99 is the maximum. This warm loopback smoke exercised runtime behavior and recovery on one VM. It had no archive/restore stage. The first standard dispatch was cancelled when GitHub assigned it the preceding main revision. Its archive remains separate from the replacement round. [Cancelled dispatch](https://github.com/0xSpoody/Parity/actions/runs/45806090541)
 
+### First million-observation round
+
+The standard workload ran all three engines on one Intel Xeon Platinum 8370C Ubuntu VM. Every engine matched 1,000,000 original observations and 177,144 candle rows, then matched 1,148,400 observations and the same candle editions after the burst, interrupted writer, deliberately lost server receipt and restart. Each interrupted client had acknowledged 1,900 records. All 1,900 were visible before replay. The receipt proxy intercepted HTTP 200, PostgreSQL COMMIT and HTTP 204 respectively, without delivering them to the client. [Standard run](https://github.com/0xSpoody/Parity/actions/runs/45806239292)
+
+| Candidate | Acknowledged/s at 100K/s offer | Warm 1,000-candle reads, p99 after dispatch | Five-reader p99 after dispatch / scheduled | SIGKILL to exact oracle | Archive/restore outcome |
+| --- | ---: | ---: | ---: | ---: | --- |
+| ClickHouse | 25,238 | 201.85 ms, 200/200 | 736.82 ms / 93.58 s, 1,000/1,000 | 190 s | ZIP backup, 57,597,298 bytes in 12 s. The synchronous restore client timed out at 150 s before reporting a server result. |
+| TimescaleDB | 23,786 | 54.57 ms, 200/200 | 329.36 ms / 40.34 s, 1,000/1,000 | 39 s | Logical backup, 70,812,833 bytes in 13 s. The target inherited the installed TimescaleDB extension and explicit creation aborted before import. |
+| QuestDB | 28,764 | 28.52 ms, 200/200 | 208.90 ms / 3.39 s, 1,000/1,000 | 40 s | Checkpoint creation and release succeeded. The live archive process returned 1, so no restore was attempted. |
+
+The 20,000-observation concurrent writer overlapped the start of the five-reader trial. Some readers continued draining scheduled queries after the writer completed. The TimescaleDB server-plan JSON exceeded the artifact text cap, so its server timing is unavailable from this round. Preserve this artifact as a completed workload and restart comparison with three failed restore gates. Artifact 15111496302 has verified SHA-256 `1fc8d1d4790dcb5c33e1585bbaaf6b538581ce70d33dae3a32060b0a07af9c27`.
+
+The next round uses ClickHouse native directory backup with asynchronous restore state and progress, a clean PostgreSQL template for logical restore, and a read-only sparse archive of the paused QuestDB checkpoint volume. The initial 12.03 GiB of free disk on this runner was below the default ten-million-row profile's 22 GiB preflight. Run the extended checks at one million observations and 155,000 candles and report that size separately.
+
 ## Resumption checklist
 
 - [x] Inspect the environment, published releases, editions, licenses and candidate packages.
@@ -131,6 +145,8 @@ The lab uses Rust with SQLx COPY and prepared reads for TimescaleDB. QuestDB use
 | TimescaleDB 2.32.0 security updates and 2.32.1 maintenance fixes | Used 2.32.1 with PostgreSQL 18.7. The release repairs job scheduling with the PostgreSQL minor-version change and advises upgrading. A fresh release and container scan remains an adoption gate. [2.32.1 Release](https://github.com/timescale/timescaledb/releases/tag/2.32.1) |
 | QuestDB CVE-2026-114938 assessment | Vendor reports QuestDB 7.1.4 and later unaffected in this usage. Pin and review the JVM and image separately. [Security disclosure](https://questdb.com/docs/security/vulnerabilities/) |
 | RustSec RUSTSEC-2026-0543 | Local history lockfile has only the Chrono 0.4.45 maintenance warning under advisory snapshot b9b8a3c2. Prior root driver advisories and their applicability remain in the risk register. [Phase 2E review](PHASE_2E.md#dependency-advisories) |
+
+The 26 November 2026 public GitHub advisory check found seven ClickHouse entries and four TimescaleDB entries with version ranges preceding the selected pins. QuestDB's GitHub advisory endpoint returned an empty list. Its vendor vulnerability disclosures still apply to the review. This inventory covers the published server advisories. Scan the exact deployment images and enabled Rust feature set, including bundled native libraries and the JVM, before adoption. [ClickHouse advisories](https://github.com/ClickHouse/ClickHouse/security/advisories) [TimescaleDB advisories](https://github.com/timescale/timescaledb/security/advisories) [QuestDB vendor disclosures](https://questdb.com/docs/security/vulnerabilities/)
 
 ## Native results
 

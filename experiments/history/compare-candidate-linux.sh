@@ -2,11 +2,13 @@
 set -Eeuo pipefail
 engine=$1 mode=$2 rows=$3 candles=$4 bin=$5 out=$6
 compose=(docker compose -f experiments/history/compose.yaml -f experiments/history/compose.ci.yaml --profile "$engine")
-sampler= writer= db_pid=
+sampler= writer= db_pid= archive_helper= paused=
 performance_failed=0
 cleanup() {
     [[ -z "$writer" ]] || kill "$writer" 2>/dev/null || true
     [[ -z "$sampler" ]] || kill "$sampler" 2>/dev/null || true
+    [[ -z "$archive_helper" ]] || docker rm -f "$archive_helper" >/dev/null 2>&1 || true
+    [[ -z "$paused" ]] || docker unpause "$paused" >/dev/null 2>&1 || true
     "${compose[@]}" logs --no-color --tail 80 "$engine" > "$out/engine.log" 2>&1 || true
     if [[ "$engine" == clickhouse && -n "$db_pid" ]]; then
         docker cp "$db_pid:/var/log/clickhouse-server/clickhouse-server.err.log" \
@@ -184,7 +186,9 @@ if [[ "$mode" != smoke ]]; then
     for sample in {1..12}; do
         case "$engine" in
             timescale)
-                pg postgres "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) SELECT ts,id,rev,series,kind,ticks,units,detail $chart_base" > "$out/server-chart-$sample.json"
+                pg postgres "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) SELECT ts,id,rev,series,kind,ticks,units,detail $chart_base" | \
+                    python3 -c 'import json,sys; p=json.load(sys.stdin)[0]; plan=p["Plan"]; print(json.dumps({k:p[k] for k in ("Planning Time","Execution Time")} | {k:plan[k] for k in ("Actual Rows","Shared Hit Blocks","Shared Read Blocks")}))' \
+                    >> "$out/server-chart.jsonl"
                 ;;
             quest)
                 curl --silent --show-error --fail --max-time 25 -G \
@@ -321,9 +325,9 @@ if [[ "$mode" == smoke ]]; then exit 0; fi
 backup_start=$(date +%s)
 case "$engine" in
     clickhouse)
-        archive=/var/lib/clickhouse/backups/history.zip
+        archive=/var/lib/clickhouse/backups/history
         ch "BACKUP DATABASE parity_history TO File('$archive')" > "$out/backup.txt"
-        bytes=$("${compose[@]}" exec -T "$engine" stat -c %s "$archive")
+        bytes=$("${compose[@]}" exec -T "$engine" du -sb "$archive" | awk '{print $1}')
         ;;
     timescale)
         "${compose[@]}" exec -T -e PGPASSWORD="$PARITY_HISTORY_LAB_PASSWORD" timescale \
@@ -333,8 +337,17 @@ case "$engine" in
     quest)
         quest 'CHECKPOINT CREATE' > "$out/backup.txt"
         quest 'SELECT * FROM checkpoint_status()' >> "$out/backup.txt"
+        # Keep housekeeping and system files stable throughout the sparse copy.
+        paused=$db_pid
+        docker pause "$paused" > "$out/archive-pause.txt"
+        archive_helper="${COMPOSE_PROJECT_NAME}-archive"
         saved=0
-        "${compose[@]}" exec -T quest tar --sparse -C "$data" -cf - . > "$out/history.tar" || saved=$?
+        docker run --rm --name "$archive_helper" --network none --cpus 1.5 --memory 512m \
+            --user 0 --volumes-from "$paused:ro" --entrypoint tar "$(cat "$out/images.txt")" \
+            --sparse -C "$data" -cf - . > "$out/history.tar" 2> "$out/backup.stderr" || saved=$?
+        archive_helper=
+        docker unpause "$paused" >> "$out/archive-pause.txt"
+        paused=
         quest 'CHECKPOINT RELEASE' >> "$out/backup.txt"
         ((saved==0))
         bytes=$(stat -c %s "$out/history.tar")
@@ -345,12 +358,26 @@ printf '{"stage":"backup","seconds":%d,"bytes":%d}\n' "$(( $(date +%s)-backup_st
 restore_start=$(date +%s)
 case "$engine" in
     clickhouse)
-        ch "RESTORE DATABASE parity_history AS parity_history_restore FROM File('$archive')" > "$out/restore.txt"
+        ch "RESTORE DATABASE parity_history AS parity_history_restore FROM File('$archive') ASYNC" > "$out/restore.txt"
+        read -r restore_id _ < "$out/restore.txt"
+        [[ "$restore_id" =~ ^[0-9a-f-]{36}$ ]]
+        restore_status=
+        for _ in {1..90}; do
+            reply=$(ch "SELECT status,files_read,bytes_read,error FROM system.backups WHERE id='$restore_id' FORMAT TabSeparated")
+            printf '%s\t%s\n' "$(date -u +%FT%TZ)" "$reply" >> "$out/restore-progress.txt"
+            read -r restore_status _ <<< "$reply"
+            case "$restore_status" in
+                RESTORED) break ;;
+                RESTORING|'') sleep 5 ;;
+                *) printf 'Restore reported %s\n' "$restore_status" >&2; exit 1 ;;
+            esac
+        done
+        [[ "$restore_status" == RESTORED ]]
         export PARITY_HISTORY_LAB_RESTORED=1
         ;;
     timescale)
-        pg postgres "CREATE DATABASE parity_history_restore"
-        pg parity_history_restore "CREATE EXTENSION timescaledb; SELECT timescaledb_pre_restore()"
+        pg postgres "CREATE DATABASE parity_history_restore TEMPLATE template0"
+        pg parity_history_restore "CREATE EXTENSION IF NOT EXISTS timescaledb; SELECT timescaledb_pre_restore()"
         "${compose[@]}" exec -T -e PGPASSWORD="$PARITY_HISTORY_LAB_PASSWORD" timescale \
             pg_restore --exit-on-error -h 127.0.0.1 -U parity_history -d parity_history_restore < "$out/history.pgdump"
         pg parity_history_restore "SELECT timescaledb_post_restore()"
@@ -360,10 +387,11 @@ case "$engine" in
         "${compose[@]}" logs --no-color --tail 80 quest > "$out/primary-engine.log" 2>&1
         "${compose[@]}" stop quest
         export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-restore"
-        "${compose[@]}" run --rm --no-deps --user root --entrypoint sh quest \
+        "${compose[@]}" run -T --rm --no-deps --user root --entrypoint sh quest \
             -c 'tar -C /var/lib/questdb -xpf - && touch /var/lib/questdb/_restore' < "$out/history.tar"
         "${compose[@]}" up -d quest
         ready
+        "${compose[@]}" exec -T quest test ! -e /var/lib/questdb/_restore
         ;;
 esac
 visible restore-visible "$rows"
