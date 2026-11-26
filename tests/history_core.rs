@@ -20,6 +20,9 @@ use serde_json::json;
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions, types::Json};
 use uuid::Uuid;
 
+#[path = "history_core/lifecycle.rs"]
+mod lifecycle;
+
 const USES: [GrantUse; 12] = [
     GrantUse::Receive,
     GrantUse::Process,
@@ -36,6 +39,47 @@ const USES: [GrantUse; 12] = [
 ];
 const KEY: [u8; 32] = [67; 32]; // Isolated fixture only.
 const SECOND: Timeframe = Timeframe::Seconds(1);
+
+#[tokio::test]
+#[ignore = "requires the lifecycle harness to restore the aged database"]
+async fn isolated_restored_history() -> Result<()> {
+    let store: PgConnectOptions = env::var("PARITY_HISTORY_SLICE_URL")?.parse()?;
+    let auth: PgConnectOptions = env::var("PARITY_HISTORY_AUTHORITY_URL")?.parse()?;
+    let mut db = PgConnection::connect_with(&store).await?;
+    let (Json(series), from, until): (Json<SeriesKey>, DateTime<Utc>, DateTime<Utc>) =
+        sqlx::query_as(
+            "SELECT s.series,e.from_at,e.until_at FROM history_slice.stream s
+         JOIN history_slice.epoch e ON e.stream=s.id
+         WHERE s.series->>'method'='LastPrice' AND e.from_at='2025-04-02T09:00:00Z'
+           AND NOT (e.manifest ? 'backfill')",
+        )
+        .fetch_one(&mut db)
+        .await?;
+    let owner = access(Uuid::new_v4(), "synthetic-internal", &[series], &USES);
+    let svc = HistoryService::connect(store, auth, KEY).await?;
+    svc.ready().await?;
+    assert!(matches!(
+        svc.read(
+            &owner,
+            request(series, Shape::Raw(ObservationKind::Trade), from, until, 10),
+            None
+        )
+        .await,
+        Err(HistoryError::Denied)
+    ));
+    assert_eq!(
+        svc.read(
+            &owner,
+            request(series, Shape::Latest(SECOND), from, until, 10),
+            None
+        )
+        .await?
+        .items
+        .len(),
+        10
+    );
+    Ok(())
+}
 
 fn access(account: Uuid, scope: &str, series: &[SeriesKey], uses: &[GrantUse]) -> Access {
     Access::new(account, scope.into(), series.into(), uses.into()).unwrap()
@@ -101,6 +145,10 @@ async fn normalized_page(
         if next.is_none() {
             return Ok(out);
         }
+        anyhow::ensure!(
+            out.len() <= 100_000,
+            "fixture pagination exceeded its workload limit"
+        );
     }
 }
 
@@ -563,6 +611,18 @@ async fn isolated_history_core() -> Result<()> {
     let status = service.status(&owner, series[0]).await?;
     assert!(status.visibility > 20 && status.unresolved_gaps == 1 && status.recorded_at.is_some());
 
+    if env::var_os("PARITY_HISTORY_LIFECYCLE").is_some() {
+        lifecycle::verify(
+            &service,
+            &owner,
+            &cfg,
+            &mut store,
+            &mut inspect,
+            &mix.epoch,
+            (evidence, Path::new(&evidence_path)),
+        )
+        .await?;
+    }
     let snapshot = service.read(&owner, trades, None).await?;
     sqlx::query(
         "UPDATE history_slice.stream SET retention_version=retention_version+1 WHERE id=$1",
@@ -585,6 +645,12 @@ async fn isolated_history_core() -> Result<()> {
     });
     assert!(matches!(timed_out, Err(HistoryError::Deadline)));
     assert!(matches!(refused, Err(HistoryError::Busy)));
+    let canceled = tokio::time::timeout(
+        Duration::from_millis(50),
+        service.read(&owner, trades, None),
+    )
+    .await;
+    assert!(canceled.is_err());
     held.rollback().await?;
     assert!(!service.read(&owner, trades, None).await?.items.is_empty());
     sqlx::raw_sql("BEGIN;
@@ -690,7 +756,12 @@ async fn benchmark_chart(
         .bind(previous.stream)
         .fetch_one(&mut *db)
         .await?;
-    for i in 0..45 {
+    let samples = if env::var_os("PARITY_HISTORY_LIFECYCLE").is_some() {
+        200
+    } else {
+        40
+    };
+    for i in 0..5 + samples {
         let started = Instant::now();
         let page = service.read(owner, query, None).await?;
         let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
@@ -724,10 +795,24 @@ async fn benchmark_chart(
     }
     rust_ms.sort_by(f64::total_cmp);
     server_ms.sort_by(f64::total_cmp);
+    let full = service.read(owner, query, None).await?;
+    for limit in [100, 500] {
+        let request = ReadRequest { limit, ..query };
+        let mut cursor = None;
+        let mut collected = Vec::new();
+        for _ in 0..(1_000 / limit) {
+            let page = service.read(owner, request, cursor.as_deref()).await?;
+            assert_eq!(page.items.len(), usize::from(limit));
+            collected.extend(page.items);
+            cursor = page.next;
+            assert!(cursor.is_some());
+        }
+        assert_eq!(collected, full.items);
+    }
     std::fs::write(
         output.join("chart-1000.json"),
         serde_json::to_vec_pretty(
-            &json!({"rows":1_000,"warmup":5,"samples":40,"rust_ms":rust_ms,"server_execute_ms":server_ms,
+            &json!({"rows":1_000,"warmup":5,"samples":samples,"rust_ms":rust_ms,"server_execute_ms":server_ms,
             "plan":plan}),
         )?,
     )?;

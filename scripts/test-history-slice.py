@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import subprocess
 import time
@@ -99,12 +100,25 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--continuous", action="store_true")
     parser.add_argument("--core", action="store_true")
+    parser.add_argument("--lifecycle", action="store_true")
+    parser.add_argument("--gateway-colocation", action="store_true",
+                        help="run a matched TLS gateway fixture alone and during lifecycle integration")
+    parser.add_argument("--scale-observations", type=int, choices=(100_000, 1_000_000), default=0,
+                        help="paced trade-only integrated scale diagnostic, including independent reconciliation")
+    parser.add_argument("--scale-rate", type=int, choices=(1500, 2000), default=2000,
+                        help="offered input frames per second in the local scale diagnostic")
     parser.add_argument("--integration-only", action="store_true")
     args = parser.parse_args()
+    if args.gateway_colocation and not args.lifecycle:
+        parser.error("--gateway-colocation requires --lifecycle")
+    if args.scale_observations and (args.core or args.lifecycle or args.continuous or args.integration_only):
+        parser.error("scale diagnostics are a standalone local mode")
     executable = ".exe" if os.name == "nt" else ""
     pg = args.pg_bin.resolve(strict=True)
-    binary = (ROOT / f"target/release/parity-history-slice{executable}").resolve(strict=not args.core)
-    category = "phase-3-core" if args.core else ("phase-3-continuous" if args.continuous else "phase-3-slice")
+    core = args.core or args.lifecycle
+    binary = (ROOT / f"target/release/parity-history-slice{executable}").resolve(strict=not core)
+    category = ("phase-3-lifecycle" if args.lifecycle or args.scale_observations else "phase-3-core" if core
+                else "phase-3-continuous" if args.continuous else "phase-3-slice")
     run = ROOT / "target" / category / uuid.uuid4().hex
     run.mkdir(parents=True)
     cluster = run / "cluster"
@@ -134,6 +148,14 @@ def main():
         if (status == 0) != expected:
             raise RuntimeError(f"{label} exited {status}; inspect its saved diagnostics")
         return (run / f"{label}.stdout").read_text(encoding="utf-8").strip()
+
+    def gateway_workload():
+        binary_path = (ROOT / f"target/release/parity-gateway{executable}").resolve(strict=True)
+        cert = (ROOT / "target/phase-2e/loopback.pem").resolve(strict=True)
+        key = (ROOT / "target/phase-2e/loopback-key.pem").resolve(strict=True)
+        return [str(binary_path), "benchmark", "--cert", str(cert), "--key", str(key),
+                "--mixed", "--adaptive", "--clients", "100", "--subscriptions", "10",
+                "--rate", "5000", "--observations", "50000"]
 
     def tool(name):
         return str(pg / f"{name}{executable}")
@@ -189,17 +211,72 @@ def main():
             command(f"create-{name}", [tool("createdb"), "-h", "127.0.0.1", "-p", str(port),
                                       "-U", "history_lab", name], env)
         env["PARITY_HISTORY_SLICE_URL"] = connect(database)
-        if args.core:
+        if args.scale_observations:
+            runner = run / binary.name
+            shutil.copy2(binary, runner)
+            command("migrate", [str(runner), "migrate"], env)
+            def scale_command(label, *query):
+                return command(label, [str(runner), *map(str, query)], env)
+            scale(args.scale_observations, args.scale_rate, run, database, postgres, scale_command, checkpoint, record)
+            return
+        if core:
             env["PARITY_HISTORY_AUTHORITY_URL"] = connect(benchdb)
             env["PARITY_HISTORY_EVIDENCE_DIR"] = str(run)
+            if args.lifecycle:
+                env["PARITY_HISTORY_LIFECYCLE"] = "1"
             output = command("core-build", ["cargo", "test", "--release", "--locked", "--offline",
                 "--test", "history_core", "--no-run", "--message-format=json-render-diagnostics"],
                 env, timeout=420)
             artifacts = [json.loads(line) for line in output.splitlines()]
             [test_binary] = [a["executable"] for a in artifacts if a["reason"] == "compiler-artifact"
                 and a["target"]["name"] == "history_core" and a["executable"]]
-            command("integration", [test_binary, "--ignored", "--exact", "isolated_history_core"],
-                env, timeout=90, resources=True)
+            test_command = [test_binary, "--ignored", "--exact", "isolated_history_core", "--nocapture"]
+            if args.gateway_colocation:
+                from concurrent.futures import ThreadPoolExecutor
+                workload = gateway_workload()
+                command("gateway-baseline", workload, resources=True)
+                # Both programs run their own deterministic source sequence.
+                # This isolates process co-location from in-process feed wiring.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    colocated = pool.submit(command, "gateway-colocated", workload, resources=True)
+                    command("integration", test_command, env, timeout=90, resources=True)
+                    colocated.result()
+            else:
+                command("integration", test_command, env, timeout=90, resources=True)
+            if args.lifecycle:
+                restore = "parity_history_test_" + uuid.uuid4().hex
+                command("create-restore", [tool("createdb"), "-h", "127.0.0.1", "-p", str(port),
+                                           "-U", "history_lab", restore], env)
+                connection_args = ["-h", "127.0.0.1", "-p", str(port), "-U", "history_lab"]
+                backup = run / "synthetic-history.dump"
+                started = time.monotonic()
+                command("dump", [tool("pg_dump"), *connection_args, "-Fc", "-f", str(backup), database], env)
+                dumped = time.monotonic()
+                postgres("install-restore-extension", restore, "CREATE EXTENSION timescaledb VERSION '2.32.1'; SELECT timescaledb_pre_restore()")
+                command("restore", [tool("pg_restore"), *connection_args, "-d", restore,
+                                    "--exit-on-error", str(backup)], env)
+                postgres("finish-restore", restore, "SELECT timescaledb_post_restore()")
+                restored = time.monotonic()
+                exact_tables = (
+                    "stream", "epoch", "receipt", "conflict", "observation_identity", "observation",
+                    "candle", "gap_repair", "quality_gap", "trade_amendment", "retained_from",
+                    "retention_hold", "retention_receipt",
+                )
+                verification = " UNION ALL ".join(
+                    f"SELECT '{table}',count(*),sha256(convert_to(coalesce(string_agg(t::text,'' ORDER BY t::text),''),'UTF8')) "
+                    f"FROM history_slice.{table} t" for table in exact_tables)
+                source = postgres("dump-fingerprint", database, verification)
+                restored_rows = postgres("restore-fingerprint", restore, verification)
+                if sorted(source.splitlines()) != sorted(restored_rows.splitlines()):
+                    raise AssertionError("restored integrated history differs from the source")
+                command("verify-restore-permissions",
+                        [test_binary, "--ignored", "--exact", "isolated_restored_history", "--nocapture"],
+                        {**env, "PARITY_HISTORY_SLICE_URL": connect(restore)}, timeout=30)
+                record("restore", {"backup_bytes": backup.stat().st_size, "dump_seconds": dumped-started,
+                                   "restore_seconds_including_helpers": restored-dumped,
+                                   "verify_seconds": time.monotonic()-restored,
+                                   "exact_tables": len(exact_tables)})
+                checkpoint("Exact logical restore of the integrated aged schema passed.")
             checkpoint("Core history integration completed.")
             return
         command("integration", ["cargo", "test", "--locked", "--offline", "--test", "history_slice",
@@ -280,6 +357,51 @@ def main():
     finally:
         if (cluster / "postmaster.pid").exists():
             server("final-stop", ["-m", "fast", "stop"])
+
+
+def scale(target, rate, run, database, postgres, command, checkpoint, record):
+    """Use the existing journal, market engine and durability path with paced input."""
+    available = 8 * 1024**3
+    start = datetime(2025, 9, 1, 9, tzinfo=timezone.utc)
+    stream, predecessor, total = uuid.uuid4(), None, 0
+    progress = []
+    while total < target:
+        if shutil.disk_usage(run).free < available:
+            raise RuntimeError("scale run reached the 8 GiB disk headroom floor")
+        label = f"scale-{len(progress) + 1:02}"
+        seconds = min(100_000 // rate, (target - total + rate - 3) // (rate - 2))
+        epoch = uuid.uuid4()
+        args = ["produce", "--stream", stream, "--epoch", epoch,
+                "--from", start.isoformat().replace("+00:00", "Z"),
+                "--events", rate * seconds, "--rate", rate, "--paced",
+                "--spool", run / f"{label}.spool", "--with-drain", "--segments", "96",
+                "--group-frames", "512", "--group-age-ms", "125",
+                "--batch-frames", "512", "--batch-bytes", str(192 * 1024), "--profile"]
+        if predecessor is not None:
+            args += ["--predecessor", predecessor]
+        result = json.loads(command(label, *args))
+        row = postgres(f"{label}-oracle", database, f"""
+            WITH bounds AS (SELECT * FROM history_slice.epoch WHERE id='{epoch}')
+            SELECT (SELECT count(*) FROM history_slice.observation,bounds WHERE
+                        observation.stream=bounds.stream AND effective >= from_at AND effective < until_at),
+                   (SELECT count(*) FROM history_slice.observation_identity,bounds WHERE
+                        observation_identity.stream=bounds.stream AND effective >= from_at AND effective < until_at),
+                   (SELECT count(*) FROM history_slice.receipt WHERE epoch='{epoch}'),
+                   (SELECT count(*) FROM history_slice.candle WHERE epoch='{epoch}'),
+                   (SELECT through FROM bounds)""")
+        facts, identities, receipts, editions, through = map(int, row.split("|"))
+        drain = result["drain"]
+        progress.append({"epoch": str(epoch), "offered": seconds * rate, "facts": facts,
+                         "identities": identities, "receipts": receipts, "editions": editions,
+                         "result": result})
+        record("scale", progress)
+        if not (facts == identities == drain["verified_trade_frames"] == result["live"]["applied_trades"]
+                and receipts == through == drain["through"] == result["synced_frames_including_close"]
+                and editions == drain["verified_editions"] and drain["gap"] is None):
+            raise AssertionError(f"scale coverage is incomplete at {label}; see persistent disposition")
+        total += facts
+        checkpoint(f"{label}: {facts} exact-count observations, {total} cumulative against {target} requested.")
+        predecessor, start = epoch, start + timedelta(seconds=seconds)
 
 
 def continuous(binary, run, database, port, env, connect, postgres, server,

@@ -33,6 +33,7 @@ pub enum Quality {
 #[serde(rename_all = "snake_case")]
 pub enum ObservationKind {
     Trade,
+    TradeAmendment,
     QuoteImage,
     QuoteSnapshot,
     BestBidAsk,
@@ -51,6 +52,31 @@ pub enum ObservationKind {
     QualityTransition,
 }
 
+impl ObservationKind {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Trade => "trade",
+            Self::TradeAmendment => "trade_amendment",
+            Self::QuoteImage => "quote_image",
+            Self::QuoteSnapshot => "quote_snapshot",
+            Self::BestBidAsk => "best_bid_ask",
+            Self::DepthSnapshot => "depth_snapshot",
+            Self::DepthUpdate => "depth_update",
+            Self::LastPrice => "last_price",
+            Self::Index => "index",
+            Self::Reference => "reference",
+            Self::CumulativeVolume => "cumulative_volume",
+            Self::OpenInterest => "open_interest",
+            Self::SessionStats => "session_stats",
+            Self::InstrumentStatus => "instrument_status",
+            Self::MarketStatus => "market_status",
+            Self::ConnectionStatus => "connection_status",
+            Self::Session => "session",
+            Self::QualityTransition => "quality_transition",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookImage {
     pub bids: Box<[Level]>,
@@ -63,6 +89,12 @@ pub enum Payload {
     Trade {
         price: i64,
         quantity: i64,
+    },
+    TradeAmendment {
+        original: ObservationId,
+        prior: Option<ObservationId>,
+        replacement: Option<Level>,
+        evidence: Uuid,
     },
     QuoteImage {
         last: i64,
@@ -269,6 +301,7 @@ impl ObservationRecord {
                 Payload::MarketStatus { .. }
                     | Payload::ConnectionStatus { .. }
                     | Payload::QualityTransition { .. }
+                    | Payload::TradeAmendment { .. }
             ),
             "not a historical control observation"
         );
@@ -343,6 +376,24 @@ impl ObservationRecord {
                 p.check_price(*price).is_ok()
                     && *quantity > 0
                     && p.check_quantity(*quantity).is_ok()
+            }
+            Payload::TradeAmendment {
+                original,
+                prior,
+                replacement,
+                evidence,
+            } => {
+                epoch
+                    .backfill
+                    .is_some_and(|mode| mode.evidence == *evidence)
+                    && *original != self.id
+                    && *prior != Some(self.id)
+                    && *prior != Some(*original)
+                    && replacement.is_none_or(|level| {
+                        level.quantity > 0
+                            && p.check_price(level.price).is_ok()
+                            && p.check_quantity(level.quantity).is_ok()
+                    })
             }
             Payload::Index { .. } => epoch.series.method == Method::Index,
             Payload::Reference { .. } => epoch.series.method == Method::Reference,

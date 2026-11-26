@@ -1,0 +1,53 @@
+name: Phase 3 integrated history Linux
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase-3-integrated-linux
+  cancel-in-progress: false
+
+jobs:
+  lifecycle:
+    if: github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PARITY_HISTORY_LIFECYCLE: '1'
+      PARITY_RUST_VERSION: '1.99.1'
+      PARITY_HISTORY_EVIDENCE_DIR: target/integrated-linux/evidence
+      PARITY_LAB_IMAGE: timescale/timescaledb:2.32.1-pg18@sha256:72838eb4cca0cad96ce524f012661c11a3ccf3749187f9c8d2f13ff37708d629
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run the integrated synthetic history oracle
+        shell: bash
+        run: |
+          rustup toolchain install "$PARITY_RUST_VERSION" --profile minimal --no-self-update
+          timeout 16m bash scripts/test-history-lifecycle-linux.sh
+      - name: Archive selected synthetic metrics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: parity-integrated-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/integrated-linux/evidence/aged-pages.json
+            target/integrated-linux/evidence/analytical.json
+            target/integrated-linux/evidence/batch-comparison.json
+            target/integrated-linux/evidence/chart-1000.json
+            target/integrated-linux/evidence/chart-plan-cache.json
+            target/integrated-linux/evidence/conversion.json
+            target/integrated-linux/evidence/correctness.json
+            target/integrated-linux/evidence/environment.txt
+            target/integrated-linux/evidence/mixed.json
+            target/integrated-linux/evidence/mixed-pressure.json
+            target/integrated-linux/evidence/mixed-profiles.json
+            target/integrated-linux/evidence/retention.json
+            target/integrated-linux/evidence/series-key-layout.json
+            target/integrated-linux/evidence/storage.json
+          if-no-files-found: warn
+          retention-days: 7

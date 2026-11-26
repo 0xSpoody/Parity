@@ -12,8 +12,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::{
-    Capture, Epoch, Evidence, FRAME, Frame, MAX_EDITIONS, ObservationId, ObservationRecord, Trade,
-    capture,
+    Capture, Epoch, Evidence, FRAME, Frame, HistoryEvent, MAX_EDITIONS, ObservationId,
+    ObservationRecord, Payload, Trade, capture,
 };
 use crate::{
     analytics::{self, HistoricalRevision, Notice, SeriesConfig, Value},
@@ -76,16 +76,6 @@ impl Fixture {
             from.date_naive() == (until - TimeDelta::nanoseconds(1)).date_naive(),
             "fixture must fit one UTC trading date"
         );
-        let slot = usize::from(method == analytics::Method::Index);
-        let policy = md::Policy {
-            subscriptions: slot + 1,
-            books: slot + 1,
-            heartbeat_timeout: std::time::Duration::from_secs(3600),
-            ..md::Policy::default()
-        };
-        let source = md::synthetic::Session::new(slot + 1, Instant::now(), policy)?;
-        let generation = source.engine.catalog_generation();
-        let binding = md::synthetic::binding(slot, generation, 1);
         let calendar = Arc::new(analytics::Calendar::new(
             Uuid::from_u128(0x50415243414c31),
             1,
@@ -101,6 +91,37 @@ impl Fixture {
                 close: until,
             }],
         )?);
+        Self::with_calendar(
+            stream,
+            epoch,
+            predecessor,
+            from..until,
+            method,
+            frames,
+            calendar,
+        )
+    }
+
+    pub fn with_calendar(
+        stream: Uuid,
+        epoch: Uuid,
+        predecessor: Option<Uuid>,
+        coverage: std::ops::Range<DateTime<Utc>>,
+        method: analytics::Method,
+        frames: Vec<analytics::Timeframe>,
+        calendar: Arc<analytics::Calendar>,
+    ) -> Result<Self> {
+        let (from, until) = (coverage.start, coverage.end);
+        let slot = reference_slot(method);
+        let policy = md::Policy {
+            subscriptions: slot + 1,
+            books: slot + 1,
+            heartbeat_timeout: std::time::Duration::from_secs(3600),
+            ..md::Policy::default()
+        };
+        let source = md::synthetic::Session::new(slot + 1, Instant::now(), policy)?;
+        let generation = source.engine.catalog_generation();
+        let binding = md::synthetic::binding(slot, generation, 1);
         let config = SeriesConfig {
             binding,
             connection: source.engine.connection(),
@@ -354,12 +375,30 @@ impl Fixture {
             "invalid mixed fixture rate or count"
         );
         let start = self.epoch.from;
-        let slot = usize::from(self.epoch.series.method == analytics::Method::Index);
+        let samples = (1..=events).map(|sequence| {
+            let at = start
+                + TimeDelta::nanoseconds(
+                    ((sequence - 1) * 1_000_000_000 / u64::from(rate)) as i64 + 123,
+                );
+            (at, at.date_naive())
+        });
+        self.calendar_samples(samples, evidence, history)
+    }
+
+    pub fn calendar_samples(
+        &mut self,
+        samples: impl IntoIterator<Item = (DateTime<Utc>, chrono::NaiveDate)>,
+        evidence: Evidence,
+        history: Option<&Capture>,
+    ) -> Result<MixedSample> {
+        let start = self.epoch.from;
+        let slot = reference_slot(self.epoch.series.method);
         let lease = self
             .source
             .subscription(slot)
             .context("missing fixture subscription")?;
-        let mut latencies = Vec::with_capacity(events as usize);
+        let samples = samples.into_iter();
+        let mut latencies = Vec::with_capacity(samples.size_hint().0.min(100_000));
         let started = Instant::now();
         let mut watermark = start;
         {
@@ -376,13 +415,12 @@ impl Fixture {
                 update.apply(&mut self.analytics).is_ok()
             })?;
             bridge.route(lease, self.series, self.epoch.series.method)?;
-            for sequence in 1..=events {
-                let at = start
-                    + TimeDelta::nanoseconds(
-                        ((sequence - 1) * 1_000_000_000 / u64::from(rate)) as i64 + 123,
-                    );
-                ensure!(at < self.epoch.until, "mixed fixture exceeds admitted time");
-                let frame = md::synthetic::history_record(slot as u32, sequence, at)?;
+            for (index, (at, date)) in samples.enumerate() {
+                ensure!(
+                    index < 100_000 && (start..self.epoch.until).contains(&at),
+                    "mixed fixture exceeds admitted bounds"
+                );
+                let frame = md::synthetic::history_record(slot as u32, index as u64 + 1, at, date)?;
                 let now = Instant::now();
                 let mut subscriber = MixedSubscriber {
                     bridge: &mut bridge,
@@ -423,14 +461,73 @@ impl Fixture {
             .reader()
             .latest_n(self.series, FRAME, 1024)?
             .candles;
+        ensure!(!latencies.is_empty(), "empty mixed fixture");
         latencies.sort_unstable();
         Ok(MixedSample {
-            events,
+            events: latencies.len() as u64,
             elapsed_seconds: started.elapsed().as_secs_f64(),
             p99_ns: latencies[latencies.len().saturating_mul(99).div_ceil(100) - 1],
             candle_count: live.len(),
         })
     }
+
+    pub fn capture_market_status(
+        &mut self,
+        (at, date): (DateTime<Utc>, chrono::NaiveDate),
+        ordinal: u64,
+        status: md::TradingStatus,
+        evidence: Evidence,
+        history: &Capture,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let connection = self.source.engine.connection();
+        self.source
+            .engine
+            .control(connection, md::FeedControl::MarketStatus(status), now)?;
+        let binding = md::synthetic::binding(
+            reference_slot(self.epoch.series.method),
+            self.epoch.catalog_generation,
+            self.epoch.catalog_version,
+        );
+        let received = md::Times {
+            exchange: None,
+            provider: None,
+            received_utc: at,
+            received: now,
+            normalized: now,
+        };
+        let event = HistoryEvent {
+            connection,
+            sequence: None,
+            trading_date: date,
+            times: received,
+            payload: Payload::MarketStatus { status },
+        };
+        let id = ObservationId::Capture {
+            epoch: self.epoch.epoch,
+            ordinal,
+        };
+        let record = ObservationRecord::control(
+            &self.epoch,
+            binding,
+            event,
+            id,
+            analytics::Clock::ExchangeOrReception,
+            evidence,
+        )?;
+        ensure!(
+            history.offer(Frame::observed(record, Vec::new())),
+            "failed to offer the synthetic market control"
+        );
+        Ok(())
+    }
+}
+
+fn reference_slot(method: analytics::Method) -> usize {
+    usize::from(matches!(
+        method,
+        analytics::Method::Index | analytics::Method::Reference
+    ))
 }
 
 #[derive(Serialize)]

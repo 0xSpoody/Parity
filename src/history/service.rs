@@ -9,7 +9,9 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, Postgres, QueryBuilder, postgres::PgConnectOptions, types::Json};
+use sqlx::{
+    Connection, PgConnection, Postgres, QueryBuilder, postgres::PgConnectOptions, types::Json,
+};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -214,6 +216,7 @@ pub struct Page {
     pub version: u8,
     pub items: Vec<Item>,
     pub next: Option<String>,
+    pub retained_from: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -291,7 +294,7 @@ impl HistoryService {
             .map_err(|_| HistoryError::Storage)?
             .0;
         for db in [&mut reader.0, &mut authority] {
-            sqlx::raw_sql("SET statement_timeout='750ms'; SET lock_timeout='250ms'; SET default_transaction_read_only=on")
+            sqlx::raw_sql("SET statement_timeout='750ms'; SET lock_timeout='250ms'; SET idle_in_transaction_session_timeout='3s'; SET default_transaction_read_only=on")
                 .execute(db).await?;
         }
         Ok(Self {
@@ -356,7 +359,9 @@ impl HistoryService {
     ) -> Result<Progress> {
         self.admit_batch(access, epoch, frames).await?;
         writer.persist(epoch, frames).await.map_err(|e| {
-            if e.is::<super::store::Conflict>() {
+            if let Some(error) = e.downcast_ref::<HistoryError>() {
+                *error
+            } else if e.is::<super::store::Conflict>() {
                 HistoryError::Conflict
             } else {
                 HistoryError::Storage
@@ -451,16 +456,32 @@ impl HistoryService {
                     Err(other) => return Err(other),
                 };
                 let mut db = self.reader.try_lock().map_err(|_| HistoryError::Busy)?;
-                let frames: Vec<i16> = sqlx::query_scalar(
-                    "SELECT DISTINCT c.frame_code FROM history_slice.candle c
+                let mut tx = db.0.begin().await?;
+                let result = async {
+                    super::lifecycle::admit(&mut tx, false).await?;
+                    let frames: Vec<i16> = sqlx::query_scalar(
+                        "SELECT DISTINCT c.frame_code FROM history_slice.candle c
                      WHERE c.stream=(SELECT id FROM history_slice.stream WHERE series=$1)
                        AND c.start_at >= $2 AND c.start_at < $3 LIMIT 15",
-                )
-                .bind(Json(series))
-                .bind(from)
-                .bind(until)
-                .fetch_all(&mut db.0)
-                .await?;
+                    )
+                    .bind(Json(series))
+                    .bind(from)
+                    .bind(until)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    Ok::<_, HistoryError>(frames)
+                }
+                .await;
+                let frames = match result {
+                    Ok(frames) => {
+                        tx.commit().await?;
+                        frames
+                    }
+                    Err(error) => {
+                        tx.rollback().await?;
+                        return Err(error);
+                    }
+                };
                 drop(db);
                 if grant != self.grant(access, series, GrantUse::QueryDerived).await? {
                     return Err(HistoryError::Denied);
@@ -538,13 +559,36 @@ impl HistoryService {
             return Err(HistoryError::Cursor);
         }
         let mut db = self.reader.try_lock().map_err(|_| HistoryError::Busy)?;
-        let row: Option<(Uuid, i64, i64)> = sqlx::query_as(
-            "SELECT id,visible,retention_version FROM history_slice.stream WHERE series=$1",
+        let mut tx = db.0.begin().await?;
+        let kind = match request.shape {
+            Shape::Raw(kind) => Some(kind.code()),
+            _ => None,
+        };
+        #[derive(sqlx::FromRow)]
+        struct ReadFrontier {
+            admitted: bool,
+            id: Option<Uuid>,
+            visible: Option<i64>,
+            retention_version: Option<i64>,
+            earliest: Option<DateTime<Utc>>,
+        }
+        let admission: ReadFrontier = sqlx::query_as(
+            "WITH admission AS MATERIALIZED (SELECT pg_try_advisory_xact_lock_shared($2) AS admitted)
+             SELECT a.admitted,s.id,s.visible,s.retention_version,f.earliest
+             FROM admission a LEFT JOIN history_slice.stream s ON a.admitted AND s.series=$1
+             LEFT JOIN history_slice.retained_from f ON f.stream=s.id AND f.kind=$3",
         )
         .bind(Json(request.series))
-        .fetch_optional(&mut db.0)
+        .bind(super::lifecycle::MAINTENANCE_KEY)
+        .bind(kind)
+        .fetch_one(&mut *tx)
         .await?;
-        let Some((stream, visible, retention)) = row else {
+        if !admission.admitted {
+            tx.rollback().await?;
+            return Err(HistoryError::Busy);
+        }
+        let Some(stream) = admission.id else {
+            tx.rollback().await?;
             drop(db);
             if grant != self.grant(access, request.series, operation).await? {
                 return Err(HistoryError::Denied);
@@ -556,30 +600,33 @@ impl HistoryService {
                     version: 1,
                     items: Vec::new(),
                     next: None,
+                    retained_from: None,
                 })
             };
         };
+        let visible = admission.visible.ok_or(HistoryError::Storage)?;
+        let retention = admission.retention_version.ok_or(HistoryError::Storage)?;
         if let Some(c) = &cursor
             && (c.stream != stream || c.retention != retention || c.frontier > visible)
         {
+            tx.rollback().await?;
             return Err(HistoryError::Cursor);
         }
         let frontier = cursor.as_ref().map_or(visible, |c| c.frontier);
         let after = cursor.as_ref().map(|c| c.after);
-        let (items, next) = query_page(&mut db.0, stream, frontier, request, after).await?;
-        let unchanged: bool =
-            sqlx::query_scalar("SELECT retention_version=$2 FROM history_slice.stream WHERE id=$1")
-                .bind(stream)
-                .bind(retention)
-                .fetch_one(&mut db.0)
-                .await?;
-        drop(db);
-        if !unchanged {
-            return Err(HistoryError::Cursor);
+        let (items, next) = match query_page(&mut tx, stream, frontier, request, after).await {
+            Ok(page) => page,
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
+        };
+        let current = self.grant(access, request.series, operation).await;
+        if current != Ok(grant) {
+            tx.rollback().await?;
+            return Err(current.err().unwrap_or(HistoryError::Denied));
         }
-        if grant != self.grant(access, request.series, operation).await? {
-            return Err(HistoryError::Denied);
-        }
+        tx.commit().await?;
         let next = next
             .map(|after| {
                 self.encode(&Cursor {
@@ -602,6 +649,7 @@ impl HistoryService {
             version: 1,
             items,
             next,
+            retained_from: admission.earliest,
         })
     }
 
@@ -692,7 +740,6 @@ async fn query_page(
     sql.push_bind(stream);
     match request.shape {
         Shape::Raw(kind) => {
-            let kind = serde_json::to_value(kind)?;
             sql.push(" AND o.effective >= ")
                 .push_bind(request.from)
                 .push(" AND o.effective < ")
@@ -700,15 +747,21 @@ async fn query_page(
                 .push(" AND o.visible <= ")
                 .push_bind(frontier)
                 .push(" AND o.kind = ")
-                .push_bind(kind.as_str().ok_or(HistoryError::Invalid)?.to_owned());
+                .push_bind(kind.code());
             if let Some(Key::Raw(at, fraction, id)) = after {
-                sql.push(" AND (o.effective,o.submicro,o.identity) < (")
+                // Give Timescale a scalar time bound it can push into
+                // decompression and ordinary chunk scans.
+                sql.push(" AND o.effective <= ")
                     .push_bind(at)
-                    .push(",")
+                    .push(" AND (o.effective < ")
+                    .push_bind(at)
+                    .push(" OR (o.effective = ")
+                    .push_bind(at)
+                    .push(" AND (o.submicro,o.identity) < (")
                     .push_bind(fraction)
                     .push(",")
                     .push_bind(Json(id))
-                    .push(")");
+                    .push(")))");
             }
             sql.push(" ORDER BY o.effective DESC,o.submicro DESC,o.identity DESC");
         }

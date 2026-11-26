@@ -1,5 +1,6 @@
 //! Isolated synthetic history slice. Journal I/O and database calls stay off the market writer.
 mod journal;
+mod lifecycle;
 mod records;
 mod service;
 mod store;
@@ -15,6 +16,7 @@ use crate::analytics::{Gap, HistoricalRevision, Method, Phase, SeriesKey, Timefr
 pub use journal::{
     Capture, DrainOptions, DrainReport, Journal, SegmentOptions, Spool, capture, stream_capture,
 };
+pub use lifecycle::{AgedTable, Maintenance, Retention, RetentionHold, RetentionResult};
 pub use records::{
     Evidence, HistoryEvent, ObservationKind, ObservationRecord, Payload, Quality, StoredObservation,
 };

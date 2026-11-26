@@ -226,10 +226,14 @@ impl History {
         match apply(
             &mut tx,
             epoch,
-            first,
-            batch.last().expect("nonempty batch").0,
+            first..=batch.last().expect("nonempty batch").0,
             &copy,
             self.1,
+            batch.iter().any(|(_, frame)| {
+                frame.observation.as_ref().is_some_and(|record| {
+                    matches!(record.payload, super::Payload::TradeAmendment { .. })
+                })
+            }),
             &mut profile,
         )
         .await
@@ -330,13 +334,15 @@ fn validate_read(from: DateTime<Utc>, until: DateTime<Utc>, limit: i64) -> Resul
 async fn apply(
     db: &mut PgConnection,
     epoch: &Epoch,
-    first: i64,
-    last: i64,
+    positions: std::ops::RangeInclusive<i64>,
     copy: &str,
     reuse_stage: bool,
+    has_amendment: bool,
     profile: &mut BatchProfile,
 ) -> Result<Progress> {
+    let (first, last) = positions.into_inner();
     let mut timer = Instant::now();
+    super::lifecycle::admit(db, false).await?;
     sqlx::query(
         "INSERT INTO history_slice.stream (id,series) VALUES ($1,$2) ON CONFLICT (id) DO NOTHING",
     )
@@ -459,7 +465,8 @@ async fn apply(
 
     const IDENTITY_INSERT: &str =
         "WITH records AS (
-             SELECT position, effective, coalesce(body->'observation',body->'trade') AS record
+             SELECT position,effective,coalesce(body->'observation',body->'trade') AS record,
+                    coalesce(body->'observation'->'payload'->>'kind','trade') AS kind
              FROM stage_history WHERE position > $2 AND effective IS NOT NULL
          ), first_record AS (
              SELECT DISTINCT ON (record->'id') record, effective FROM records ORDER BY record->'id', position
@@ -467,27 +474,34 @@ async fn apply(
              INSERT INTO history_slice.observation_identity (stream,identity,effective,body)
              SELECT $1, record->'id', effective, record FROM first_record
              ON CONFLICT DO NOTHING RETURNING identity,body
-         )";
+         ), expired AS (
+             SELECT 1 FROM records r JOIN history_slice.retained_from f ON f.stream=$1 AND f.kind=r.kind
+             WHERE r.effective < f.earliest
+         ) SELECT EXISTS(SELECT 1 FROM expired),";
     let comparison = if reuse_stage {
         // An insert already returns the exact stored body. Probe the global identity
         // index only for keys that existed before this transaction.
-        "SELECT EXISTS (SELECT 1 FROM records t
+        "EXISTS (SELECT 1 FROM records t
             LEFT JOIN added a ON a.identity=t.record->'id'
             WHERE coalesce(a.body,(SELECT i.body FROM history_slice.observation_identity i
                 WHERE i.stream=$1 AND i.identity=t.record->'id')) IS DISTINCT FROM t.record)"
     } else {
         "
-         SELECT EXISTS (SELECT 1 FROM records t
+         EXISTS (SELECT 1 FROM records t
              LEFT JOIN added a ON a.identity=t.record->'id'
              LEFT JOIN history_slice.observation_identity i ON i.stream=$1 AND i.identity=t.record->'id'
              WHERE coalesce(a.body,i.body) IS DISTINCT FROM t.record)"
     };
-    let conflicting_record: bool = sqlx::query_scalar(&format!("{IDENTITY_INSERT} {comparison}"))
-        .bind(epoch.stream)
-        .bind(through)
-        .fetch_one(&mut *db)
-        .await?;
+    let (expired, conflicting_record): (bool, bool) =
+        sqlx::query_as(&format!("{IDENTITY_INSERT} {comparison}"))
+            .bind(epoch.stream)
+            .bind(through)
+            .fetch_one(&mut *db)
+            .await?;
     profile.identity_ns = lap(&mut timer);
+    if expired {
+        return Err(Conflict("observation falls before its retention frontier").into());
+    }
     if conflicting_record {
         return Err(Conflict("same observation identity with different time or body").into());
     }
@@ -560,6 +574,10 @@ async fn apply(
     ).bind(epoch.stream).bind(epoch.epoch).bind(through).bind(visible).execute(&mut *db).await?;
     profile.receipt_write_ns = lap(&mut timer);
 
+    if has_amendment {
+        apply_amendments(db, epoch, through, visible).await?;
+    }
+
     if let Some(mode) = epoch.backfill
         && let Some(gap) = mode.gap_epoch
     {
@@ -620,6 +638,49 @@ async fn apply(
     .await?;
     profile.checkpoint_ns = lap(&mut timer);
     progress(epoch, last, sealed, gap.as_deref())
+}
+
+async fn apply_amendments(
+    db: &mut PgConnection,
+    epoch: &Epoch,
+    through: i64,
+    visible: i64,
+) -> Result<()> {
+    let bad: bool = sqlx::query_scalar(
+        "WITH staged AS (
+          SELECT position,body->'observation'->'id' identity,body->'observation'->'payload' payload
+          FROM stage_history WHERE position>$3 AND body->'observation'->'payload'->>'kind'='trade_amendment'
+        ), pending AS (
+          SELECT DISTINCT ON (s.identity) position, identity, payload->'original' original,
+            nullif(payload->'prior','null'::jsonb) AS expected
+          FROM staged s WHERE NOT EXISTS (
+             SELECT 1 FROM history_slice.trade_amendment a WHERE a.stream=$1 AND a.identity=s.identity
+          ) ORDER BY s.identity,position
+        ), ordered AS (
+          SELECT *,lag(identity) OVER(PARTITION BY original ORDER BY position) predecessor FROM pending
+        ), invalid AS (
+          SELECT 1 FROM ordered o WHERE NOT EXISTS (
+              SELECT 1 FROM history_slice.observation_identity i JOIN history_slice.observation f
+              USING(stream,identity,effective) WHERE i.stream=$1 AND i.identity=o.original
+                AND f.kind='trade' AND f.visible<$4 AND f.effective >= $5 AND f.effective < $6
+          ) OR o.expected IS DISTINCT FROM coalesce(o.predecessor,(
+              SELECT a.identity FROM history_slice.trade_amendment a
+              WHERE a.stream=$1 AND a.original=o.original ORDER BY a.visible DESC,a.position DESC LIMIT 1
+          ))
+        ), committed AS (
+          INSERT INTO history_slice.trade_amendment (stream,original,identity,epoch,position,visible)
+          SELECT $1,original,identity,$2,position,$4 FROM ordered
+          WHERE NOT EXISTS (SELECT 1 FROM invalid) RETURNING 1
+        ) SELECT EXISTS (SELECT 1 FROM invalid)",
+    ).bind(epoch.stream).bind(epoch.epoch).bind(through).bind(visible).bind(epoch.from).bind(epoch.until)
+        .fetch_one(db).await?;
+    if bad {
+        return Err(Conflict(
+            "trade amendment target is unavailable or the prior amendment changed",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(super) fn progress(

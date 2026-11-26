@@ -476,6 +476,7 @@ pub(crate) fn history_record(
     slot: u32,
     sequence: u64,
     at: DateTime<Utc>,
+    trading_date: NaiveDate,
 ) -> Result<Frame<FRAME_BYTES>> {
     let cycle = (sequence - 1) % 12;
     let tag = if slot == 1 {
@@ -504,7 +505,7 @@ pub(crate) fn history_record(
     record.put(&[tag]);
     record.put(&slot.to_le_bytes());
     record.put(&sequence.to_le_bytes());
-    record.put(&at.date_naive().num_days_from_ce().to_le_bytes());
+    record.put(&trading_date.num_days_from_ce().to_le_bytes());
     record.put(&at.timestamp_micros().to_le_bytes());
     record.put(&[p.price_scale, p.quantity_scale]);
     record.put(&(at.timestamp_subsec_nanos() % 1_000).to_le_bytes());
