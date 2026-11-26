@@ -7,7 +7,7 @@ import re
 import sys
 
 ENGINES = ("clickhouse", "timescale", "quest")
-ARTIFACT_FILE = re.compile(r"[a-z0-9-]+\.(?:json|jsonl|txt|stderr|log)\Z")
+ARTIFACT_FILE = re.compile(r"[a-z0-9-]+\.(?:json|jsonl|txt|stderr|log|client\.txt)\Z")
 
 
 def collect(source, destination):
