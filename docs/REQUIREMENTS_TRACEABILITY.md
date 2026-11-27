@@ -199,3 +199,14 @@ The original initialization brief, product boundaries, long-term directive and A
 | Access and architecture | The same backend, auth, command identity and replay under the release fixture. Physical recovered snapshot, exact fills and the 25-unit holding were observed. Regression suites and archive integrity passed. | Original Phase 3 and Phase 4 acceptance and production gates remain open. |
 
 [Premium Android report](PHASE_5_PREMIUM_ANDROID.md)
+
+## Phase 6 Assignment 1 portfolio accounting
+
+| Requirement | Implementation and evidence | Remaining verification |
+| --- | --- | --- |
+| Exact financial facts and deterministic projections | Versioned Rust facts, FIFO and weighted-average policies, checked decimal boundaries, independent deterministic and seeded integer oracles. | Real-source authority, statutory cost basis and complex corporate actions require separately verified terms. |
+| Isolation and financial authority | Account-scoped PostgreSQL book grants, scoped fill evidence, independent broker observations and reconciliation. | Shared production permissions, audited operating model and partner onboarding remain open. |
+| Durable acceptance and historical repair | One transaction for event, projection and receipt, replay fence, two historical cutoffs, additive migration and disposable recovery test. | Dedicated host failure and load qualification, restore policy and correction depth beyond the initial book limits. |
+| Incremental valuation | Source and revision-scoped marks, cash currency buckets, missing and stale coverage, measured single-position updates and shared-symbol fanout. | Analytics, client subscriptions, mixed loads and qualified production budgets are separate assignments. |
+
+[Portfolio accounting and results](PHASE_6_ASSIGNMENT_1.md)

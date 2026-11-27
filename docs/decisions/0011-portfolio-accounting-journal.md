@@ -1,0 +1,7 @@
+# ADR 0011 Portfolio accounting journal and projections
+
+**Status** Proposed for Assignment 1 owner review.
+
+Retain the Rust domain boundary and plain PostgreSQL for durable portfolio events. Use separate account-scoped portfolio grants, immutable source identities, versioned analytical policies, and one serialized writer per book. Keep event, receipt and projection updates atomic. Store immutable source and temporal evidence for reconstruction and use bounded inline rebuild for the initial correction workload. Keep indicative valuation in a separate in-process cache supplied by authorized market observations. Preserve the execution account, instrument and listing identities and keep broker statements and order-authorization inputs under their existing authority.
+
+This avoids the in-service dependency and operational cost of a new database, queue, remote API, or financial arithmetic system. A synchronous correction can contend with an active book and becomes expensive with many events or accumulated lots. Retain measured evidence comparing incremental updates with repeated calculation. Reconsider bounded checkpoint repair and independently budgeted readers when correction lag, lock pressure, memory or the accepted operating envelope requires it. Source facts and derived projections can move behind a versioned journal and cursor without changing the financial identities. [Assignment 1](../PHASE_6_ASSIGNMENT_1.md) [Architecture](../ARCHITECTURE.md)

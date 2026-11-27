@@ -1409,6 +1409,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "axum",
+ "bigdecimal",
  "bytes",
  "calamine",
  "chrono",

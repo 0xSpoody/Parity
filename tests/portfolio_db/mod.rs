@@ -1,0 +1,652 @@
+use std::{path::Path, process::Command, str::FromStr, time::Instant};
+
+use chrono::Utc;
+use parity_db::execution::{
+    self, Account, AccountReport, ExecutionAsset, Fill, Instruction, Principal, Product, Report,
+    Side, Status,
+};
+use parity_db::market_data::Precision;
+use sqlx::{
+    ConnectOptions, PgPool,
+    migrate::Migrator,
+    postgres::{PgConnectOptions, PgPoolOptions},
+    types::Json,
+};
+
+use super::*;
+
+const TEST_URL: &str = "PARITY_EXECUTION_TEST_DATABASE_URL";
+
+async fn runtime(options: &PgConnectOptions) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(6)
+        .connect_with(
+            options
+                .clone()
+                .username("parity_test_portfolio")
+                .password(&std::env::var("PARITY_PORTFOLIO_TEST_PASSWORD").unwrap()),
+        )
+        .await
+        .unwrap()
+}
+
+async fn initialize(options: &PgConnectOptions) -> PgPool {
+    assert_eq!(options.get_host(), "127.0.0.1");
+    assert_eq!(options.get_username(), "parity_test_admin");
+    assert!(options.get_database().unwrap().starts_with("parity_test_"));
+    let admin = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let mut db = admin.acquire().await.unwrap();
+    sqlx::raw_sql("DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO parity_migrator',current_database()); END $$;
+        SET ROLE parity_migrator").execute(&mut *db).await.unwrap();
+    Migrator::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+        .await
+        .unwrap()
+        .run_direct(&mut *db)
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("../sql/import_registry.sql"),
+        include_str!("../sql/reference_registry.sql"),
+        include_str!("../sql/execution_catalog.sql"),
+        include_str!("../sql/execution_assets.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&mut *db).await.unwrap();
+    }
+    sqlx::query("RESET ROLE").execute(&mut *db).await.unwrap();
+    execution::migrate_synthetic(&mut db).await.unwrap();
+    migrate_synthetic(&mut db).await.unwrap();
+    migrate_synthetic(&mut db).await.unwrap();
+    let password = std::env::var("PARITY_PORTFOLIO_TEST_PASSWORD").unwrap();
+    assert_eq!(password.len(), 32);
+    assert!(password.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    sqlx::query(&format!(
+        "CREATE ROLE parity_test_portfolio LOGIN PASSWORD '{password}'"
+    ))
+    .execute(&mut *db)
+    .await
+    .expect("disposable portfolio login");
+    sqlx::raw_sql(
+        "GRANT parity_portfolio TO parity_test_portfolio;
+        DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO parity_portfolio',current_database()); END $$;
+        ALTER ROLE parity_test_portfolio SET statement_timeout='15s';
+        ALTER ROLE parity_test_portfolio SET lock_timeout='10s'",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    drop(db);
+    admin
+}
+
+async fn setup(
+    admin: &PgPool,
+) -> (
+    Scope,
+    Scope,
+    Principal,
+    Principal,
+    Uuid,
+    Uuid,
+    PositionKey,
+    Terms,
+) {
+    let (provider,currency,instrument,listing,specification,scale): (Uuid,Uuid,Uuid,Uuid,Uuid,i16) = sqlx::query_as(
+        "SELECT md5('reference-fixture')::uuid,c.id,l.instrument_id,l.id,t.id,c.minor_unit
+         FROM instrument.listing l JOIN instrument.listing_terms t ON t.listing_id=l.id
+         JOIN reference.currency c ON c.id=t.quote_currency_id WHERE l.id=md5('exec-listing-equity')::uuid",
+    ).fetch_one(admin).await.unwrap();
+    let a = Account {
+        tenant: id(194),
+        id: id(90),
+    };
+    let b = Account {
+        tenant: id(194),
+        id: id(91),
+    };
+    let alice = Principal(id(42));
+    let reader = Principal(id(43));
+    for (account, book, principal) in [(a, id(920), alice), (b, id(921), Principal(id(44)))] {
+        sqlx::query("INSERT INTO execution.account(tenant,id,provider) VALUES($1,$2,$3)")
+            .bind(account.tenant)
+            .bind(account.id)
+            .bind(provider)
+            .execute(admin)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO portfolio.book(id,tenant,account,policy) VALUES($1,$2,$3,1)")
+            .bind(book)
+            .bind(account.tenant)
+            .bind(account.id)
+            .execute(admin)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO portfolio.grant VALUES($1,$2,true,clock_timestamp()+interval '1 hour',false)")
+            .bind(book).bind(principal.0).execute(admin).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO portfolio.grant VALUES($1,$2,false,clock_timestamp()+interval '1 hour',false)",
+    )
+    .bind(id(920))
+    .bind(reader.0)
+    .execute(admin)
+    .await
+    .unwrap();
+    let t = Terms {
+        asset: Asset::Equity,
+        specification,
+        currency,
+        money_scale: scale as u8,
+        quantity_scale: 0,
+        multiplier: d("1"),
+    };
+    (
+        Scope {
+            portfolio: id(920),
+            account: a,
+        },
+        Scope {
+            portfolio: id(921),
+            account: b,
+        },
+        alice,
+        reader,
+        provider,
+        currency,
+        PositionKey {
+            instrument,
+            listing: Some(listing),
+            book: PositionKey::book(Product::Delivery),
+        },
+        t,
+    )
+}
+
+async fn recorded_fill(
+    admin: &PgPool,
+    scope: Scope,
+    key: PositionKey,
+    terms: Terms,
+    provider: Uuid,
+) -> (Uuid, Uuid) {
+    let order = id(101);
+    let broker_order = id(102);
+    let fill = id(103);
+    let listing = key.listing.unwrap();
+    let binding = serde_json::json!({"instrument":key.instrument,"listing":listing,"currency":terms.currency,
+        "provider":provider,"listing_terms":terms.specification,"date":"2023-11-14",
+        "precision":Precision::new(2,0,d("0.25"),d("1")).unwrap(), "multiplier":d("1"), "asset":ExecutionAsset::Equity});
+    let working = execution::Terms {
+        total: 5,
+        limit: Some(1025),
+        trigger: None,
+        instruction: Instruction {
+            product: Product::Delivery,
+            ..Instruction::default()
+        },
+        reduce_from: None,
+    };
+    let report = Report {
+        account: scope.account,
+        listing,
+        order: broker_order,
+        venue_order: Some(id(104)),
+        sequence: 1,
+        effective_at: time(100),
+        terms_revision: 0,
+        terms: working,
+        status: Status::Filled,
+        cumulative: 5,
+        remaining: 0,
+        fill: Some(Fill {
+            id: fill,
+            quantity: 5,
+            price: 1025,
+        }),
+        trigger_observed: None,
+        outcome: None,
+    };
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("INSERT INTO execution.orders(id,tenant,account,instrument,listing,binding,projection,sequence)
+        VALUES($1,$2,$3,$4,$5,$6,jsonb_build_object('side',$7::jsonb),1)")
+        .bind(order).bind(scope.account.tenant).bind(scope.account.id).bind(key.instrument).bind(listing)
+        .bind(Json(binding)).bind(Json(Side::Buy)).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO execution.external_order VALUES($1,$2,$3,$4)")
+        .bind(scope.account.tenant)
+        .bind(scope.account.id)
+        .bind(order)
+        .bind(broker_order)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO execution.broker_evidence(order_id,broker_sequence,payload,effective_at) VALUES($1,1,$2,$3)")
+        .bind(order).bind(Json(&report)).bind(report.effective_at).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO execution.fill VALUES($1,$2,1,5,10.25)")
+        .bind(order)
+        .bind(fill)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (order, fill)
+}
+
+fn cash_event(n: u128, at: i64, provider: Uuid, currency: Uuid, amount: &str) -> Event {
+    let mut event = event(
+        n,
+        at,
+        Fact::Cash {
+            currency,
+            scale: 2,
+            amount: d(amount),
+            category: CashKind::Deposit,
+            movement: None,
+        },
+    );
+    event.provenance.source = provider;
+    event
+}
+
+fn expect(error: anyhow::Error, fault: Fault) {
+    assert_eq!(error.downcast_ref::<Fault>(), Some(&fault), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run only with scripts/test-db.ps1 -Portfolio on a fresh disposable cluster"]
+async fn durable_portfolio() {
+    let options = PgConnectOptions::from_str(&std::env::var(TEST_URL).unwrap())
+        .unwrap()
+        .disable_statement_logging();
+    let mut admin = initialize(&options).await;
+    let pool = runtime(&options).await;
+    let store = PortfolioStore::new(pool.clone());
+    let (scope, other, actor, reader, provider, currency, key, terms) = setup(&admin).await;
+    if std::env::var_os("PARITY_PORTFOLIO_BENCHMARK").is_some() {
+        measure(&store, scope, actor, provider, currency, key).await;
+        return;
+    }
+    let (order, fill) = recorded_fill(&admin, scope, key, terms, provider).await;
+    let (first, duplicate) = tokio::join!(
+        store.import_fill(scope, actor, order, fill),
+        store.import_fill(scope, actor, order, fill)
+    );
+    let (first, duplicate) = (first.unwrap(), duplicate.unwrap());
+    assert_ne!(first.replay, duplicate.replay);
+    assert_eq!(
+        (first.sequence, first.recorded_at),
+        (duplicate.sequence, duplicate.recorded_at)
+    );
+    assert_eq!(
+        store
+            .position(scope, reader, key)
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+            .units,
+        5
+    );
+    expect(
+        store
+            .import_fill(other, Principal(id(44)), order, fill)
+            .await
+            .unwrap_err(),
+        Fault::Scope,
+    );
+    expect(
+        store.snapshot(other, actor).await.unwrap_err(),
+        Fault::Scope,
+    );
+    expect(
+        store
+            .snapshot(
+                Scope {
+                    account: other.account,
+                    ..scope
+                },
+                actor,
+            )
+            .await
+            .unwrap_err(),
+        Fault::Scope,
+    );
+    let deposit = cash_event(650, 200, provider, currency, "100");
+    expect(
+        store.append(scope, reader, &deposit).await.unwrap_err(),
+        Fault::Scope,
+    );
+    let receipt = store.append(scope, actor, &deposit).await.unwrap();
+    // Discard the client acceptance result. A fresh service instance must recover the committed receipt.
+    let reconnected = PortfolioStore::new(runtime(&options).await);
+    let replay = reconnected.append(scope, actor, &deposit).await.unwrap();
+    assert_eq!(
+        (receipt.sequence, receipt.recorded_at),
+        (replay.sequence, replay.recorded_at)
+    );
+    assert!(replay.replay);
+    let mut conflict = deposit.clone();
+    conflict.id = id(651);
+    expect(
+        store.append(scope, actor, &conflict).await.unwrap_err(),
+        Fault::Conflict,
+    );
+    let late = cash_event(652, 150, provider, currency, "3");
+    store.append(scope, actor, &late).await.unwrap();
+    let mut bad = trade(700, 230, key, terms, "1", "2", "0");
+    bad.provenance.source = provider;
+    if let Action::Apply {
+        fact: Fact::Trade { charges, .. },
+    } = &mut bad.action
+    {
+        *charges = Some(d("-0.01"));
+    }
+    expect(
+        store.append(scope, actor, &bad).await.unwrap_err(),
+        Fault::Invalid,
+    );
+    assert_eq!(store.history(scope, actor, 0, 20).await.unwrap().1.len(), 3);
+    let mut corrected = cash_event(653, 200, provider, currency, "75");
+    let replacement = match corrected.action {
+        Action::Apply { fact } => fact,
+        _ => unreachable!(),
+    };
+    corrected.action = Action::Replace {
+        previous: deposit.id,
+        fact: replacement,
+    };
+    let corrected_at = store
+        .append(scope, actor, &corrected)
+        .await
+        .unwrap()
+        .recorded_at;
+    assert_eq!(
+        store
+            .at(scope, actor, time(250), receipt.recorded_at)
+            .await
+            .unwrap()
+            .cash[&currency]
+            .balance,
+        4875
+    );
+    assert_eq!(
+        store
+            .at(scope, actor, time(250), corrected_at)
+            .await
+            .unwrap()
+            .cash[&currency]
+            .balance,
+        2675
+    );
+    let mut reversal = corrected.clone();
+    reversal.id = id(654);
+    reversal.provenance.external_id = "654".into();
+    reversal.action = Action::Reverse {
+        previous: corrected.id,
+    };
+    store.append(scope, actor, &reversal).await.unwrap();
+    let (version, before) = store.snapshot(scope, actor).await.unwrap();
+    assert_eq!((version, before.cash[&currency].balance), (5, -4825));
+    let mut split = event(
+        655,
+        240,
+        Fact::Split {
+            key,
+            numerator: 2,
+            denominator: 1,
+            dates: Default::default(),
+        },
+    );
+    split.provenance.source = provider;
+    store.append(scope, actor, &split).await.unwrap();
+    assert_eq!(
+        store
+            .position(scope, actor, key)
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+            .units,
+        10
+    );
+    let mut reverse_split = split.clone();
+    reverse_split.id = id(656);
+    reverse_split.provenance.external_id = "656".into();
+    reverse_split.action = Action::Reverse { previous: split.id };
+    store.append(scope, actor, &reverse_split).await.unwrap();
+    assert_eq!(store.snapshot(scope, actor).await.unwrap().1, before);
+    let report = AccountReport {
+        account: scope.account,
+        provider,
+        observed_at: time(245),
+        balances: vec![],
+        holdings: vec![],
+        positions: vec![execution::ReportedPosition {
+            listing: key.listing.unwrap(),
+            currency,
+            product: Product::Delivery,
+            quantity: d("6"),
+        }],
+    };
+    let finding = store.reconcile(scope, actor, key, &report).await.unwrap();
+    assert_eq!(finding.resolution, Reconciliation::Discrepancy);
+    assert_eq!(
+        store.reconcile(scope, actor, key, &report).await.unwrap(),
+        finding
+    );
+    let mut contradictory = report.clone();
+    contradictory.positions[0].quantity = d("7");
+    expect(
+        store
+            .reconcile(scope, actor, key, &contradictory)
+            .await
+            .unwrap_err(),
+        Fault::Conflict,
+    );
+    assert_eq!(store.snapshot(scope, actor).await.unwrap().1, before);
+    let identity_writes: bool=sqlx::query_scalar("SELECT has_table_privilege(current_user,'portfolio.event','UPDATE') OR
+        has_table_privilege(current_user,'portfolio.grant','INSERT') OR has_table_privilege(current_user,'execution.fill','UPDATE')")
+        .fetch_one(&pool).await.unwrap();
+    assert!(!identity_writes);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT has_schema_privilege('parity_app','portfolio','USAGE')"
+        )
+        .fetch_one(&admin)
+        .await
+        .unwrap()
+    );
+    // A connection dies with a projection update in progress. PostgreSQL must discard it.
+    let mut doomed = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *doomed)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE portfolio.book SET version=9000 WHERE id=$1")
+        .bind(scope.portfolio)
+        .execute(&mut *doomed)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1,5000)")
+            .bind(pid)
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+    );
+    drop(doomed);
+    assert_eq!(
+        store.snapshot(scope, actor).await.unwrap(),
+        (7, before.clone())
+    );
+    // Revoke through the same row fenced by the read/write transaction.
+    sqlx::query("UPDATE portfolio.grant SET revoked=true WHERE book=$1 AND principal=$2")
+        .bind(scope.portfolio)
+        .bind(reader.0)
+        .execute(&admin)
+        .await
+        .unwrap();
+    expect(
+        store.snapshot(scope, reader).await.unwrap_err(),
+        Fault::Scope,
+    );
+    let last = store.history(scope, actor, 0, 32).await.unwrap().1;
+    let reference = reconstruct(
+        Policy::FifoV1,
+        last.iter().map(|r| (&r.event, r.recorded_at)),
+        time(500),
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(reference, before);
+    let effects = store
+        .effects(scope, actor, time(500), Utc::now(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        effects.iter().map(|e| e.event).collect::<Vec<_>>(),
+        vec![fill, late.id]
+    );
+    assert_eq!(effects[0].realized_net, None);
+    assert_eq!(effects[1].cash[0].after.balance, -4825);
+    sqlx::query("DELETE FROM portfolio.position WHERE book=$1")
+        .bind(scope.portfolio)
+        .execute(&admin)
+        .await
+        .unwrap();
+    assert!(store.position(scope, actor, key).await.unwrap().1.is_none());
+    assert_eq!(store.repair(scope, actor).await.unwrap(), 7);
+    assert_eq!(
+        store.snapshot(scope, actor).await.unwrap(),
+        (7, reference.clone())
+    );
+    // Stop and restart the launcher-owned PostgreSQL instance.
+    let warm = Instant::now();
+    drop(reconnected);
+    pool.close().await;
+    admin.close().await;
+    let control = std::env::var("PARITY_PORTFOLIO_TEST_PGCTL").unwrap();
+    let pgdata = std::env::var("PARITY_PORTFOLIO_TEST_PGDATA").unwrap();
+    assert!(
+        Path::new(&pgdata)
+            .parent()
+            .and_then(Path::file_name)
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("parity-db-")
+    );
+    assert!(
+        Command::new(control)
+            .args(["restart", "-D", &pgdata, "-m", "fast", "-w", "-t", "20"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let restarted = PortfolioStore::new(runtime(&options).await);
+    assert_eq!(
+        restarted.snapshot(scope, actor).await.unwrap(),
+        (7, reference)
+    );
+    assert!(
+        restarted
+            .append(scope, actor, &reversal)
+            .await
+            .unwrap()
+            .replay
+    );
+    println!(
+        "PORTFOLIO_RECOVERY restart_and_recheck_ms={:.3} events=7 duplicate_effects=0",
+        warm.elapsed().as_secs_f64() * 1000.0
+    );
+    admin = PgPool::connect_with(options).await.unwrap();
+    let migrated: (i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM public._sqlx_migrations WHERE success),
+        (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),(SELECT count(*) FROM portfolio_migrations._sqlx_migrations WHERE success)")
+        .fetch_one(&admin).await.unwrap();
+    assert_eq!(migrated, (14, 3, 1));
+    println!(
+        "PASS durable portfolio, exact fill lineage, correction and reversal replay, reconciliation, scope and permissions"
+    );
+}
+
+pub(super) fn summarize(label: &str, elapsed: Instant, mut ns: Vec<u128>) {
+    ns.sort_unstable();
+    let p = |percent: usize| ns[(ns.len() * percent).div_ceil(100) - 1];
+    println!(
+        "PORTFOLIO_BENCH {label} n={} wall_ms={:.3} per_second={:.0} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+        ns.len(),
+        elapsed.elapsed().as_secs_f64() * 1000.0,
+        ns.len() as f64 / elapsed.elapsed().as_secs_f64(),
+        p(50),
+        p(95),
+        p(99),
+        p(100)
+    );
+}
+
+async fn measure(
+    store: &PortfolioStore,
+    scope: Scope,
+    actor: Principal,
+    provider: Uuid,
+    currency: Uuid,
+    key: PositionKey,
+) {
+    let work: Vec<_> = (1..=500)
+        .map(|n| cash_event(30000 + n as u128, 1000 + n, provider, currency, "1.10"))
+        .collect();
+    let cloned = store.clone();
+    let reader = tokio::spawn(async move {
+        let start = Instant::now();
+        let mut ns = Vec::new();
+        for _ in 0..250 {
+            let q = Instant::now();
+            cloned.position(scope, actor, key).await.unwrap();
+            ns.push(q.elapsed().as_nanos());
+        }
+        summarize("bounded_sqlx_position_with_concurrent_writer", start, ns);
+    });
+    let start = Instant::now();
+    let mut ns = Vec::new();
+    for event in &work {
+        let q = Instant::now();
+        store.append(scope, actor, event).await.unwrap();
+        ns.push(q.elapsed().as_nanos());
+    }
+    summarize("durable_cash_append_with_concurrent_reader", start, ns);
+    reader.await.unwrap();
+    let (version, before) = store.snapshot(scope, actor).await.unwrap();
+    assert_eq!((version, before.cash[&currency].balance), (500, 55000));
+    let start = Instant::now();
+    let mut ns = Vec::new();
+    for i in 0..15 {
+        let q = Instant::now();
+        store
+            .append(
+                scope,
+                actor,
+                &cash_event(40000 + i, 800, provider, currency, "0.01"),
+            )
+            .await
+            .unwrap();
+        ns.push(q.elapsed().as_nanos());
+    }
+    summarize("late_event_repair_500_to_515_rows", start, ns);
+    let start = Instant::now();
+    let mut ns = Vec::new();
+    for _ in 0..20 {
+        let q = Instant::now();
+        assert_eq!(
+            store
+                .at(scope, actor, time(2000), Utc::now())
+                .await
+                .unwrap()
+                .cash[&currency]
+                .balance,
+            55015
+        );
+        ns.push(q.elapsed().as_nanos());
+    }
+    summarize("sqlx_as_known_515_events", start, ns);
+}

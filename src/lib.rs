@@ -7,6 +7,7 @@ pub mod input;
 pub mod investment;
 pub mod market_data;
 pub mod nse_audit;
+pub mod portfolio;
 pub mod reference;
 pub mod runtime;
 

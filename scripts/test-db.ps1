@@ -11,7 +11,9 @@
     [switch] $MarketsBenchmark,
     [ValidateSet(0,10000,100000,250000)] [int] $RuntimeDatabaseRows = 0,
     [switch] $Execution,
-    [switch] $ExecutionBenchmark
+    [switch] $ExecutionBenchmark,
+    [switch] $Portfolio,
+    [switch] $PortfolioBenchmark
 )
 $ErrorActionPreference = 'Stop'
 $selected = @($BenchmarkRows,$ReferenceBenchmarkRows,$InvestmentBenchmark,$MarketsBenchmark,$RuntimeDatabaseRows | Where-Object { $_ })
@@ -22,6 +24,8 @@ if ($ReferenceBackupCheck -and (-not $ReferenceMatrix -or $ReferenceBenchmarkRow
 if ($InvestmentBackupCheck -and -not $InvestmentBenchmark) { throw 'The investment restore check uses the mixed benchmark database' }
 if (($Execution -or $ExecutionBenchmark) -and $selected.Count) { throw 'Use a separate execution fixture' }
 if ($Execution -and $ExecutionBenchmark) { throw 'Select execution verification or its release workload' }
+if (($Portfolio -or $PortfolioBenchmark) -and ($Execution -or $ExecutionBenchmark -or $selected.Count)) { throw 'Use a separate portfolio fixture' }
+if ($Portfolio -and $PortfolioBenchmark) { throw 'Select portfolio verification or its release workload' }
 
 function Invoke-Checked([string] $Executable, [string[]] $Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -93,6 +97,10 @@ $settings = @{
     PARITY_EXECUTION_TEST_PGDATA=$(if ($Execution) { $data } else { $null })
     PARITY_EXECUTION_TEST_WRITER_PASSWORD=$(if ($Execution -or $ExecutionBenchmark) { [Guid]::NewGuid().ToString('N') })
     PARITY_EXECUTION_TEST_BROKER_PASSWORD=$(if ($Execution -or $ExecutionBenchmark) { [Guid]::NewGuid().ToString('N') })
+    PARITY_PORTFOLIO_TEST_PGCTL=$(if ($Portfolio) { $pgCtl } else { $null })
+    PARITY_PORTFOLIO_TEST_PGDATA=$(if ($Portfolio) { $data } else { $null })
+    PARITY_PORTFOLIO_BENCHMARK=$(if ($PortfolioBenchmark) { '1' } else { $null })
+    PARITY_PORTFOLIO_TEST_PASSWORD=$(if ($Portfolio -or $PortfolioBenchmark) { [Guid]::NewGuid().ToString('N') } else { $null })
 }
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 try {
@@ -126,7 +134,7 @@ try {
     } until ($ready -or [DateTime]::UtcNow -ge $deadline)
     $startup.Dispose()
     if (-not $ready) { Get-Content -LiteralPath $launch.RedirectStandardError; throw 'PostgreSQL test server failed to start' }
-    $databases = if ($Execution -or $ExecutionBenchmark) { @('execution','broker') } elseif ($BenchmarkRows) { @('ingest') } elseif ($ReferenceBenchmarkRows) { @('reference') } elseif ($InvestmentBenchmark) { @('investment') } elseif ($MarketsBenchmark) { @('markets') } elseif ($RuntimeDatabaseRows) { @('runtime') } else { @($db.Keys | Where-Object { $_ -notin @('execution','broker') }) }
+    $databases = if ($Portfolio -or $PortfolioBenchmark) { @('execution') } elseif ($Execution -or $ExecutionBenchmark) { @('execution','broker') } elseif ($BenchmarkRows) { @('ingest') } elseif ($ReferenceBenchmarkRows) { @('reference') } elseif ($InvestmentBenchmark) { @('investment') } elseif ($MarketsBenchmark) { @('markets') } elseif ($RuntimeDatabaseRows) { @('runtime') } else { @($db.Keys | Where-Object { $_ -notin @('execution','broker') }) }
     foreach ($label in $databases) {
         $settings[$dbVariables[$label]] = "postgresql://${user}:${password}@127.0.0.1:${port}/$($db[$label])"
     }
@@ -141,7 +149,9 @@ try {
         Invoke-Checked $psql ($databaseArgs + @('-d',$database,'-f',(Join-Path $repo 'bootstrap/roles.sql')))
     }
     Invoke-Checked $psql ($databaseArgs + @('-d','postgres','-f',(Join-Path $repo 'tests/sql/runtime_roles.sql')))
-    if ($Execution -or $ExecutionBenchmark) {
+    if ($Portfolio -or $PortfolioBenchmark) {
+        Invoke-Checked $psql ($databaseArgs + @('-d',$db.execution,'-c','CREATE ROLE parity_execution NOLOGIN'))
+    } elseif ($Execution -or $ExecutionBenchmark) {
         Invoke-Checked $psql ($databaseArgs + @('-d',$db.execution,'-f',(Join-Path $repo 'tests/sql/execution_roles.sql')))
         Invoke-Checked $psql ($databaseArgs + @('-d','postgres','-c',"GRANT CONNECT ON DATABASE $($db.broker) TO parity_test_broker"))
     }
@@ -150,7 +160,10 @@ try {
     }
     $cargoArgs = @('test','--locked')
     if ($Offline) { $cargoArgs += '--offline' }
-    if ($Execution -or $ExecutionBenchmark) {
+    if ($Portfolio -or $PortfolioBenchmark) {
+        if ($PortfolioBenchmark) { $cargoArgs += '--release' }
+        Invoke-Checked 'cargo' ($cargoArgs + @('--test','portfolio','--','--ignored','--exact','--nocapture','portfolio_db::durable_portfolio'))
+    } elseif ($Execution -or $ExecutionBenchmark) {
         if ($ExecutionBenchmark) { $cargoArgs += '--release' }
         Invoke-Checked 'cargo' ($cargoArgs + @('--lib','execution::worker::tests::integrated','--','--ignored','--exact','--nocapture'))
     } elseif ($BenchmarkRows) {

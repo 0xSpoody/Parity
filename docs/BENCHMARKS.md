@@ -1,5 +1,7 @@
 # Phase 1B synthetic benchmark
 
+The Phase 6 performance register records incremental portfolio valuation, repeated reconstruction, synthetic durable ingestion and the bounded read baselines. [Portfolio performance](PHASE_6_ASSIGNMENT_1.md#performance-and-release-status)
+
 For the derivative publication baseline, reader matrix and PostgreSQL statement measurements, see [Phase 1D-P](PHASE_1D_P.md).
 
 ## Method
