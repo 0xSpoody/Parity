@@ -301,6 +301,41 @@ pub(super) async fn scenarios(
         .await
         .unwrap();
     assert_eq!(report.positions[0].quantity, "1".parse().unwrap());
+    let final_exit = || {
+        change(
+            equity.account,
+            Action::ExitPosition {
+                instrument: equity.instrument,
+                listing: equity.listing,
+                side: Side::Sell,
+                product: Product::Delivery,
+                quantity: "1".parse().unwrap(),
+                expected_position: "1".parse().unwrap(),
+            },
+        )
+    };
+    let (one, two) = tokio::join!(
+        engine.accept(equity.actor, final_exit()),
+        engine.accept(equity.actor, final_exit()),
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    engine
+        .broker
+        .script(Script {
+            immediate_fill: Some((1, 1050)),
+            ..Script::default()
+        })
+        .unwrap();
+    assert_eq!(engine.work_once().await.unwrap().result, Step::Recorded);
+    assert_eq!(engine.work_once().await.unwrap().result, Step::Recorded);
+    let (one, two) = (state(admin, &one).await, state(admin, &two).await);
+    let mut outcomes = [one.1.as_deref(), two.1.as_deref()];
+    outcomes.sort_unstable();
+    assert_eq!(
+        outcomes,
+        [Some("broker_accepted"), Some("broker_position_changed")]
+    );
+    println!("EXECUTION_FINAL competing_guarded_exits one_fill one_position_rejection");
     for reason in [Rejection::Funds, Rejection::Margin, Rejection::Product] {
         engine
             .broker

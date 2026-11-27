@@ -1,5 +1,7 @@
 # Partner brokerage and execution protocol evidence
 
+ADR 0009 records the proposed first evaluation profile for owner review. [Proposed ADR 0009](decisions/0009-partner-execution-protocol-evaluation.md)
+
 The original mandate keeps order, exchange and brokerage risk authority with an authorized partner and preserves a broker-neutral Parity boundary. ADR 0004 requires equivalent authenticated workloads, recovery semantics and resource measurements before adopting a transport. ADR 0008 governs the isolated implementation. The public documentation below was reviewed on 27 November 2026. Neither provider was connected or approved. [ADR 0004](decisions/0004-evidence-based-technology-evaluation.md) · [ADR 0008](decisions/0008-synthetic-execution-boundaries.md)
 
 ## Documented Indian integration candidates

@@ -1,5 +1,7 @@
 # Proposed PostgreSQL execution storage and outbox
 
+This records the entry design. The implemented execution migrations and the final storage review document the logical restore fence, scoped subscriber cursors and the physical recovery limitation. [Implementation review](PHASE_4_FINAL.md#storage-and-uncertain-recovery) · [Execution migrations](../execution-migrations)
+
 ## Ownership and schema shape
 
 Use plain PostgreSQL for execution transactions. Propose a dedicated schema, migration history, credentials and pool on the disposable transactional PostgreSQL instance that also hosts a synthetic Instrument Master. Same-database restricted foreign keys preserve catalog integrity and permit the initial transactions to stay local. There is no execution migration in this package. History stays on its independent path. The shared transactional server still shares WAL, disks, locks and failure modes. Deployment on that topology requires tested headroom. Extract the module or database only when measurements or a fault-domain requirement justify it. Preserve permanent canonical IDs and use a verified, versioned catalog projection for validation if extraction eventually removes the native foreign keys. [Catalog ownership](ARCHITECTURE.md) · [Financial reference schema](DATABASE.md) · [PostgreSQL transaction isolation](https://www.postgresql.org/docs/18/transaction-iso.html)

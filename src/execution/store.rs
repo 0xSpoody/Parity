@@ -283,16 +283,19 @@ impl ExecutionStore {
             return Err(Denial::Disabled.into());
         }
         let t = Instant::now();
-        let (queued, armed, uncertain, undelivered, accepted_at): (i64, bool, bool, i64, DateTime<Utc>) = sqlx::query_as(
+        let (queued, armed, uncertain, undelivered, accepted_at, origin): (i64, bool, bool, i64, DateTime<Utc>, bool) = sqlx::query_as(
             "SELECT count(*),coalesce(bool_or(state='armed'),false),
              coalesce(bool_or(state IN ('unknown','escalated')),false),
              (SELECT count(*) FROM (
                  SELECT 1 FROM execution.orders o JOIN execution.outbox e ON e.order_id=o.id
                  JOIN execution.outbox_delivery d ON d.event=e.id
                  WHERE o.account=$1 AND d.delivered_at IS NULL LIMIT 544
-              ) pending),transaction_timestamp()
+              ) pending),transaction_timestamp(),execution.mutations_allowed()
              FROM execution.command WHERE account=$1 AND state IN ('accepted','armed','unknown','escalated')",
         ).bind(account.id).fetch_one(&mut *tx).await?;
+        if !origin {
+            return Err(Denial::RestoreFenced.into());
+        }
         if uncertain {
             return Err(Denial::UnknownOutcome.into());
         }

@@ -1,0 +1,19 @@
+# ADR 0009 — Partner execution protocol evaluation
+
+**Status** Proposed. Owner review pending. This proposes the first protocol to evaluate in a separately authorized synthetic or partner test. Adoption and broker selection require separate approval.
+
+## Decision proposed
+
+Keep the broker-neutral boundary in ADR 0008. Evaluate persistent HTTPS command connections, an authenticated WebSocket for execution reports and an authoritative read interface for uncertain outcomes and stream gaps. Bound connections, outstanding requests, queues and recovery attempts. Keep request, broker-order and fill identifiers distinct. Correlate replies and push reports to the correct account, preserve broker timestamps and exact quantities, and record gaps and conflicts explicitly. Polling or replacement transports can sit behind the same interface if they preserve evidence and recovery. [ADR 0004](0004-evidence-based-technology-evaluation.md) · [ADR 0008](0008-synthetic-execution-boundaries.md)
+
+The loopback trial matched all 50 orders to the independent ledger. Reuse avoided 31 handshakes across 33 successful replies in each arm. Request-through-reply P99 was 48.43 ms with new connections and 13.20 ms with reuse. One missed WebSocket sequence in each arm was recovered through an authoritative read after replacement. Process and server scheduling contributed to these Windows tails. Keep the market-data WebSocket/Protobuf decision separate from the broker's selected execution wire contract. [Protocol evidence](../PHASE_4_BROKER_EVALUATION.md)
+
+## Read and mutation semantics
+
+Bind a token/session to its broker tenant and authorized account. Certify renewal, expiry, TLS validation and account-specific throttles. Exhaustion must return bounded backpressure. Resolve a lost response by authoritative reads using supported broker identifiers, correlating all order and trade evidence before changing a projection. A reported rejection needs attributable evidence. A missing result or a client tag alone cannot establish that a request had no effect. An ambiguous outcome holds the affected account for escalation. Confirm report ordering, retention, gap recovery and broker downtime semantics before accepting external mutations.
+
+## Alternatives and decision limits
+
+Fresh HTTPS connections preserve the financial contract but added handshakes and higher reply tails in this fixture. An existing persistent HTTP/1.1 connection can serialize exchanges. Pooling or multiplexing must be tested with per-account rate limits, lawful parallelism, connection expiry and uncertain acknowledgements. Push-only cannot establish completeness from the evaluated evidence. FIX execution is still an evaluation candidate when a partner supplies its authorized application/session profile, sequence recovery and correlation guarantees. The codec comparison in Phase 2D-R does not establish those properties. No comparable FIX lifecycle result or external session evidence exists. [FIX standards](https://fixtrading.org/standards/technical-standards/)
+
+Kite's published sandbox documentation and support FAQ conflict, and the developer sandbox guide documents a limit-only placement subset. Upstox documents sandbox operations. Obtain written scope, rate and recovery contracts, allowed account and instrument mappings, data-use permissions and explicit pilot approval before running any partner test. Reconsider the proposed profile if partner support, correlation or history coverage is insufficient, if authenticated reconnect cannot preserve required events, or if representative TLS/pooling, throughput or recovery evidence misses agreed budgets. [Kite sandbox documentation](https://kite.trade/docs/connect/v3/sandbox/) · [Kite support FAQ](https://support.zerodha.com/category/trading-and-markets/general-kite/kite-api/articles/kite-connect-api-faqs) · [Upstox sandbox documentation](https://upstox.com/developer/api-documentation/sandbox/)

@@ -252,7 +252,7 @@ impl<B: Broker> Engine<B> {
     async fn send_if_enabled(&self, work: &Armed) -> Result<Option<(Response, Duration)>> {
         let a = work.request.account;
         let eligible: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM execution.account a
+            "SELECT execution.mutations_allowed() AND EXISTS(SELECT FROM execution.account a
                 JOIN execution.dispatch_attempt d ON d.tenant=a.tenant AND d.account=a.id
                 JOIN execution.command c ON c.id=d.command
                 JOIN execution.orders o ON c.order_id=o.id
@@ -334,7 +334,7 @@ impl<B: Broker> Engine<B> {
                 SELECT accepted_at FROM execution.command WHERE account=a.id AND state='accepted'
                 ORDER BY accepted_at,id LIMIT 1
              ) next ON true
-             WHERE a.provider=$1 AND NOT EXISTS (
+             WHERE (SELECT execution.mutations_allowed()) AND a.provider=$1 AND NOT EXISTS (
                  SELECT FROM execution.command WHERE account=a.id AND state IN ('armed','unknown','escalated')
              )
              ORDER BY next.accepted_at,a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED",
@@ -675,7 +675,8 @@ impl<B: Broker> Engine<B> {
             "SELECT c.id,c.tenant,c.account,c.order_id,o.projection
              FROM execution.command c JOIN execution.orders o ON o.id=c.order_id
              JOIN execution.account a ON a.id=c.account
-             WHERE c.state IN ('armed','unknown') AND a.provider=$1
+             WHERE (c.state IN ('armed','unknown') OR
+                 (c.state='accepted' AND NOT (SELECT execution.mutations_allowed()))) AND a.provider=$1
              AND NOT EXISTS (SELECT FROM execution.reconciliation r WHERE r.command=c.id
                            AND r.attempted_at>clock_timestamp()-interval '100 milliseconds')
              ORDER BY c.accepted_at,c.id LIMIT 1",

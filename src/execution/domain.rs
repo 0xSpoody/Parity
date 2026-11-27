@@ -401,6 +401,7 @@ pub enum Denial {
     Unsupported,
     InvalidTerms,
     UnknownOutcome,
+    RestoreFenced,
     BrokerUnavailable,
     BrokerStale,
     BrokerConflict,

@@ -29,6 +29,8 @@ mod expanded;
 mod profile;
 #[path = "protocol_tests.rs"]
 mod protocol;
+#[path = "restore_tests.rs"]
+mod restore;
 
 fn options(variable: &str) -> PgConnectOptions {
     let value =
@@ -94,15 +96,35 @@ async fn fixture_ids(db: &PgPool) -> (Uuid, Uuid, Route) {
 }
 
 async fn new_engine(admin: &PgPool, searchable: bool) -> Engine<SyntheticBroker> {
+    new_engine_at(
+        admin,
+        searchable,
+        options(EXECUTION_URL).get_database().unwrap(),
+    )
+    .await
+}
+
+async fn new_engine_at(
+    admin: &PgPool,
+    searchable: bool,
+    database: &str,
+) -> Engine<SyntheticBroker> {
     let (_, _, route) = fixture_ids(admin).await;
     let catalog = Arc::new(CatalogStore::new(Limits::default(), vec![route.provider]));
-    let mut reader =
-        PgConnection::connect_with(&options(EXECUTION_URL).username("parity_test_app"))
-            .await
-            .unwrap();
+    let mut reader = PgConnection::connect_with(
+        &options(EXECUTION_URL)
+            .database(database)
+            .username("parity_test_app"),
+    )
+    .await
+    .unwrap();
     catalog.refresh(&mut reader).await.unwrap();
     Engine::new(
-        ExecutionStore::new(pool(execution_options()).await, catalog, route),
+        ExecutionStore::new(
+            pool(execution_options().database(database)).await,
+            catalog,
+            route,
+        ),
         SyntheticBroker::new(pool(broker_options()).await, searchable),
         operator(),
     )
@@ -153,6 +175,29 @@ async fn initialize(admin: &PgPool, mock: &PgPool) {
     ).execute(&mut *db).await.unwrap();
     migrate_synthetic(&mut db).await.unwrap();
     migrate_synthetic(&mut db).await.unwrap();
+    let can_mutate: bool = sqlx::query_scalar("SELECT execution.mutations_allowed()")
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert!(
+        !can_mutate,
+        "migration must never authorize a restored database"
+    );
+    sqlx::query(
+        "INSERT INTO execution.mutation_origin(system_identifier,database_oid)
+         SELECT s.system_identifier,d.oid FROM pg_catalog.pg_control_system() s
+         JOIN pg_catalog.pg_database d ON d.datname=pg_catalog.current_database()
+         WHERE NOT EXISTS(SELECT FROM execution.command)",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    let rights: (bool, bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege('parity_execution','execution.mutation_origin','INSERT,UPDATE'),
+                has_function_privilege('parity_execution','execution.mutations_allowed()','EXECUTE'),
+                has_table_privilege('parity_execution','execution.subscriber','INSERT,UPDATE')",
+    ).fetch_one(&mut *db).await.unwrap();
+    assert_eq!(rights, (false, true, false));
     let (Json(legacy),shape):(Json<Terms>,bool)=sqlx::query_as(
         "SELECT projection->'working', order_type='limit' AND quantity=5 AND limit_price=100.25 AND trigger_price IS NULL
          FROM execution.orders o JOIN execution.terms_revision t ON t.order_id=o.id
@@ -164,7 +209,7 @@ async fn initialize(admin: &PgPool, mock: &PgPool) {
          (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),
          (SELECT count(*) FROM pg_tables WHERE schemaname IN ('reference','source','instrument','ops'))",
     ).fetch_one(&mut *db).await.unwrap();
-    assert_eq!(migrations, (14, 2, 52));
+    assert_eq!(migrations, (14, 3, 52));
     let rights: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT has_table_privilege('parity_execution','execution.command','INSERT'),
          has_column_privilege('parity_execution','execution.command','state','UPDATE'),
@@ -888,6 +933,7 @@ async fn integrated() {
     check_financial_oracle(&admin, &mock).await;
     queued_admission_fault(&admin, &mock, &request, route).await;
     expanded::scenarios(&admin, &mock, &engine, route.provider.provider).await;
+    restore::scenarios(&admin, &mock, &new_engine(&admin, true).await).await;
     check_financial_oracle(&admin, &mock).await;
     let (stop, watch) = watch::channel(false);
     stop.send(true).unwrap();
@@ -1062,6 +1108,9 @@ async fn interrupted_worker() {
     };
     let admin = pool(options(EXECUTION_URL)).await;
     let engine = new_engine(&admin, true).await;
+    if mode == "publisher-after-claim" {
+        restore::interrupted_publisher(&engine.store).await;
+    }
     if mode == "before-send" {
         assert!(engine.arm().await.unwrap().1.is_some());
         // A real process exit after the arm COMMIT, with no broker call.

@@ -220,17 +220,19 @@ async fn apply(
     let mut outcome = None;
     let changed = r.terms_revision != p.terms_revision;
     if let Some((command, disposition)) = r.outcome {
-        let state: Option<(String, String, Option<Json<Terms>>)> = sqlx::query_as(
-            "SELECT action,state,normalized FROM execution.command WHERE id=$1 AND order_id=$2",
+        let state: Option<(String, bool, Option<Json<Terms>>)> = sqlx::query_as(
+            "SELECT action,state IN ('armed','unknown','escalated') OR
+                (state='accepted' AND NOT execution.mutations_allowed()),normalized
+             FROM execution.command WHERE id=$1 AND order_id=$2",
         )
         .bind(command)
         .bind(p.order)
         .fetch_optional(&mut *conn)
         .await?;
-        let Some((action, state, terms)) = state else {
+        let Some((action, attributable, terms)) = state else {
             return Err(InvalidEvidence.into());
         };
-        require(matches!(state.as_str(), "armed" | "unknown" | "escalated"))?;
+        require(attributable)?;
         require(match (action.as_str(), disposition) {
             ("place", Disposition::Accepted) => {
                 p.broker_sequence == 0 && r.status == Status::Registered && r.terms == p.working

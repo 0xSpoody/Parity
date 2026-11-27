@@ -89,6 +89,10 @@ pub(super) async fn run(
         let dispatch_done = AtomicBool::new(false);
         let before = engine.store.busy_refusals();
         let (before_local, before_broker) = ledger_counts(admin, mock).await;
+        let wal_before: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+            .fetch_one(admin)
+            .await
+            .unwrap();
         let load = async {
             let result = futures_util::future::join_all(offered).await;
             source_done.store(true, Ordering::Relaxed);
@@ -117,13 +121,20 @@ pub(super) async fn run(
             let mut ages = Vec::new();
             let mut outage = Duration::ZERO;
             let mut idle = 0;
+            let mut empty_polls = 0;
+            let mut claims = Vec::new();
+            let mut visible_to_claim = Vec::new();
+            let mut application = Vec::new();
+            let mut ack = Vec::new();
             loop {
+                let poll = Instant::now();
                 let deliveries = engine
                     .store
                     .claim_outbox(if slow { 8 } else { 32 }, Duration::from_millis(700))
                     .await
                     .unwrap();
                 if deliveries.is_empty() {
+                    empty_polls += 1;
                     if dispatch_done.load(Ordering::Relaxed) && held.is_none() {
                         break;
                     }
@@ -132,10 +143,18 @@ pub(super) async fn run(
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 }
+                claims.push(poll.elapsed());
+                let claimed = Utc::now();
+                visible_to_claim.extend(
+                    deliveries
+                        .iter()
+                        .map(|event| (claimed - event.recorded_at).to_std().unwrap()),
+                );
                 idle = 0;
                 if slow {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
+                let sink = Instant::now();
                 let mut tx = mock.begin().await.unwrap();
                 let mut inserted_at = Vec::with_capacity(deliveries.len());
                 for event in &deliveries {
@@ -164,6 +183,7 @@ pub(super) async fn run(
                     }
                 }
                 tx.commit().await.unwrap();
+                application.push(sink.elapsed());
                 let committed = Utc::now();
                 ages.extend(
                     inserted_at
@@ -175,11 +195,13 @@ pub(super) async fn run(
                         held = Some((event.id, Instant::now()));
                         continue;
                     }
+                    let ack_start = Instant::now();
                     let confirmed = engine
                         .store
                         .acknowledge_outbox(event.id, event.claim)
                         .await
                         .unwrap();
+                    ack.push(ack_start.elapsed());
                     if let Some((id, at)) = held
                         && id == event.id
                         && confirmed
@@ -190,7 +212,16 @@ pub(super) async fn run(
                 }
             }
             assert!(!outage.is_zero() && duplicate >= 1);
-            (ages, duplicate, outage)
+            (
+                ages,
+                duplicate,
+                outage,
+                serde_json::json!({
+                    "empty_polls":empty_polls,"nonempty_claim_round_trip":dist(claims),
+                    "record_to_claim":dist(visible_to_claim),"sink_transaction":dist(application),
+                    "ack_round_trip":dist(ack)
+                }),
+            )
         };
         let monitor = async {
             let (mut queue, mut waits, mut connections) = (0, 0, 0);
@@ -211,12 +242,23 @@ pub(super) async fn run(
             }
             (queue, waits, connections)
         };
-        let (offers, (steps, elapsed), (ages, duplicates, recovery), (peak, waits, connections)) =
-            tokio::time::timeout(Duration::from_secs(50), async {
-                tokio::join!(load, driver, subscriber, monitor)
-            })
-            .await
-            .unwrap();
+        let (
+            offers,
+            (steps, elapsed),
+            (ages, duplicates, recovery, subscriber_stages),
+            (peak, waits, connections),
+        ) = tokio::time::timeout(Duration::from_secs(50), async {
+            tokio::join!(load, driver, subscriber, monitor)
+        })
+        .await
+        .unwrap();
+        let cluster_wal_bytes: i64 = sqlx::query_scalar(
+            "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1::pg_lsn)::bigint",
+        )
+        .bind(wal_before)
+        .fetch_one(admin)
+        .await
+        .unwrap();
         let completed = offers.iter().filter(|o| o.outcome.is_ok()).count();
         let refused = offers
             .iter()
@@ -274,10 +316,12 @@ pub(super) async fn run(
                 "busy_armed":armed,"busy_pending":pending,"busy_outbox":outbox,"busy_admission":refused as u64-armed-pending-outbox,
                 "elapsed_ms":elapsed.as_millis() as u64,"peak_queue":peak,"lock_wait_snapshot_peak":waits,
                 "connection_snapshot_peak":connections,"subscriber_events":ages.len(),"duplicate_deliveries":duplicates,
+                "cluster_wal_bytes":cluster_wal_bytes,"subscriber_stages":subscriber_stages,
                 "subscriber_recovery_us":recovery.as_micros() as u64,
                 "after_dispatch":dist(offers.iter().filter(|o|o.outcome.is_ok()).map(|o|o.total)),
                 "scheduled":dist(offers.iter().map(|o|o.scheduled)),"scheduling":dist(offers.iter().map(|o|o.scheduling)),
                 "dispatch_age":dist(steps.iter().map(|p|p.queued)),
+                "arm_tx":dist(steps.iter().map(|p|p.arm)),"send_fence":dist(steps.iter().map(|p|p.fence)),
                 "broker":dist(steps.iter().map(|p|p.broker)),"persist":dist(steps.iter().map(|p|p.persist)),
                 "subscriber_age":dist(ages),"admission_stages":by_stage,
             })
