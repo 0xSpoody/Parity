@@ -1,0 +1,17 @@
+{
+  "geist.ttf": {
+    "sha256": "73894e0448cae90a92b6c2f8732b7bb9acb7b94c418bff559dad4a18e1de9659",
+    "size": 169056,
+    "source": "https://raw.githubusercontent.com/google/fonts/5026800714d07231937d92eb4cceabf06e05d74e/ofl/geist/Geist%5Bwght%5D.ttf"
+  },
+  "space_grotesk.ttf": {
+    "sha256": "acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72",
+    "size": 136676,
+    "source": "https://raw.githubusercontent.com/google/fonts/5026800714d07231937d92eb4cceabf06e05d74e/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf"
+  },
+  "ibm_plex_mono.ttf": {
+    "sha256": "6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46",
+    "size": 135580,
+    "source": "https://raw.githubusercontent.com/google/fonts/5026800714d07231937d92eb4cceabf06e05d74e/ofl/ibmplexmono/IBMPlexMono-Regular.ttf"
+  }
+}

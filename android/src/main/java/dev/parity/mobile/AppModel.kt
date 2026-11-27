@@ -57,7 +57,7 @@ internal class WatchlistStore(context: Context) {
     fun clear() { prefs.edit().clear().apply() }
 }
 
-enum class Destination { Discover, Watchlists, Orders, Settings, Detail }
+enum class Destination { Discover, Watchlists, Orders, Capital, Settings, Detail }
 
 data class Browse(
     val assets: List<Asset> = emptyList(),
@@ -158,6 +158,9 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     fun search(next: SearchFilter) { filter.value = next }
 
+    internal suspend fun capitalListing(key: ListingKey): Asset? =
+        if (_enabled.value) api?.detail(key)?.first else null
+
     fun loadMore() {
         val after = _browse.value.cursor ?: return
         if (_browse.value.loading || pageJob?.isActive == true) return
@@ -256,7 +259,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             Destination.Discover -> _browse.value.assets.take(12).filter(Asset::live).map(Asset::key)
             Destination.Watchlists -> currentList().keys.filter { _assets.value[it]?.live == true }
             Destination.Detail -> listOfNotNull(_detail.value?.takeIf(Asset::live)?.key)
-            Destination.Settings, Destination.Orders -> emptyList()
+            Destination.Settings, Destination.Orders, Destination.Capital -> emptyList()
         }
         val next = buildSet {
             keys.distinct().forEach { key ->

@@ -7,12 +7,20 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 @Composable
-internal fun ChartLegend(plot: Plot, frame: PlotFrame, size: IntSize, selection: State<Double?>, volumeScale: Int) {
+internal fun ChartLegend(
+    plot: Plot, frame: PlotFrame, size: IntSize, selection: State<Double?>, volumeScale: Int,
+    valueStyle: TextStyle? = null,
+) {
     val active by remember(selection) { derivedStateOf { selection.value != null } }
     if (!active) return
     val inspected by remember(plot, frame, size, selection) {
@@ -38,7 +46,13 @@ internal fun ChartLegend(plot: Plot, frame: PlotFrame, size: IntSize, selection:
         "Volume ${exactChartValue(candle.volume, volumeScale)} \u00B7 $status" +
             if (candle.quality and 1 != 0) "" else " ? Incomplete"
     }
-    Text(time, style = MaterialTheme.typography.labelMedium)
-    Text(price, style = MaterialTheme.typography.labelSmall)
-    Text(volume, style = MaterialTheme.typography.labelSmall)
+    if (valueStyle == null) {
+        Text(time, style = MaterialTheme.typography.labelMedium)
+        Text(price, style = MaterialTheme.typography.labelSmall)
+        Text(volume, style = MaterialTheme.typography.labelSmall)
+    } else Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+        Text(time, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(price, style = valueStyle)
+        Text(volume, style = valueStyle)
+    }
 }

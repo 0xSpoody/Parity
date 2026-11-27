@@ -4,6 +4,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RenderNode
+import android.graphics.Typeface
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.ZoneId
@@ -22,15 +23,17 @@ internal data class PlotMarker(val price: Long, val label: String, val time: Dou
 internal data class PlotFrame(
     val series: ChartSeries, val gaps: List<ChartGap>, val frame: ChartTimeframe, val zone: String,
     val scale: Int, val colors: PlotColors, val options: PlotOptions, val viewport: Viewport,
-    val density: Float,
+    val density: Float, val axisScale: Float = 1f, val editorial: Boolean = false,
 )
 
 internal fun decimal(value: Long, scale: Int) = BigDecimal.valueOf(value, scale).toPlainString()
 internal fun PlotFrame.right(): Double = viewport.end ?: (series.bars.last().until.chartSeconds() + frame.seconds * 2.0)
 internal fun PlotFrame.span() = frame.seconds * viewport.zoom
+internal fun PlotFrame.plotWidth(width: Int): Float = (width - 69 * density * axisScale).coerceAtLeast(1f)
+internal fun PlotFrame.timeGutter(): Float = 22 * density * axisScale
 
-internal class Plot {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+internal class Plot(font: Typeface? = null) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { if (font != null) typeface = font }
     private val line = Path()
     private val area = Path()
     private val display = ArrayList<DisplayBar>(192)
@@ -62,12 +65,12 @@ internal class Plot {
         val previous = geometry
         if (previous != null && previous.series === p.series && previous.viewport == p.viewport && previous.zone == p.zone &&
             previous.frame == p.frame && previous.scale == p.scale && previous.density == p.density &&
-            previous.options.volume == p.options.volume && w == width && h == height) return
+            previous.axisScale == p.axisScale && previous.options.volume == p.options.volume && w == width && h == height) return
         geometry = p
         width = w
         height = h
-        rightEdge = (w - 69 * p.density).coerceAtLeast(1f)
-        volumeEdge = (h - 22 * p.density).coerceAtLeast(18f)
+        rightEdge = p.plotWidth(w)
+        volumeEdge = (h - p.timeGutter()).coerceAtLeast(18f)
         bottomEdge = if (p.options.volume) volumeEdge * 0.79f else volumeEdge
         right = p.right()
         span = p.span()
@@ -128,14 +131,18 @@ internal class Plot {
     }
 
     private fun drawTrading(c: Canvas, p: PlotFrame, markers: List<PlotMarker>) {
-        paint.textSize = 10f * p.density
+        paint.textSize = 10f * p.density * p.axisScale
         paint.strokeWidth = p.density
         paint.style = Paint.Style.FILL
         for (i in markers.indices) {
             val marker = markers[i]
             val ordinate = y(elapsed(marker.price, p.series.base))
             if (ordinate < 8f || ordinate > bottomEdge - 8f) continue
-            paint.color = if (marker.subdued) p.colors.average else p.colors.up
+            paint.color = when {
+                marker.subdued -> p.colors.average
+                p.editorial -> p.colors.text
+                else -> p.colors.up
+            }
             val stamp = marker.time
             if (stamp == null) {
                 c.drawLine(0f, ordinate, rightEdge, ordinate, paint)
@@ -150,7 +157,8 @@ internal class Plot {
 
     private fun drawBase(c: Canvas, p: PlotFrame) {
         val d = p.density
-        paint.textSize = 10f * d
+        val textUnit = d * p.axisScale
+        paint.textSize = 10f * textUnit
         paint.strokeWidth = d
         paint.style = Paint.Style.FILL
         paint.color = p.colors.grid
@@ -160,14 +168,14 @@ internal class Plot {
             paint.color = p.colors.grid
             c.drawLine(0f, y, rightEdge, y, paint)
             paint.color = p.colors.text
-            c.drawText(priceLabels[i], rightEdge + 5 * d, y.coerceAtLeast(10 * d) + 3 * d, paint)
+            c.drawText(priceLabels[i], rightEdge + 5 * d, y.coerceAtLeast(10 * textUnit) + 3 * d, paint)
         }
         for (i in timeLabels.indices) {
             val x = (i + 0.35f) * rightEdge / 4
             paint.color = p.colors.grid
             c.drawLine(x, 0f, x, volumeEdge, paint)
             paint.color = p.colors.text
-            c.drawText(timeLabels[i], x, volumeEdge + 15 * d, paint)
+            c.drawText(timeLabels[i], x, volumeEdge + 15 * textUnit, paint)
         }
         c.save()
         c.clipRect(0f, 0f, rightEdge, volumeEdge)
@@ -194,7 +202,11 @@ internal class Plot {
                 c.drawLine(x, y(elapsed(bar.high, p.series.base)), x, y(elapsed(bar.low, p.series.base)), paint)
                 val open = y(elapsed(bar.open, p.series.base))
                 val close = y(elapsed(bar.close, p.series.base))
-                c.drawRect(x - width, minOf(open, close), x + width, maxOf(open, close, minOf(open, close) + d), paint)
+                val top = minOf(open, close)
+                val hollow = p.editorial && bar.close > bar.open && width >= d
+                if (hollow) paint.style = Paint.Style.STROKE
+                c.drawRect(x - width, top, x + width, maxOf(open, close, top + d), paint)
+                if (hollow) paint.style = Paint.Style.FILL
             }
         }
         if (p.options.sma) indicator(c, p, false, p.colors.average)

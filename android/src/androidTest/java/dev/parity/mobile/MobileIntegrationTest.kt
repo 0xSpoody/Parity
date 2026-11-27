@@ -1,7 +1,6 @@
 package dev.parity.mobile
 
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.graphics.Rect
 import android.view.InputDevice
@@ -61,15 +60,13 @@ class MobileIntegrationTest {
             setText("currency-option")
             click("SYN-CURRENCY-OPTION")
             waitFor("Chart")
-            val screen = instrumentation.targetContext.resources.displayMetrics
-            val x = (screen.widthPixels * .36).toInt()
-            val bottom = (screen.heightPixels * .80).toInt()
-            val top = (screen.heightPixels * .48).toInt()
-            val swipe = automation.executeShellCommand("input swipe $x $bottom $x $top 420")
-            ParcelFileDescriptor.AutoCloseInputStream(swipe).use { it.readBytes() }
-            waitFor("Financial chart")
             click("5m")
-            waitFor("5m")
+            waitFor("Financial chart")
+            click("Full chart")
+            waitFor("Exit fullscreen")
+            waitFor("Financial chart")
+            click("Exit fullscreen")
+            waitFor("Back to listings")
         }
     }
 
@@ -103,20 +100,41 @@ class MobileIntegrationTest {
             waitFor("Live fixture")
             scenario.recreate()
             waitFor("Chart")
-            click("‹ Back to listings")
+            click("Back to listings")
             click("Watchlists")
             click("New watchlist")
             setText("Exercise")
             click("Create")
             waitFor("Exercise")
-            click("Discover")
+            click("Market")
             click("Add SYN-CURRENCY-OPTION to watchlist")
             click("Watchlists")
             waitFor("SYN-CURRENCY-OPTION")
             click("Settings")
             waitFor("Local synthetic candle fixture")
             click("End session and clear watchlists")
+            waitFor("End fixture session")
+            click("End session and clear watchlists")
             waitFor("Start fixture session")
+        }
+    }
+
+    @Test fun globalCommandsAndThemeStayNativeAndRestoreWorkspace() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            click("Global search")
+            waitFor("Search and commands")
+            click("Open Orders")
+            waitFor("Orders")
+            click("Settings")
+            waitFor("Appearance")
+            click("Light")
+            waitSelected("Light")
+            scenario.recreate()
+            waitSelected("Light")
+            click("Dark")
+            waitSelected("Dark")
+            click("Back to workspace")
+            waitFor("Orders")
         }
     }
 
@@ -133,6 +151,10 @@ class MobileIntegrationTest {
 
     private fun waitFor(text: String): AccessibilityNodeInfo = find("text $text") { node ->
         node.text?.toString() == text || node.contentDescription?.toString() == text
+    }
+
+    private fun waitSelected(text: String): AccessibilityNodeInfo = find("selected $text") { node ->
+        node.text?.toString() == text && generateSequence(node) { it.parent }.take(4).any { it.isSelected }
     }
 
     private fun setText(text: String) {
