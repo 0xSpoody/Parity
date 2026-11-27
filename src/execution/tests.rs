@@ -209,7 +209,7 @@ async fn initialize(admin: &PgPool, mock: &PgPool) {
          (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),
          (SELECT count(*) FROM pg_tables WHERE schemaname IN ('reference','source','instrument','ops'))",
     ).fetch_one(&mut *db).await.unwrap();
-    assert_eq!(migrations, (14, 3, 52));
+    assert_eq!(migrations, (14, 4, 52));
     let rights: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT has_table_privilege('parity_execution','execution.command','INSERT'),
          has_column_privilege('parity_execution','execution.command','state','UPDATE'),

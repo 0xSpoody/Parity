@@ -107,6 +107,11 @@ internal class IdentitySession(private val api: IdentityApi, private val vault: 
 
     suspend fun lock() = gate.withLock { access = null; refresh = null }
 
+    suspend fun bearer(): String = gate.withLock {
+        if (access != null && android.os.SystemClock.elapsedRealtime() >= accessDeadline) rotate()
+        "Bearer " + (access ?: throw IdentityFailure(401))
+    }
+
     suspend fun call(operation: String, body: JSONObject = JSONObject()): JSONObject = gate.withLock {
         if (access != null && android.os.SystemClock.elapsedRealtime() >= accessDeadline) rotate()
         val session = access ?: throw IdentityFailure(401)

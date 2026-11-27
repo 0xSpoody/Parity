@@ -169,12 +169,22 @@ pub(super) async fn read(
     Path(id): Path<Uuid>,
     Query(req): Query<Request>,
 ) -> Response {
-    let request_id = match state.request(&headers) {
-        Ok(id) => id,
+    let super::RequestScope {
+        id: request_id,
+        scope,
+    } = match state.request(&headers).await {
+        Ok(call) => call,
         Err(error) => return *error,
     };
     let answer = |status, data| super::answer(status, request_id, data);
     let error = |status, kind| answer(status, serde_json::json!({"error":kind}));
+    if !state
+        .market(scope)
+        .await
+        .is_ok_and(|listings| listings.is_none_or(|ids| ids.binary_search(&req.listing).is_ok()))
+    {
+        return error(StatusCode::FORBIDDEN, "history_denied");
+    }
     if !state.current() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "stale_catalog");
     }
@@ -198,6 +208,21 @@ pub(super) async fn read(
         return error(StatusCode::BAD_REQUEST, "invalid_timeframe");
     }
     let epoch = &stream.epoch;
+    let account_access;
+    let access = if let Some(scope) = scope {
+        let Ok(scoped) = h::Access::new(
+            scope.account.id,
+            "mobile-charts".into(),
+            vec![epoch.series].into(),
+            vec![QueryDerived, Display].into(),
+        ) else {
+            return error(StatusCode::FORBIDDEN, "history_denied");
+        };
+        account_access = scoped;
+        &account_access
+    } else {
+        &*api.access
+    };
     let request = h::ReadRequest {
         version: 1,
         series: epoch.series,
@@ -211,14 +236,12 @@ pub(super) async fn read(
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "history_unavailable"),
     };
     let result = async {
-        let grant = reader.authorize(&api.access, epoch.series, Display).await?;
-        let page = reader
-            .read(&api.access, request, req.cursor.as_deref())
-            .await?;
+        let grant = reader.authorize(access, epoch.series, Display).await?;
+        let page = reader.read(access, request, req.cursor.as_deref()).await?;
         let gaps = if req.cursor.is_none() {
             reader
                 .read(
-                    &api.access,
+                    access,
                     h::ReadRequest {
                         shape: h::Shape::QualityGaps,
                         limit: 24,
@@ -231,7 +254,7 @@ pub(super) async fn read(
         } else {
             vec![]
         };
-        if reader.authorize(&api.access, epoch.series, Display).await? != grant {
+        if reader.authorize(access, epoch.series, Display).await? != grant {
             return Err(h::HistoryError::Denied);
         }
         Ok((page, gaps))
@@ -239,6 +262,20 @@ pub(super) async fn read(
     .await;
     match result {
         Ok((page, gaps)) => {
+            if let Some(scope) = scope {
+                let current = state
+                    .request(&headers)
+                    .await
+                    .ok()
+                    .and_then(|call| call.scope);
+                if current != Some(scope)
+                    || !state.market(Some(scope)).await.is_ok_and(|listings| {
+                        listings.is_some_and(|ids| ids.binary_search(&req.listing).is_ok())
+                    })
+                {
+                    return error(StatusCode::FORBIDDEN, "history_denied");
+                }
+            }
             let rows: Vec<_> = page
                 .items
                 .into_iter()

@@ -45,6 +45,7 @@ class IdentityActivity : ComponentActivity() {
     private lateinit var vault: IdentityVault
     private lateinit var api: IdentityApi
     private lateinit var session: IdentitySession
+    private lateinit var financial: FixtureApi
     private var locked by mutableStateOf(true)
     private var active by mutableStateOf(false)
     private var ready by mutableStateOf(false)
@@ -59,8 +60,10 @@ class IdentityActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (BuildConfig.IDENTITY_ENDPOINT.isEmpty()) { finish(); return }
         vault = IdentityVault(this)
-        api = IdentityApi(identityClient(this), BuildConfig.IDENTITY_ENDPOINT)
+        val transport = identityClient(this)
+        api = IdentityApi(transport, BuildConfig.IDENTITY_ENDPOINT)
         session = IdentitySession(api, vault)
+        financial = FixtureApi(transport, "${BuildConfig.IDENTITY_ENDPOINT}/mobile/v1", session::bearer)
         val appearance = AppearanceStore(this)
         setContent {
             val dark = when (appearance.appearance) {
@@ -73,7 +76,7 @@ class IdentityActivity : ComponentActivity() {
                     if (unlockMessage.isNotEmpty()) Text(unlockMessage)
                     ActionLabel("Unlock with this device", ::unlock, solid = true, enabled = prompt == null && !credentialPrompt)
                 }
-                else IdentityFlow(api, session, ready, ::googleToken, ::clearGoogle) { ready = it }
+                else IdentityFlow(api, session, financial, ready, ::googleToken, ::clearGoogle) { ready = it }
             }
         }
         lifecycleScope.launch {
@@ -212,7 +215,7 @@ private fun IdentityField(label: String, value: String, change: (String) -> Unit
 
 @Composable
 private fun IdentityFlow(
-    api: IdentityApi, session: IdentitySession, ready: Boolean,
+    api: IdentityApi, session: IdentitySession, financial: FixtureApi, ready: Boolean,
     google: suspend (String) -> String, clearGoogle: suspend () -> Unit, setReady: (Boolean) -> Unit,
 ) {
     var step by remember { mutableStateOf(if (ready) IdentityStep.Home else IdentityStep.Login) }
@@ -230,6 +233,10 @@ private fun IdentityFlow(
     var showWatchlists by remember { mutableStateOf(false) }
     var watchlists by remember { mutableStateOf(emptyList<JSONObject>()) }
     var watchlistName by remember { mutableStateOf("") }
+    var financialRows by remember { mutableStateOf(emptyList<String>()) }
+    var marketRows by remember { mutableStateOf(emptyList<Asset>()) }
+    var selectedWatchlist by remember { mutableStateOf<String?>(null) }
+    var watchlistItems by remember { mutableStateOf(emptyList<Asset>()) }
     val device = remember { (Build.MANUFACTURER + " " + Build.MODEL).take(80) }
     val scope = rememberCoroutineScope()
     fun go(next: IdentityStep) {
@@ -250,6 +257,10 @@ private fun IdentityFlow(
         showWatchlists = false
         watchlists = emptyList()
         watchlistName = ""
+        financialRows = emptyList()
+        marketRows = emptyList()
+        selectedWatchlist = null
+        watchlistItems = emptyList()
         setReady(false)
         go(IdentityStep.Login)
         clearGoogle()
@@ -270,6 +281,12 @@ private fun IdentityFlow(
                     429 -> "Too many attempts. Try again later."
                     else -> "The identity service is temporarily unavailable."
                 }
+            } catch (failure: FixtureError) {
+                financialRows = emptyList()
+                marketRows = emptyList()
+                watchlistItems = emptyList()
+                error = if (failure.code in 401..403) "Financial access is unavailable for this session."
+                    else "The financial service is temporarily unavailable."
             } catch (_: IOException) {
                 error = "Cannot connect to the identity service."
             } catch (_: Exception) {
@@ -304,6 +321,29 @@ private fun IdentityFlow(
     suspend fun readWatchlists() {
         watchlists = list(session.call("watchlists").getJSONArray("watchlists"))
         showWatchlists = true
+    }
+    suspend fun readWorkspace() {
+        financialRows = emptyList()
+        when (workspace) {
+            "Market" -> marketRows = financial.search(SearchFilter(), null).assets
+            "Trade" -> {
+                val result = financial.execution(body("operation" to "orders"), null) as JSONArray
+                financialRows = list(result).map { row ->
+                    val order = TradeOrder.read(row)
+                    "${label(order.status)} · ${order.filled.toPlainString()} filled"
+                }
+            }
+            "Portfolio" -> {
+                val snapshot = financial.execution(body("operation" to "portfolio", "query" to body("kind" to "snapshot")), null) as JSONObject
+                val result = financial.execution(body("operation" to "portfolio", "query" to
+                    body("kind" to "holdings", "revision" to snapshot.getLong("revision"))), null) as JSONObject
+                financialRows = list(result.getJSONArray("rows")).map { row ->
+                    val quantity = row.getJSONObject("quantity")
+                    val amount = java.math.BigDecimal(java.math.BigInteger(quantity.getString("coefficient")), quantity.getInt("scale"))
+                    "${row.optString("symbol")} · ${amount.toPlainString()}"
+                }
+            }
+        }
     }
     IdentityPage(step.title) {
         if (error.isNotEmpty()) Text(error, color = LocalParityColors.current.negative)
@@ -378,7 +418,14 @@ private fun IdentityFlow(
             IdentityStep.Home -> {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     listOf("Market", "Trade", "Portfolio").forEach { label ->
-                        Segment(label, workspace == label, { workspace = label; showWatchlists = false })
+                        Segment(label, workspace == label, {
+                            if (!busy) {
+                                workspace = label
+                                showWatchlists = false
+                                financialRows = emptyList()
+                                marketRows = emptyList()
+                            }
+                        })
                     }
                 }
                 if (workspace == "Market") {
@@ -386,11 +433,26 @@ private fun IdentityFlow(
                     if (showWatchlists) {
                         if (watchlists.isEmpty()) Text("No watchlists")
                         watchlists.forEach { item ->
-                            Text(item.getString("name"))
+                            ActionLabel(item.getString("name"), { run {
+                                val target = item.getString("id")
+                                watchlistItems = financial.watchlist(target)
+                                selectedWatchlist = target
+                            } }, enabled = !busy)
                             ActionLabel("Delete watchlist", { run {
                                 session.call("watchlist-delete", body("target" to item.getString("id")))
+                                selectedWatchlist = null
+                                watchlistItems = emptyList()
                                 readWatchlists()
                             } }, enabled = !busy)
+                        }
+                        selectedWatchlist?.let { target ->
+                            watchlistItems.forEach { item ->
+                                Text(item.symbol)
+                                ActionLabel("Remove ${item.symbol}", { run {
+                                    watchlistItems = financial.watchlist(target, body("listing" to
+                                        requireNotNull(item.key.listing).toString(), "add" to false))
+                                } }, enabled = !busy)
+                            }
                         }
                         if (watchlists.size < 5) {
                             IdentityField("Watchlist name", watchlistName, { watchlistName = it })
@@ -402,7 +464,18 @@ private fun IdentityFlow(
                         }
                     }
                 }
-                Text("No $workspace access has been provisioned.", color = LocalParityColors.current.quiet)
+                ActionLabel("Load $workspace", { run { readWorkspace() } }, enabled = !busy)
+                marketRows.forEach { row ->
+                    Text(row.symbol)
+                    val target = selectedWatchlist
+                    val listing = row.key.listing
+                    if (target != null && listing != null && watchlistItems.none { it.key == row.key }) {
+                        ActionLabel("Add ${row.symbol} to watchlist", { run {
+                            watchlistItems = financial.watchlist(target, body("listing" to listing.toString(), "add" to true))
+                        } }, enabled = !busy)
+                    }
+                }
+                financialRows.forEach { Text(it) }
                 ActionLabel("Security and devices", { run { readSecurity() } }, enabled = !busy)
                 ActionLabel("Sign out", { run { try { session.call("logout") } finally { end() } } }, enabled = !busy)
             }

@@ -1,7 +1,7 @@
 //! Narrow loopback-only discovery and market presentation fixture.
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
@@ -14,14 +14,14 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path as Param, Query, State},
+    extract::{DefaultBodyLimit, Path as Param, Query, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
-use parity_db::{gateway as g, market_data as m, runtime as r};
+use parity_db::{gateway as g, identity, market_data as m, runtime as r};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, migrate::Migrator, postgres::PgConnectOptions};
@@ -33,6 +33,7 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[path = "mobile_chart.rs"]
 mod chart;
@@ -54,6 +55,32 @@ pub struct Args {
     rate: u32,
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u32).range(20..=900))]
     seconds: u32,
+}
+
+#[derive(clap::Args)]
+pub struct IdentityArgs {
+    #[command(flatten)]
+    identity: super::identity::Args,
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(10..=1000))]
+    rate: u32,
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u32).range(20..=900))]
+    seconds: u32,
+}
+
+enum Authorization {
+    Fixture([u8; 32]),
+    Identity(Arc<identity::Identity>),
+}
+
+type Cursor = (
+    r::SearchCursor,
+    Instant,
+    Option<parity_db::execution::Principal>,
+);
+
+struct RequestScope {
+    id: Uuid,
+    scope: Option<execution::Scope>,
 }
 
 #[derive(Clone, Serialize)]
@@ -99,11 +126,14 @@ struct Mobile {
     catalog: Arc<r::Catalog>,
     store: Arc<r::CatalogStore>,
     hub: Arc<g::Hub>,
-    digest: [u8; 32],
+    authorization: Authorization,
     rows: Vec<Asset>,
     charts: Option<chart::Api>,
     execution: Option<Arc<execution::Api>>,
-    cursors: Mutex<HashMap<Uuid, (r::SearchCursor, Instant)>>,
+    cursors: Mutex<HashMap<Uuid, Cursor>>,
+    keys: Vec<g::Key>,
+    socket_gate: Arc<Semaphore>,
+    socket_metrics: g::transport::SocketMetrics,
 }
 
 async fn seed() -> Result<PgConnection> {
@@ -281,25 +311,73 @@ fn answer(status: StatusCode, id: Uuid, data: serde_json::Value) -> Response {
 }
 
 impl Mobile {
-    fn request(&self, headers: &HeaderMap) -> std::result::Result<Uuid, Box<Response>> {
+    async fn request(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<RequestScope, Box<Response>> {
         let id = headers
             .get("x-request-id")
             .and_then(|v| v.to_str().ok())
             .and_then(|id| id.parse().ok())
             .unwrap_or(Uuid::nil());
         let reject = |code, kind| Box::new(answer(code, id, serde_json::json!({"error":kind})));
-        let bearer = headers
-            .get("authorization")
-            .and_then(|s| s.as_bytes().strip_prefix(b"Bearer "));
-        if !bearer.is_some_and(|s| {
-            s.len() <= 256 && bool::from(self.digest.ct_eq(Sha256::digest(s).as_ref()))
-        }) {
-            return Err(reject(StatusCode::UNAUTHORIZED, "unauthorized"));
-        }
+        let bearer = identity::http::bearer(headers)
+            .map_err(|_| reject(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+        let scope = match &self.authorization {
+            Authorization::Fixture(digest) => {
+                if bearer.len() > 256
+                    || !bool::from(digest.ct_eq(Sha256::digest(bearer.as_bytes()).as_ref()))
+                {
+                    return Err(reject(StatusCode::UNAUTHORIZED, "unauthorized"));
+                }
+                None
+            }
+            Authorization::Identity(identity) => {
+                if headers.contains_key("x-fixture-session") {
+                    return Err(reject(StatusCode::UNAUTHORIZED, "unauthorized"));
+                }
+                Some(
+                    self.resolve(identity, bearer)
+                        .await
+                        .map_err(|error| match error {
+                            identity::Error::Unavailable => {
+                                reject(StatusCode::SERVICE_UNAVAILABLE, "authority_unavailable")
+                            }
+                            _ => reject(StatusCode::FORBIDDEN, "unauthorized"),
+                        })?,
+                )
+            }
+        };
         if id.is_nil() {
             return Err(reject(StatusCode::BAD_REQUEST, "invalid_request_id"));
         }
-        Ok(id)
+        Ok(RequestScope { id, scope })
+    }
+
+    async fn resolve(
+        &self,
+        identity: &identity::Identity,
+        bearer: &str,
+    ) -> identity::Result<execution::Scope> {
+        let actor = identity.financial_principal(bearer).await?;
+        self.execution
+            .as_ref()
+            .and_then(|service| service.member(actor))
+            .ok_or(identity::Error::Denied)
+    }
+
+    async fn market(&self, scope: Option<execution::Scope>) -> identity::Result<Option<Vec<Uuid>>> {
+        let Some(scope) = scope else { return Ok(None) };
+        let api = self.execution.as_ref().ok_or(identity::Error::Denied)?;
+        api.portfolio()
+            .permit_market()
+            .await
+            .map_err(|_| identity::Error::Denied)?;
+        Ok(Some(
+            api.listings(scope)
+                .await
+                .map_err(|_| identity::Error::Denied)?,
+        ))
     }
 
     fn current(&self) -> bool {
@@ -315,21 +393,28 @@ async fn search(
     headers: HeaderMap,
     Query(q): Query<Search>,
 ) -> Response {
-    let id = match s.request(&headers) {
-        Ok(id) => id,
+    let RequestScope { id, scope } = match s.request(&headers).await {
+        Ok(call) => call,
         Err(error) => return *error,
     };
     let error = |status, kind| answer(status, id, serde_json::json!({"error":kind}));
     if !s.current() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "stale_catalog");
     }
+    let Ok(allowed) = s.market(scope).await else {
+        return error(StatusCode::FORBIDDEN, "market_denied");
+    };
+    let owner = scope.map(|scope| scope.actor);
     let mut cursors = s.cursors.lock().expect("search cursor lock");
     let now = Instant::now();
-    cursors.retain(|_, (_, until)| *until > now);
+    cursors.retain(|_, (_, until, _)| *until > now);
     let after = if let Some(key) = q.cursor {
-        let Some((cursor, _)) = cursors.get(&key) else {
+        let Some((cursor, _, issued_to)) = cursors.get(&key) else {
             return error(StatusCode::CONFLICT, "invalid_cursor");
         };
+        if *issued_to != owner {
+            return error(StatusCode::CONFLICT, "invalid_cursor");
+        }
         Some(*cursor)
     } else {
         None
@@ -369,7 +454,10 @@ async fn search(
                 .filter(move |row| row.instrument == hit.instrument.id)
         })
         .filter(|a| {
-            q.venue.is_none_or(|v| Some(v) == a.venue_id)
+            allowed
+                .as_ref()
+                .is_none_or(|ids| a.listing.is_some_and(|id| ids.binary_search(&id).is_ok()))
+                && q.venue.is_none_or(|v| Some(v) == a.venue_id)
                 && q.segment.is_none_or(|v| Some(v) == a.segment_id)
                 && q.kind.as_ref().is_none_or(|kind| kind == &a.kind)
         })
@@ -379,7 +467,7 @@ async fn search(
             return None;
         }
         let key = Uuid::new_v4();
-        cursors.insert(key, (cursor, now + Duration::from_secs(60)));
+        cursors.insert(key, (cursor, now + Duration::from_secs(60), owner));
         Some(key)
     });
     answer(
@@ -396,14 +484,24 @@ async fn detail(
     Param(instrument): Param<Uuid>,
     Query(q): Query<Detail>,
 ) -> Response {
-    let id = match s.request(&headers) {
-        Ok(id) => id,
+    let RequestScope { id, scope } = match s.request(&headers).await {
+        Ok(call) => call,
         Err(error) => return *error,
     };
-    let result = s
-        .rows
-        .iter()
-        .find(|row| row.instrument == instrument && row.listing == q.listing);
+    let Ok(allowed) = s.market(scope).await else {
+        return answer(
+            StatusCode::FORBIDDEN,
+            id,
+            serde_json::json!({"error":"market_denied"}),
+        );
+    };
+    let result = s.rows.iter().find(|row| {
+        row.instrument == instrument
+            && row.listing == q.listing
+            && allowed
+                .as_ref()
+                .is_none_or(|ids| row.listing.is_some_and(|id| ids.binary_search(&id).is_ok()))
+    });
     if !s.current() {
         return answer(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -426,17 +524,194 @@ async fn detail(
 }
 
 async fn health(State(s): State<Arc<Mobile>>, headers: HeaderMap) -> Response {
-    let id = match s.request(&headers) {
-        Ok(id) => id,
+    let RequestScope { id, scope } = match s.request(&headers).await {
+        Ok(call) => call,
         Err(error) => return *error,
     };
+    if s.market(scope).await.is_err() {
+        return answer(
+            StatusCode::FORBIDDEN,
+            id,
+            serde_json::json!({"error":"market_denied"}),
+        );
+    }
     answer(
         StatusCode::OK,
         id,
-        serde_json::json!({"catalog":if s.current(){"current"}else{"stale"},
+        serde_json::json!({"catalog":if s.current(){"current"}else{"stale"}, "account":scope.map(|scope| scope.account.id),
         "generation":s.catalog.generation(),"synthetic":true,"history":if s.charts.is_some(){"fixture"}else{"unavailable"},"execution":if s.execution.is_some(){"fixture"}else{"disabled"},
         "source":m::synthetic::SOURCE.provider,"dataset":m::synthetic::SOURCE.dataset,"stream":1}),
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchlistChange {
+    listing: Uuid,
+    add: bool,
+}
+
+async fn watchlist(
+    State(app): State<Arc<Mobile>>,
+    headers: HeaderMap,
+    Param(id): Param<Uuid>,
+) -> Response {
+    watchlist_operation(&app, &headers, id, None).await
+}
+
+async fn watchlist_change(
+    State(app): State<Arc<Mobile>>,
+    headers: HeaderMap,
+    Param(id): Param<Uuid>,
+    Json(change): Json<WatchlistChange>,
+) -> Response {
+    watchlist_operation(&app, &headers, id, Some(change)).await
+}
+
+async fn watchlist_operation(
+    app: &Mobile,
+    headers: &HeaderMap,
+    list: Uuid,
+    change: Option<WatchlistChange>,
+) -> Response {
+    let RequestScope { id, scope } = match app.request(headers).await {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
+    let denied = || {
+        answer(
+            StatusCode::FORBIDDEN,
+            id,
+            serde_json::json!({"error":"watchlist_denied"}),
+        )
+    };
+    let Authorization::Identity(service) = &app.authorization else {
+        return denied();
+    };
+    let Ok(Some(allowed)) = app.market(scope).await else {
+        return denied();
+    };
+    let Ok(token) = identity::http::bearer(headers) else {
+        return denied();
+    };
+    let Ok(user) = service.authenticate(token).await else {
+        return denied();
+    };
+    if let Some(change) = change
+        && ((change.add && allowed.binary_search(&change.listing).is_err())
+            || service
+                .set_watchlist_item(user, list, change.listing, change.add)
+                .await
+                .is_err())
+    {
+        return denied();
+    }
+    let Ok(listings) = service.watchlist_items(user, list).await else {
+        return denied();
+    };
+    if !app
+        .request(headers)
+        .await
+        .is_ok_and(|call| call.scope == scope)
+    {
+        return denied();
+    }
+    let Ok(Some(allowed)) = app.market(scope).await else {
+        return denied();
+    };
+    let symbols = app
+        .rows
+        .iter()
+        .filter(|row| {
+            row.listing.is_some_and(|listing| {
+                listings.binary_search(&listing).is_ok() && allowed.binary_search(&listing).is_ok()
+            })
+        })
+        .collect::<Vec<_>>();
+    answer(StatusCode::OK, id, serde_json::json!({"rows":symbols}))
+}
+
+async fn socket(State(app): State<Arc<Mobile>>, request: Request) -> Response {
+    let denied = || StatusCode::FORBIDDEN.into_response();
+    let Authorization::Identity(identity) = &app.authorization else {
+        return denied();
+    };
+    let mut request = request.map(|_| ());
+    let headers = request.headers();
+    if request.uri().query().is_some()
+        || headers.contains_key("origin")
+        || headers.contains_key("x-fixture-session")
+    {
+        return denied();
+    }
+    let Ok(response) = tokio_tungstenite::tungstenite::handshake::server::create_response(&request)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(bearer) = identity::http::bearer(headers) else {
+        return denied();
+    };
+    let Ok(permit) = app.socket_gate.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let Ok(scope) = app.resolve(identity, bearer).await else {
+        return denied();
+    };
+    let Ok(Some(listings)) = app.market(Some(scope)).await else {
+        return denied();
+    };
+    let allowed = app.keys.iter().copied().filter(|key| {
+        key.listing
+            .is_some_and(|id| listings.binary_search(&id).is_ok())
+    });
+    let Ok(grant) = g::Grant::isolated(allowed, LIFE) else {
+        return denied();
+    };
+    let actor = scope.actor;
+    let guarded = app.clone();
+    let lease = identity::financial::PrivateLease::start(
+        identity.clone(),
+        Zeroizing::new(bearer.to_owned()),
+        move |current| {
+            let guarded = guarded.clone();
+            let listings = listings.clone();
+            async move {
+                if current != actor
+                    || !guarded.current()
+                    || guarded.market(Some(scope)).await? != Some(listings)
+                {
+                    return Err(identity::Error::Denied);
+                }
+                if let Some(charts) = &guarded.charts {
+                    charts
+                        .verify_display()
+                        .await
+                        .map_err(|_| identity::Error::Denied)?;
+                }
+                Ok(())
+            }
+        },
+    )
+    .await;
+    let Ok(lease) = lease else { return denied() };
+    let Ok(session) = app.hub.connect(grant) else {
+        return denied();
+    };
+    let upgrading = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Ok(Ok(stream)) = timeout(Duration::from_secs(3), upgrading).await {
+            let _ = g::transport::serve_private(
+                stream,
+                session,
+                Default::default(),
+                &app.socket_metrics,
+                lease,
+            )
+            .await;
+        }
+    });
+    response.map(|()| axum::body::Body::empty())
 }
 
 async fn http(
@@ -453,17 +728,17 @@ async fn http(
             _=stop.changed()=>break,
             _=tasks.join_next(), if !tasks.is_empty()=>(),
             accepted=listener.accept()=>{
-                let (tcp,_)=accepted?;
+                let (tcp,peer)=accepted?;
                 let Ok(permit)=permits.clone().try_acquire_owned() else { continue; };
                 let acceptor=acceptor.clone();
-                let service=TowerToHyperService::new(router.clone());
+                let service=TowerToHyperService::new(router.clone().layer(axum::Extension(peer)));
                 tasks.spawn(async move {
                     let _permit=permit;
                     let _=timeout(Duration::from_secs(4),async {
                         tcp.set_nodelay(true)?;
                         let stream=acceptor.accept(tcp).await?;
                         hyper::server::conn::http1::Builder::new().keep_alive(true).max_headers(24)
-                            .max_buf_size(8192).serve_connection(TokioIo::new(stream),service).await?;
+                            .max_buf_size(8192).serve_connection(TokioIo::new(stream),service).with_upgrades().await?;
                         Ok::<_,anyhow::Error>(())
                     }).await;
                 });
@@ -476,6 +751,50 @@ async fn http(
 
 pub async fn run(args: Args) -> Result<()> {
     let secret = super::secret()?;
+    let tls = g::transport::server_tls(&args.cert, &args.key)?;
+    let authorization = Authorization::Fixture(Sha256::digest(secret.as_bytes()).into());
+    run_host(
+        args.rate,
+        args.seconds,
+        authorization,
+        Router::new(),
+        tls,
+        (Ipv4Addr::LOCALHOST, 8791).into(),
+        Some(secret),
+    )
+    .await
+}
+
+pub async fn run_identity(args: IdentityArgs) -> Result<()> {
+    ensure!(
+        std::env::var_os("PARITY_MOBILE_BROKER_DATABASE_URL").is_some(),
+        "identity integration requires an isolated financial fixture"
+    );
+    let runtime = super::identity::configure(&args.identity).await?;
+    let cleanup = super::identity::maintenance(runtime.identity.clone());
+    let result = run_host(
+        args.rate,
+        args.seconds,
+        Authorization::Identity(runtime.identity),
+        runtime.router,
+        runtime.tls,
+        args.identity.listen,
+        None,
+    )
+    .await;
+    cleanup.abort();
+    result
+}
+
+async fn run_host(
+    rate: u32,
+    seconds: u32,
+    authorization: Authorization,
+    identity_routes: Router,
+    tls: Arc<rustls::ServerConfig>,
+    listen: SocketAddr,
+    fixture_secret: Option<String>,
+) -> Result<()> {
     let mut db = seed().await?;
     let store = Arc::new(r::CatalogStore::new(r::Limits::default(), vec![]));
     store.refresh(&mut db).await?;
@@ -540,27 +859,35 @@ pub async fn run(args: Args) -> Result<()> {
         )?,
         g::Limits::default(),
     )?;
-    let server = g::transport::Server {
-        hub: hub.clone(),
-        identity: Arc::new(g::transport::Identity::new(
-            &secret,
-            g::Grant::isolated(keys, LIFE)?,
-        )?),
-        tls: g::transport::server_tls(&args.cert, &args.key)?,
-        limits: g::transport::SocketLimits::default(),
-        metrics: Arc::new(g::transport::SocketMetrics::default()),
-    };
+    let server = fixture_secret
+        .as_ref()
+        .map(|secret| -> Result<_> {
+            Ok(g::transport::Server {
+                hub: hub.clone(),
+                identity: Arc::new(g::transport::Identity::new(
+                    secret,
+                    g::Grant::isolated(keys.iter().copied(), LIFE)?,
+                )?),
+                tls: tls.clone(),
+                limits: g::transport::SocketLimits::default(),
+                metrics: Arc::new(g::transport::SocketMetrics::default()),
+            })
+        })
+        .transpose()?;
     let data = Arc::new(Mobile {
         catalog,
         store,
         hub: hub.clone(),
-        digest: Sha256::digest(secret.as_bytes()).into(),
+        authorization,
         rows,
         charts: chart_api,
         execution: execution.clone(),
         cursors: Mutex::default(),
+        keys,
+        socket_gate: Arc::new(Semaphore::new(32)),
+        socket_metrics: g::transport::SocketMetrics::default(),
     });
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/mobile/v1/search", get(search))
         .route("/mobile/v1/instruments/{id}", get(detail))
         .route("/mobile/v1/health", get(health))
@@ -572,10 +899,22 @@ pub async fn run(args: Args) -> Result<()> {
         .route(
             "/mobile/v1/portfolio/stream",
             get(execution::portfolio_stream),
-        )
-        .with_state(data.clone());
-    let web = TcpListener::bind((Ipv4Addr::LOCALHOST, 8791)).await?;
-    let ws = TcpListener::bind((Ipv4Addr::LOCALHOST, 8790)).await?;
+        );
+    if server.is_none() {
+        router = router.route("/gateway/v1", get(socket)).route(
+            "/mobile/v1/watchlists/{id}",
+            get(watchlist)
+                .post(watchlist_change)
+                .layer(DefaultBodyLimit::max(1024)),
+        );
+    }
+    let router = router.with_state(data.clone()).merge(identity_routes);
+    let web = TcpListener::bind(listen).await?;
+    let ws = if server.is_some() {
+        Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 8790)).await?)
+    } else {
+        None
+    };
     let (stop, stopping) = watch::channel(false);
     let execution_task = execution.map(|api| {
         let stopping = stopping.clone();
@@ -585,8 +924,10 @@ pub async fn run(args: Args) -> Result<()> {
         let stopping = stopping.clone();
         tokio::spawn(async move { api.run(stopping).await })
     });
-    let http_task = tokio::spawn(http(router, web, server.tls.clone(), stopping.clone()));
-    let ws_task = tokio::spawn(server.serve(ws, stopping));
+    let http_task = tokio::spawn(http(router, web, tls, stopping.clone()));
+    let ws_task = server
+        .zip(ws)
+        .map(|(server, ws)| tokio::spawn(server.serve(ws, stopping)));
     let (input, drain) = g::feed(&hub, 1024)?;
     let worker = tokio::spawn(drain.run(hub.clone()));
     let alive = Arc::new(AtomicBool::new(true));
@@ -595,8 +936,8 @@ pub async fn run(args: Args) -> Result<()> {
     let feed = m::synthetic::Synthetic::new(
         m::synthetic::Config {
             instruments: bindings.len(),
-            rate: args.rate,
-            events: u64::from(args.rate) * u64::from(args.seconds),
+            rate,
+            events: u64::from(rate) * u64::from(seconds),
             hot_share: 0,
             ..Default::default()
         },
@@ -676,7 +1017,11 @@ pub async fn run(args: Args) -> Result<()> {
         portfolio.await?;
     }
     http_task.await??;
-    ws_task.await??;
+    if let Some(ws_task) = ws_task {
+        ws_task.await??;
+    } else {
+        hub.shutdown();
+    }
     worker.abort();
     if let Some(writer) = chart_writer {
         writer.await??;

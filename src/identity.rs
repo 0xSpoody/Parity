@@ -139,6 +139,12 @@ pub struct Watchlist {
 }
 
 impl Identity {
+    pub async fn prune_ephemeral(&self) -> Result<i32> {
+        Ok(sqlx::query_scalar("SELECT identity.prune_ephemeral(200)")
+            .fetch_one(&self.db)
+            .await?)
+    }
+
     pub fn new(db: PgPool, keys: Keyring, passwords: Passwords, policy: Policy) -> Result<Self> {
         if !(5..=900).contains(&policy.access_seconds)
             || policy.idle_seconds < policy.access_seconds
@@ -267,7 +273,7 @@ impl Identity {
         let (id, user): (Uuid, Uuid) = sqlx::query_as("SELECT r.session_id,s.user_id FROM identity.refresh r JOIN identity.session s ON r.session_id=s.id WHERE r.digest=$1")
             .bind(digest.as_slice()).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
         Self::lock_user(&mut tx, user).await?;
-        let (active, rotated): (bool, bool) = sqlx::query_as("SELECT s.revoked_at IS NULL AND least(s.absolute_expiry,s.idle_expiry)>now(), r.rotated_at IS NOT NULL FROM identity.refresh r JOIN identity.session s ON r.session_id=s.id WHERE r.digest=$1")
+        let (active, rotated): (bool, bool) = sqlx::query_as("SELECT s.revoked_at IS NULL AND least(s.absolute_expiry,s.idle_expiry)>statement_timestamp(), r.rotated_at IS NOT NULL FROM identity.refresh r JOIN identity.session s ON r.session_id=s.id WHERE r.digest=$1")
             .bind(digest.as_slice()).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
         if !active {
             return Err(Error::Denied);
@@ -284,7 +290,7 @@ impl Identity {
             .execute(&mut *tx)
             .await?;
         Self::insert_refresh(&mut tx, id, &tokens.refresh).await?;
-        sqlx::query("UPDATE identity.session SET access_digest=$2,last_active=now(),idle_expiry=least(absolute_expiry,now()+make_interval(secs=>$3)),access_expiry=least(absolute_expiry,now()+make_interval(secs=>$4)) WHERE id=$1")
+        sqlx::query("UPDATE identity.session SET access_digest=$2,last_active=statement_timestamp(),idle_expiry=least(absolute_expiry,statement_timestamp()+make_interval(secs=>$3)),access_expiry=least(absolute_expiry,statement_timestamp()+make_interval(secs=>$4)) WHERE id=$1")
             .bind(id).bind(crypto::digest("access", &tokens.access)?.as_slice())
             .bind(f64::from(self.policy.idle_seconds)).bind(f64::from(self.policy.access_seconds)).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -335,6 +341,30 @@ impl Identity {
         Ok(crate::execution::Principal(principal))
     }
 
+    /// Keeps revocation and principal changes ordered with an already admitted command.
+    pub async fn financial_command(
+        &self,
+        access: &str,
+        actor: crate::execution::Principal,
+    ) -> Result<Transaction<'static, Postgres>> {
+        let auth = self.authenticate(access).await?;
+        let mut gate = self.db.begin().await?;
+        sqlx::query("SELECT id FROM identity.users WHERE id=$1 FOR SHARE")
+            .bind(auth.user)
+            .fetch_one(&mut *gate)
+            .await?;
+        Self::confirm_session(&mut gate, auth).await?;
+        let principal: Option<Uuid> =
+            sqlx::query_scalar("SELECT identity.lock_financial_principal($1)")
+                .bind(auth.user)
+                .fetch_one(&mut *gate)
+                .await?;
+        if principal != Some(actor.0) {
+            return Err(Error::Denied);
+        }
+        Ok(gate)
+    }
+
     pub async fn watchlists(&self, auth: Authenticated) -> Result<Vec<Watchlist>> {
         Ok(sqlx::query_as(
             "SELECT id,name FROM identity.watchlist WHERE user_id=$1 ORDER BY name,id LIMIT 5",
@@ -382,6 +412,40 @@ impl Identity {
             .bind(target)
             .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn watchlist_items(&self, auth: Authenticated, list: Uuid) -> Result<Vec<Uuid>> {
+        Ok(sqlx::query_scalar("SELECT listing_id FROM identity.watchlist_item WHERE user_id=$1 AND watchlist_id=$2 ORDER BY listing_id LIMIT 100")
+            .bind(auth.user).bind(list).fetch_all(&self.db).await?)
+    }
+
+    pub async fn set_watchlist_item(
+        &self,
+        auth: Authenticated,
+        list: Uuid,
+        listing: Uuid,
+        add: bool,
+    ) -> Result<()> {
+        if listing.is_nil() {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.db.begin().await?;
+        Self::lock_user(&mut tx, auth.user).await?;
+        Self::confirm_session(&mut tx, auth).await?;
+        if add {
+            let inserted = sqlx::query("INSERT INTO identity.watchlist_item(user_id,watchlist_id,listing_id)
+                SELECT $1,$2,$3 WHERE EXISTS(SELECT FROM identity.watchlist WHERE user_id=$1 AND id=$2)
+                AND (SELECT count(*) FROM identity.watchlist_item WHERE user_id=$1 AND watchlist_id=$2)<100
+                ON CONFLICT DO NOTHING").bind(auth.user).bind(list).bind(listing).execute(&mut *tx).await?;
+            if inserted.rows_affected() != 1 {
+                return Err(Error::Denied);
+            }
+        } else {
+            sqlx::query("DELETE FROM identity.watchlist_item WHERE user_id=$1 AND watchlist_id=$2 AND listing_id=$3")
+                .bind(auth.user).bind(list).bind(listing).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }

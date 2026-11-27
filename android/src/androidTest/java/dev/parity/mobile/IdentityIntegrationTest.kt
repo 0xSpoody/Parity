@@ -52,4 +52,84 @@ class IdentityIntegrationTest {
         val request = JSONObject().put("email", "android-network-probe@example.test")
         assertTrue(api.post("register", request).getBoolean("accepted"))
     }
+
+    @Test fun encryptedSessionRequiresNativeCredentialAndClearsAcrossAccounts() = runBlocking {
+        val arguments = InstrumentationRegistry.getArguments()
+        val pin = arguments.getString("nativePin")
+        assumeTrue(BuildConfig.IDENTITY_ENDPOINT.isNotEmpty() && pin != null)
+        val host = InstrumentationRegistry.getInstrumentation()
+        check(requireNotNull(pin).matches(Regex("[0-9]{6,12}")))
+        val context = host.targetContext
+        val automation = host.uiAutomation
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        assertTrue(keyguard.isDeviceSecure)
+        fun shell(command: String) {
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).use { it.readBytes() }
+        }
+        fun visible(text: String): AccessibilityNodeInfo? {
+            fun visit(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                if (node.isVisibleToUser && node.text?.toString() == text) return node
+                for (index in 0 until node.childCount)
+                    node.getChild(index)?.let { visit(it)?.let { match -> return match } }
+                return null
+            }
+            return automation.rootInActiveWindow?.let(::visit)
+        }
+        val vault = IdentityVault(context)
+        vault.clear()
+        try {
+            ActivityScenario.launch(IdentityActivity::class.java).use {
+                val deadline = SystemClock.uptimeMillis() + 18000
+                var entered = false
+                while (SystemClock.uptimeMillis() < deadline && visible("Welcome to Parity") == null) {
+                    if (!entered && (visible("Enter your PIN") != null || visible("Confirm your PIN") != null ||
+                                visible("Use PIN") != null || visible("Unlock Parity") != null
+                                && automation.rootInActiveWindow?.packageName?.toString() == "com.android.systemui")) {
+                        visible("Use PIN")?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        SystemClock.sleep(350)
+                        shell("input text $pin")
+                        shell("input keyevent 66")
+                        entered = true
+                    }
+                    SystemClock.sleep(200)
+                }
+                assertTrue("Native credential confirmation must unlock the app", visible("Welcome to Parity") != null)
+                val first = "12".repeat(32)
+                val second = "34".repeat(32)
+                vault.write(first)
+                val disk = context.getSharedPreferences("identity_vault_v1", 0).getString("encrypted", "").orEmpty()
+                assertTrue(disk.isNotEmpty() && first !in disk)
+                assertEquals(first, IdentityVault(context).read())
+                vault.clear()
+                assertTrue(!IdentityVault(context).hasSession)
+                vault.write(second)
+                assertEquals(second, IdentityVault(context).read())
+                val fixtureFile = context.filesDir.resolve("identity-instrumentation-private.json")
+                if (arguments.getString("serverRestore") == "true") {
+                    val fixture = try { JSONObject(fixtureFile.readText()) } finally { fixtureFile.delete() }
+                    val api = IdentityApi(identityClient(context), BuildConfig.IDENTITY_ENDPOINT)
+                    val initial = IdentitySession(api, vault)
+                    val firstAccount = fixture.getJSONObject("first")
+                    initial.accept(firstAccount)
+                    assertEquals("android-restore-a@example.test", initial.call("status").getString("email"))
+                    initial.lock()
+                    assertTrue(runCatching { initial.call("status") }.exceptionOrNull() is IdentityFailure)
+                    val restored = IdentitySession(api, IdentityVault(context))
+                    restored.restore()
+                    assertEquals("android-restore-a@example.test", restored.call("status").getString("email"))
+                    val stale = runCatching { api.post("status", bearer = firstAccount.getString("access")) }.exceptionOrNull()
+                    assertEquals(401, (stale as? IdentityFailure)?.code)
+                    restored.call("logout")
+                    restored.forget()
+                    assertTrue(!IdentityVault(context).hasSession)
+                    restored.accept(fixture.getJSONObject("second"))
+                    assertEquals("android-restore-b@example.test", restored.call("status").getString("email"))
+                    restored.call("logout")
+                    restored.forget()
+                }
+            }
+        } finally {
+            vault.clear()
+        }
+    }
 }

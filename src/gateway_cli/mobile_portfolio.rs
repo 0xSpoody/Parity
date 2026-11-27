@@ -411,12 +411,22 @@ impl Api {
         }
     }
 
-    async fn permit_market(&self) -> Result<()> {
+    pub(super) async fn permit_market(&self) -> Result<()> {
         let grants:i64=sqlx::query_scalar("SELECT count(DISTINCT use_code) FROM source.dataset_permission
             WHERE dataset_id=$1 AND scope_code='mobile-portfolio' AND use_code IN ('derive','display')
             AND decision='allow' AND effective_during @> statement_timestamp() AND recorded_during @> statement_timestamp()")
             .bind(SOURCE.dataset).fetch_one(&self.pool).await?;
         ensure!(grants == 2, p::Fault::Scope);
+        Ok(())
+    }
+
+    pub(super) async fn permit_account(&self, account: Account, actor: Principal) -> Result<()> {
+        let book = self
+            .books
+            .iter()
+            .find(|book| book.scope.account == account && book.actor == actor)
+            .ok_or(p::Fault::Scope)?;
+        self.authorize(book.scope, actor).await?;
         Ok(())
     }
 

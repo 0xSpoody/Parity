@@ -360,7 +360,7 @@ impl Server {
         })
         .await??;
         self.metrics.opened.fetch_add(1, Ordering::Relaxed);
-        run(Wss(socket), session, self.limits, &self.metrics).await?;
+        run(Wss(socket), session, self.limits, &self.metrics, None).await?;
         self.metrics.graceful.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -381,6 +381,29 @@ trait Frames {
 }
 
 struct Wss<S>(WebSocketStream<S>);
+
+pub async fn serve_private(
+    stream: hyper::upgrade::Upgraded,
+    session: Session,
+    limits: SocketLimits,
+    metrics: &SocketMetrics,
+    mut lease: crate::identity::financial::PrivateLease,
+) -> Result<()> {
+    metrics.opened.fetch_add(1, Ordering::Relaxed);
+    let socket = WebSocketStream::from_raw_socket(
+        hyper_util::rt::TokioIo::new(stream),
+        tokio_tungstenite::tungstenite::protocol::Role::Server,
+        Some(config(MAX_INBOUND)),
+    )
+    .await;
+    let result = run(Wss(socket), session, limits, metrics, Some(&mut lease)).await;
+    if result.is_ok() {
+        metrics.graceful.fetch_add(1, Ordering::Relaxed);
+    } else {
+        metrics.failed.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Frames for Wss<S> {
     async fn receive(&mut self) -> Result<Frame> {
@@ -414,6 +437,7 @@ async fn run(
     session: Session,
     limits: SocketLimits,
     metrics: &SocketMetrics,
+    mut lease: Option<&mut crate::identity::financial::PrivateLease>,
 ) -> Result<()> {
     let mut heartbeat = interval(limits.heartbeat);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -421,6 +445,12 @@ async fn run(
     let mut latest_command = Instant::now() - Duration::from_millis(50);
     loop {
         let output = tokio::select! {
+            _=async {
+                match lease.as_deref_mut() {
+                    Some(lease)=>lease.revoked().await,
+                    None=>std::future::pending().await,
+                }
+            }, if lease.is_some()=>break,
             read=socket.receive()=>{
                 match read? {
                     Frame::Closed=>break,
@@ -429,7 +459,8 @@ async fn run(
                         ensure!(latest_command.elapsed() >= Duration::from_millis(20), "command rate");
                         latest_command=Instant::now();
                         let result=session.decode(&bytes).map_err(|_|StatusCode::Malformed).and_then(|cmd|session.subscribe(cmd));
-                        if let Err(reason)=result && let Some(error)=session.error(reason) && session.allowed() {
+                        if let Err(reason)=result && let Some(error)=session.error(reason) && session.allowed()
+                            && lease.as_deref().is_none_or(|lease| lease.valid()) {
                             timeout(limits.write,socket.send(session.encode(&error)?)).await??;
                         }
                     }
@@ -444,6 +475,9 @@ async fn run(
             }
             output=next(&session)=>output,
         };
+        if !lease.as_deref().is_none_or(|lease| lease.valid()) {
+            break;
+        }
         if output.envelope.kind != RESYNC && !session.allowed() {
             continue;
         }

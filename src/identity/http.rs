@@ -94,7 +94,7 @@ struct Input {
     recovery: bool,
 }
 
-fn bearer(headers: &HeaderMap) -> Result<&str> {
+pub fn bearer(headers: &HeaderMap) -> Result<&str> {
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let token = auth
         .next()

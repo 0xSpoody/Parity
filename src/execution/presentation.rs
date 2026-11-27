@@ -83,6 +83,22 @@ pub struct AuditEvent {
 }
 
 impl ExecutionStore {
+    /// Current read grants used at mobile connection and discovery boundaries.
+    pub async fn mobile_listings(&self, actor: Principal, account: Account) -> Result<Vec<Uuid>> {
+        let listings = sqlx::query_scalar(
+            "SELECT listing FROM execution.account_grant
+             WHERE tenant=$1 AND account=$2 AND principal=$3 AND may_read AND NOT revoked
+             AND expires_at>statement_timestamp() ORDER BY listing LIMIT 2049",
+        )
+        .bind(account.tenant)
+        .bind(account.id)
+        .bind(actor.0)
+        .fetch_all(&self.pool)
+        .await?;
+        ensure!((1..=2048).contains(&listings.len()), Denial::Unauthorized);
+        Ok(listings)
+    }
+
     pub async fn mobile_orders(
         &self,
         actor: Principal,

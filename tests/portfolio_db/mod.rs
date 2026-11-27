@@ -350,6 +350,35 @@ fn expect(error: anyhow::Error, fault: Fault) {
     assert_eq!(error.downcast_ref::<Fault>(), Some(&fault), "{error:?}");
 }
 
+struct RestartedPortfolioCluster {
+    control: String,
+    data: String,
+}
+
+impl Drop for RestartedPortfolioCluster {
+    fn drop(&mut self) {
+        if !Path::new(&self.data).join("postmaster.pid").exists() {
+            return;
+        }
+        // The restarted server can inherit Windows Cargo capture handles.
+        // Stop it before the launcher tries to read EOF from the test process.
+        let output = Command::new(&self.control)
+            .args(["stop", "-D", &self.data, "-m", "fast", "-w", "-t", "20"])
+            .output();
+        let stopped = output.as_ref().is_ok_and(|result| result.status.success());
+        if let Ok(output) = output {
+            eprint!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        if !std::thread::panicking() {
+            assert!(stopped, "restarted portfolio test cluster did not stop");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run only with scripts/test-db.ps1 -Portfolio on a fresh disposable cluster"]
 async fn durable_portfolio() {
@@ -696,9 +725,14 @@ async fn durable_portfolio() {
             .starts_with("parity-db-")
     );
     let directory = Path::new(&pgdata).parent().unwrap();
+    assert_eq!(Path::new(&pgdata).file_name().unwrap(), "data");
+    let cluster = RestartedPortfolioCluster {
+        control,
+        data: pgdata.clone(),
+    };
     let control_log = std::fs::File::create(directory.join("portfolio-restart.log")).unwrap();
     assert!(
-        Command::new(control)
+        Command::new(&cluster.control)
             .args([
                 "restart", "-D", &pgdata, "-m", "fast", "-w", "-t", "20", "-l"
             ])
@@ -741,7 +775,7 @@ async fn durable_portfolio() {
     let migrated: (i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM public._sqlx_migrations WHERE success),
         (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),(SELECT count(*) FROM portfolio_migrations._sqlx_migrations WHERE success)")
         .fetch_one(&admin).await.unwrap();
-    assert_eq!(migrated, (14, 3, 2));
+    assert_eq!(migrated, (14, 4, 2));
     sqlx::query("UPDATE portfolio.book SET version=8 WHERE id=$1")
         .bind(scope.portfolio)
         .execute(&admin)

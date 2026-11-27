@@ -17,7 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Arguments)]
 pub struct Args {
     #[arg(long, default_value = "127.0.0.1:8794")]
-    listen: SocketAddr,
+    pub(super) listen: SocketAddr,
     #[arg(long)]
     cert: PathBuf,
     #[arg(long)]
@@ -35,7 +35,7 @@ pub struct Args {
     #[arg(long)]
     hybrid_tls: bool,
     #[arg(long)]
-    tls_diagnostics: bool,
+    pub(super) tls_diagnostics: bool,
 }
 
 fn keyring() -> Result<Keyring> {
@@ -75,7 +75,26 @@ pub async fn migrate() -> Result<()> {
     identity::migrate_isolated(&mut conn).await
 }
 
-pub async fn run(args: Args) -> Result<()> {
+pub(super) struct Runtime {
+    pub identity: Arc<Identity>,
+    pub router: Router,
+    pub tls: Arc<rustls::ServerConfig>,
+}
+
+pub(super) fn maintenance(identity: Arc<Identity>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(60));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if identity.prune_ephemeral().await.is_err() {
+                log::warn!("identity ephemeral maintenance unavailable");
+            }
+        }
+    })
+}
+
+pub(super) async fn configure(args: &Args) -> Result<Runtime> {
     ensure!(
         args.listen.ip().is_loopback(),
         "identity pilot requires a loopback listener"
@@ -141,18 +160,24 @@ pub async fn run(args: Args) -> Result<()> {
     } else {
         gateway::transport::server_tls(&args.cert, &args.key)?
     };
+    Ok(Runtime {
+        router: Api::new(identity.clone(), google).router(),
+        identity,
+        tls,
+    })
+}
+
+pub async fn run(args: Args) -> Result<()> {
+    let runtime = configure(&args).await?;
     let listener = TcpListener::bind(args.listen).await?;
     println!(
         "Parity identity pilot listening on {}",
         listener.local_addr()?
     );
-    serve(
-        Api::new(identity, google).router(),
-        listener,
-        tls,
-        args.tls_diagnostics,
-    )
-    .await
+    let cleanup = maintenance(runtime.identity);
+    let result = serve(runtime.router, listener, runtime.tls, args.tls_diagnostics).await;
+    cleanup.abort();
+    result
 }
 
 async fn serve(
@@ -188,7 +213,7 @@ async fn serve(
                     let connection = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(5))
                         .max_headers(24).max_buf_size(8192)
-                        .serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+                        .serve_connection(TokioIo::new(tls), TowerToHyperService::new(router)).with_upgrades();
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = &mut connection => (),

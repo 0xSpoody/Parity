@@ -13,7 +13,7 @@ Baseline `4c7609c`. Prior work added the isolated schema, versioned identity API
 - [x] Recorded the execution and historical storage regression results.
 - [x] Recorded the final Android HTTPS result and prepared the reviewed local checkpoint.
 
-The synthetic identity pilot is ready for owner review. Identity-backed financial routing and full native sign-in and restoration qualification remain open. The pilot and existing synthetic fixture remain separate.
+This report records the original isolated pilot. The next review records integrated financial authorization, native session evidence and the database inventory. [Final integration and database audit](SECURITY_DATABASE_AUDIT.md)
 
 Run artifacts and failed attempts are kept in `target/identity-security/`. This file will record the exact results that apply to the reviewed source.
 

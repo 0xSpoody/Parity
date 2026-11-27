@@ -36,6 +36,7 @@ struct Cli {
 enum Operation {
     Serve(Serve),
     MobileFixture(mobile::Args),
+    MobileIdentity(mobile::IdentityArgs),
     Identity(identity::Args),
     IdentityMigrate,
     Client(Client),
@@ -98,6 +99,7 @@ async fn main() -> Result<()> {
     match Cli::parse().operation {
         Operation::Serve(args) => serve(args).await,
         Operation::MobileFixture(args) => mobile::run(args).await,
+        Operation::MobileIdentity(args) => mobile::run_identity(args).await,
         Operation::Identity(args) => identity::run(args).await,
         Operation::IdentityMigrate => identity::migrate().await,
         Operation::Client(args) => client(args).await,

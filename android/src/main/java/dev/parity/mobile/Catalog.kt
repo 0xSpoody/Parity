@@ -77,8 +77,12 @@ private fun JSONObject.asset() = Asset(
 
 class FixtureError(val code: Int, val kind: String) : Exception(kind)
 
-/** There is no configurable endpoint or broker client in this artifact. */
-class FixtureApi(private val client: OkHttpClient) {
+/** Shared loopback mobile protocol. The identity client supplies a real bearer per call. */
+class FixtureApi(
+    private val client: OkHttpClient,
+    private val base: String = CATALOG_URL,
+    private val authorization: suspend () -> String = { FIXTURE_AUTH },
+) {
     suspend fun health(): MarketScope {
         val body = get("health")
         val execution = body.getString("execution")
@@ -110,16 +114,22 @@ class FixtureApi(private val client: OkHttpClient) {
     internal suspend fun execution(operation: JSONObject, session: String?): Any =
         transfer("execution", emptyMap(), 65_536, operation, session)
 
+    internal suspend fun watchlist(id: String, change: JSONObject? = null): List<Asset> {
+        val safeId = UUID.fromString(id)
+        val rows = (transfer("watchlists/$safeId", emptyMap(), 65_536, change, null) as JSONObject).getJSONArray("rows")
+        return List(rows.length()) { rows.getJSONObject(it).asset() }
+    }
+
     internal suspend fun portfolioStream(
-        lease: String, epoch: UUID, after: Long, market: Long, consume: suspend (JSONObject) -> Unit,
+        lease: String?, epoch: UUID, after: Long, market: Long, consume: suspend (JSONObject) -> Unit,
     ) {
         val id = UUID.randomUUID().toString()
-        val url = "$CATALOG_URL/portfolio/stream".toHttpUrl().newBuilder()
+        val url = "$base/portfolio/stream".toHttpUrl().newBuilder()
             .addQueryParameter("epoch", epoch.toString()).addQueryParameter("after", after.toString())
             .addQueryParameter("market", market.toString()).build()
         val stream = Channel<JSONObject>(4)
-        val request = Request.Builder().url(url).header("Authorization", FIXTURE_AUTH)
-            .header("X-Request-ID", id).header("X-Fixture-Session", lease).build()
+        val request = Request.Builder().url(url).header("Authorization", authorization())
+            .header("X-Request-ID", id).apply { lease?.let { header("X-Fixture-Session", it) } }.build()
         val call = client.newCall(request)
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: java.io.IOException) { stream.close(e) }
@@ -149,15 +159,19 @@ class FixtureApi(private val client: OkHttpClient) {
         }
     }
 
-    private suspend fun transfer(path: String, query: Map<String, String?>, maxBytes: Long, operation: JSONObject?, session: String?): Any =
-        suspendCancellableCoroutine { continuation ->
-        val endpoint = "$CATALOG_URL/$path".toHttpUrl().newBuilder().apply {
+    private suspend fun transfer(path: String, query: Map<String, String?>, maxBytes: Long, operation: JSONObject?, session: String?): Any {
+        val bearer = authorization()
+        return suspendCancellableCoroutine { continuation ->
+        val endpoint = "$base/$path".toHttpUrl().newBuilder().apply {
             query.forEach { (key, value) -> if (value != null) addQueryParameter(key, value) }
         }.build()
         val id = UUID.randomUUID().toString()
-        val request = Request.Builder().url(endpoint).header("Authorization", FIXTURE_AUTH).header("X-Request-ID", id)
-        if (operation != null) request.post(JSONObject().put("version", 1).put("request_id", id)
-            .put("request", operation).toString().toRequestBody("application/json".toMediaType()))
+        val request = Request.Builder().url(endpoint).header("Authorization", bearer).header("X-Request-ID", id)
+        if (operation != null) {
+            val document = if (path == "execution") JSONObject().put("version", 1).put("request_id", id)
+                .put("request", operation) else operation
+            request.post(document.toString().toRequestBody("application/json".toMediaType()))
+        }
         if (session != null) request.header("X-Fixture-Session", session)
         val call = client.newCall(request.build())
         continuation.invokeOnCancellation { call.cancel() }
@@ -178,6 +192,7 @@ class FixtureApi(private val client: OkHttpClient) {
                 }
             }
         })
+        }
     }
 }
 

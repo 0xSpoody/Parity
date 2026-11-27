@@ -12,7 +12,10 @@ param(
     [ValidateSet('Lifecycle','Split','Combined','Mixed','Emulator')] [string] $VerifyPortfolio,
     [ValidatePattern('^emulator-\d+$')] [string] $PortfolioEmulator = 'emulator-5554',
     [ValidatePattern('^[a-z0-9-]+$')] [string] $PortfolioArtifacts = 'emulator-release',
-    [switch] $VerifyChartFaults
+    [switch] $VerifyChartFaults,
+    [switch] $VerifyIdentity,
+    [string] $IdentityCa,
+    [ValidatePattern('^emulator-\d+$')] [string] $IdentityEmulator
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -38,6 +41,8 @@ function Run-Checked([string] $Exe, [string[]] $Parameters) {
 Push-Location -LiteralPath $repo
 try {
     if ($VerifyChartFaults -and -not $Charts) { throw 'Chart fault verification requires -Charts' }
+    if ($VerifyIdentity -and (-not $Execution -or $VerifyExecution -or $VerifyPortfolio -or $VerifyChartFaults)) { throw 'Identity verification needs its own execution fixture' }
+    if ($IdentityEmulator -and -not $VerifyIdentity) { throw 'Select identity verification for the emulator restoration test' }
     if ($VerifyChartFaults -and $VerifyExecution) { throw 'Run one fixture verification per cluster' }
     if ($VerifyPortfolio -and (-not $Execution -or $VerifyExecution -or $VerifyChartFaults)) { throw 'Run portfolio verification with its own execution fixture' }
     if ($VerifyPortfolio -eq 'Mixed' -and -not $Charts) { throw 'Mixed portfolio verification requires charts and historical ingestion' }
@@ -48,6 +53,16 @@ try {
     $cert = (Resolve-Path -LiteralPath $Certificate).Path
     $key = (Resolve-Path -LiteralPath $PrivateKey).Path
     $exe = (Resolve-Path -LiteralPath $Binary).Path
+    if ($VerifyIdentity) {
+        $build = Run-Checked 'cargo' @('test','--locked','--offline','--release','--test','security_integration','--no-run','--message-format=json')
+        $identityRunner = $build | ForEach-Object {
+            if ($_ -is [string] -and $_.StartsWith('{')) {
+                $artifact = $_ | ConvertFrom-Json
+                if ($artifact.target.name -eq 'security_integration' -and $artifact.executable) { $artifact.executable }
+            }
+        } | Select-Object -Last 1
+        if (-not $identityRunner -or -not (Test-Path -LiteralPath $identityRunner -PathType Leaf)) { throw 'Identity regression binary unavailable' }
+    }
     New-Item -ItemType Directory -Path $root | Out-Null
     [IO.File]::WriteAllText($credentialFile, $password)
     Run-Checked (Join-Path $PgBin 'initdb.exe') @('-D',$data,'-U','parity_test_admin','--auth=scram-sha-256',"--pwfile=$credentialFile",'--encoding=UTF8','--locale=C','--no-instructions')
@@ -94,11 +109,42 @@ try {
         Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $history"))
         Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $authority"))
     }
-    if ($VerifyChartFaults -or $VerifyExecution -or $VerifyPortfolio) {
+    if ($VerifyIdentity) {
+        $identityDb = 'parity_test_' + [Guid]::NewGuid().ToString('N')
+        $identityPw = [Guid]::NewGuid().ToString('N')
+        $identityBytes = [byte[]]::new(32)
+        $identityRandom = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $identityRandom.GetBytes($identityBytes) } finally { $identityRandom.Dispose() }
+        $identityMaterial = ([BitConverter]::ToString($identityBytes)).Replace('-','').ToLowerInvariant()
+        $extra = @{
+            PARITY_IDENTITY_MIGRATION_URL=("postgresql://parity_test_admin:{0}@127.0.0.1:{1}/{2}" -f $password,$port,$identityDb)
+            PARITY_IDENTITY_DATABASE_URL=("postgresql://parity_identity_test:{0}@127.0.0.1:{1}/{2}" -f $identityPw,$port,$identityDb)
+            PARITY_IDENTITY_KEYS="1:$identityMaterial"
+            PARITY_GOOGLE_WEB_CLIENT_ID=$null
+        }
+        foreach ($name in $extra.Keys) {
+            $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
+            [Environment]::SetEnvironmentVariable($name,$extra[$name],'Process')
+        }
+        Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $identityDb"))
+        Run-Checked $psql ($db + @('-d',$identityDb,'-f','bootstrap/roles.sql'))
+        Run-Checked $exe @('identity-migrate')
+        Run-Checked $psql ($db + @('-d',$identityDb,'-c',"CREATE ROLE parity_identity_test LOGIN PASSWORD '$identityPw'; GRANT parity_identity TO parity_identity_test"))
+        $identityList = Join-Path $root 'password-blocklist.txt'
+        [IO.File]::WriteAllText($identityList, 'a known compromised password')
+        $identityTrust = if ($IdentityCa) { (Resolve-Path -LiteralPath $IdentityCa).Path } else { $cert }
+    }
+    if ($VerifyChartFaults -or $VerifyExecution -or $VerifyPortfolio -or $VerifyIdentity) {
+        # Run a private copy so Windows permits an independent Cargo rebuild.
+        $fixtureBinary = Join-Path $root 'parity-gateway.exe'
+        Copy-Item -LiteralPath $exe -Destination $fixtureBinary
         $stdout = Join-Path $root 'gateway.log'
         $stderr = Join-Path $root 'gateway-errors.log'
         $arguments = 'mobile-fixture --cert "{0}" --key "{1}" --rate {2} --seconds {3}' -f $cert,$key,$Rate,$Seconds
-        $gateway = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru `
+        if ($VerifyIdentity) {
+            $arguments = 'mobile-identity --cert "{0}" --key "{1}" --rate {2} --seconds {3} --password-blocklist "{4}"' -f $cert,$key,$Rate,$Seconds,$identityList
+        }
+        $gateway = Start-Process -FilePath $fixtureBinary -ArgumentList $arguments -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         try {
             $until = [DateTime]::UtcNow.AddSeconds(35)
@@ -109,7 +155,33 @@ try {
             } until ($ready -or [DateTime]::UtcNow -ge $until)
             if (-not $ready) { throw 'Mobile verification fixture did not become ready' }
             $python = Get-Command python -CommandType Application | Select-Object -First 1 -ExpandProperty Source
-            if ($VerifyChartFaults) {
+            if ($VerifyIdentity) {
+                $name = 'PARITY_SECURITY_TEST_CA'
+                $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
+                [Environment]::SetEnvironmentVariable($name,$identityTrust,'Process')
+                $identityPin = $null
+                try {
+                    if ($IdentityEmulator) {
+                        $credential = & adb -s $IdentityEmulator shell dumpsys lock_settings | Select-String 'CredentialType:' | Select-Object -First 1
+                        if ($credential -notmatch 'NONE') { throw 'Existing emulator lock credential must be preserved' }
+                        $identityPin = (Get-Random -Minimum 100000 -Maximum 999999).ToString()
+                        & adb -s $IdentityEmulator shell locksettings set-pin $identityPin | Out-Null
+                        if ($LASTEXITCODE) { throw 'Could not set temporary emulator credential' }
+                        Run-Checked 'adb' @('-s',$IdentityEmulator,'reverse','tcp:8794','tcp:8794')
+                        $android = @{PARITY_SECURITY_EMULATOR=$IdentityEmulator; PARITY_SECURITY_EMULATOR_PIN=$identityPin}
+                        foreach ($name in $android.Keys) {
+                            $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
+                            [Environment]::SetEnvironmentVariable($name,$android[$name],'Process')
+                        }
+                    }
+                    Run-Checked $identityRunner @('--ignored','--nocapture')
+                } finally {
+                    if ($identityPin) {
+                        & adb -s $IdentityEmulator shell locksettings clear --old $identityPin | Out-Null
+                        & adb -s $IdentityEmulator reverse --remove tcp:8794 | Out-Null
+                    }
+                }
+            } elseif ($VerifyChartFaults) {
                 Run-Checked $python @('scripts/check-mobile-charts.py','--ca',$cert,'--faults',$psql)
                 if (-not $gateway.WaitForExit(10000) -or $gateway.ExitCode -ne 0) { throw 'Chart fixture did not close after revocation' }
             } elseif ($VerifyPortfolio -eq 'Emulator') {
