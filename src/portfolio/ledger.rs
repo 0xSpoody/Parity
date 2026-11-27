@@ -1003,7 +1003,7 @@ fn apply_trade(
     Ok((if units > 0 { sub(0, amount)? } else { amount }, charge))
 }
 
-fn active_events<'a>(
+pub(super) fn active_events<'a>(
     events: impl IntoIterator<Item = (&'a Event, DateTime<Utc>)>,
     effective_through: DateTime<Utc>,
     recorded_through: DateTime<Utc>,

@@ -118,6 +118,16 @@ impl PortfolioStore {
         writing: bool,
     ) -> Result<(Transaction<'static, Postgres>, Head)> {
         let mut tx = self.pool.begin().await?;
+        let head = Self::lock_book(&mut tx, scope, actor, writing).await?;
+        Ok((tx, head))
+    }
+
+    async fn lock_book(
+        tx: &mut PgConnection,
+        scope: Scope,
+        actor: Principal,
+        writing: bool,
+    ) -> Result<Head> {
         let lock = if writing { " FOR UPDATE" } else { " FOR SHARE" };
         let statement = format!(
             "SELECT policy,version,effective_at,effective_order,effective_root,unsupported,
@@ -138,7 +148,61 @@ impl PortfolioStore {
             .fetch_one(&mut *tx)
             .await?;
         ensure!(permitted, Fault::Scope);
-        Ok((tx, head))
+        Ok(head)
+    }
+
+    pub(super) async fn analytical_journals(
+        &self,
+        scopes: &[Scope],
+        actor: Principal,
+    ) -> Result<Vec<super::analytics::CapturedJournal>> {
+        use std::collections::HashSet;
+
+        ensure!((1..=32).contains(&scopes.len()), Fault::Scope);
+        let mut ordered = scopes.to_vec();
+        ordered.sort_unstable_by_key(|scope| scope.portfolio);
+        let tenant = ordered[0].account.tenant;
+        let mut accounts = HashSet::with_capacity(ordered.len());
+        ensure!(
+            ordered
+                .windows(2)
+                .all(|pair| pair[0].portfolio != pair[1].portfolio)
+                && ordered.iter().all(
+                    |scope| scope.account.tenant == tenant && accounts.insert(scope.account.id)
+                ),
+            Fault::Scope
+        );
+        let mut tx = self.pool.begin().await?;
+        let mut captures = Vec::with_capacity(ordered.len());
+        let mut count = 0_i64;
+        for scope in ordered {
+            let head = Self::lock_book(&mut tx, scope, actor, false).await?;
+            count = count.checked_add(head.version).ok_or(Fault::Overflow)?;
+            ensure!(count <= 100_000, Fault::RepairLimit);
+            captures.push(super::analytics::CapturedJournal {
+                revision: super::analytics::BookRevision {
+                    scope,
+                    version: head.version,
+                },
+                policy: head.policy()?,
+                entries: complete_journal(&mut tx, scope.portfolio, head.version).await?,
+            });
+        }
+        tx.commit().await?;
+        Ok(captures)
+    }
+
+    pub(super) async fn check_analytical_publication(
+        &self,
+        revisions: &[super::analytics::BookRevision],
+        actor: Principal,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for revision in revisions {
+            Self::lock_book(&mut tx, revision.scope, actor, false).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn append(&self, scope: Scope, actor: Principal, event: &Event) -> Result<Receipt> {

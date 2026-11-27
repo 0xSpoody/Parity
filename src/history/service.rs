@@ -116,6 +116,10 @@ pub struct Access {
 }
 
 impl Access {
+    pub(crate) fn account(&self) -> Uuid {
+        self.account
+    }
+
     pub fn new(
         account: Uuid,
         source_scope: String,

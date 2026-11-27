@@ -734,8 +734,230 @@ async fn durable_portfolio() {
         .await
         .unwrap();
     assert_eq!(restarted.snapshot(scope, actor).await.unwrap().0, 7);
+    verify_analytics_authority(
+        &restarted,
+        &admin,
+        (scope, other),
+        actor,
+        reader,
+        key,
+        terms,
+    )
+    .await;
     println!(
         "PASS durable portfolio, exact fill lineage, correction and reversal replay, reconciliation, scope and permissions"
+    );
+}
+
+async fn verify_analytics_authority(
+    store: &PortfolioStore,
+    admin: &PgPool,
+    (scope, other): (Scope, Scope),
+    actor: Principal,
+    revoked: Principal,
+    key: PositionKey,
+    terms: Terms,
+) {
+    use parity_db::{
+        analytics::{Method, SeriesKey, SessionKind},
+        history::{Access, GrantUse, HistoryService, ObservationId},
+        market_data::Source,
+        portfolio::analytics::{
+            AnalyticalUse, HistoricalEvidence, HistoricalRequest, Issue, Knowledge,
+            ReportingCurrency, SourceUse,
+        },
+    };
+    let cuts = [time(99), time(500)];
+    let known = Utc::now();
+    let currency = ReportingCurrency {
+        id: terms.currency,
+        scale: terms.money_scale,
+    };
+    let request = |scopes| HistoricalRequest {
+        scopes,
+        cuts: &cuts,
+        knowledge: Knowledge::Restated {
+            known_through: known,
+        },
+        currency,
+        evidence: &[],
+        operation: AnalyticalUse::Internal,
+    };
+    let accounts = [scope, other];
+    let only = [scope];
+    let duplicate = [scope, scope];
+    expect(
+        store
+            .historical_valuation(actor, request(&accounts))
+            .await
+            .unwrap_err(),
+        Fault::Scope,
+    );
+    expect(
+        store
+            .historical_valuation(revoked, request(&only))
+            .await
+            .unwrap_err(),
+        Fault::Scope,
+    );
+    expect(
+        store
+            .historical_valuation(actor, request(&duplicate))
+            .await
+            .unwrap_err(),
+        Fault::Scope,
+    );
+
+    let name = format!("parity_history_test_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(admin)
+        .await
+        .unwrap();
+    let options = admin.connect_options().as_ref().clone().database(&name);
+    let authority = PgPool::connect_with(options.clone()).await.unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/0001_reference_source.sql"))
+        .execute(&authority)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO source.provider(id,code,name) VALUES(md5('analytics-provider')::uuid,'analytics-provider','Synthetic provider');
+         INSERT INTO source.dataset(id,provider_id,code,description)
+         VALUES(md5('analytics-market')::uuid,md5('analytics-provider')::uuid,'analytics-market','Synthetic analytics');
+         INSERT INTO source.dataset_permission(dataset_id,use_code,scope_code,decision,terms_ref,effective_during)
+         SELECT md5('analytics-market')::uuid,code,'fixture-analytics','allow','synthetic-only',
+                tstzrange(clock_timestamp()-interval '1 day',NULL,'[)')
+         FROM unnest(ARRAY['query-raw','derive']) AS code"
+    ).execute(&authority).await.unwrap();
+    let (dataset, provider): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id,provider_id FROM source.dataset")
+            .fetch_one(&authority)
+            .await
+            .unwrap();
+    let auth = HistoryService::connect(options.clone(), options, [73; 32])
+        .await
+        .unwrap();
+    let series = SeriesKey {
+        source: Source {
+            provider,
+            dataset,
+            stream: 1,
+        },
+        instrument: key.instrument,
+        listing: key.listing,
+        specification: terms.specification,
+        method: Method::Trades,
+        calendar: id(52),
+        calendar_revision: 1,
+        session_kind: SessionKind::Regular,
+        price_scale: 2,
+        quantity_scale: 0,
+    };
+    let access = Access::new(
+        scope.account.id,
+        "fixture-analytics".into(),
+        Box::new([series]),
+        Box::new([GrantUse::QueryRaw, GrantUse::Derive, GrantUse::Display]),
+    )
+    .unwrap();
+    let evidence = [HistoricalEvidence {
+        account: scope.account,
+        access: &access,
+        authorization: &auth,
+        series: &[SourceUse {
+            series,
+            raw: true,
+            fx_pair: None,
+        }],
+        marks: &[Mark {
+            instrument: key.instrument,
+            listing: key.listing,
+            currency: terms.currency,
+            specification: terms.specification,
+            source: series.source,
+            revision: 0,
+            observation: ObservationId::Capture {
+                epoch: id(55),
+                ordinal: 1,
+            },
+            effective_at: time(400),
+            recorded_at: time(401),
+            fresh_until: time(501),
+            kind: MarkKind::Trade,
+            price: d("11.25"),
+        }],
+        fx: &[],
+    }];
+    let directed = |operation| HistoricalRequest {
+        evidence: &evidence,
+        operation,
+        ..request(&only)
+    };
+    let started = Instant::now();
+    let (read, accounting) = tokio::join!(
+        store.historical_valuation(actor, directed(AnalyticalUse::Internal)),
+        store.snapshot(scope, actor)
+    );
+    let result = read.unwrap();
+    assert_eq!(result.revisions[0].version, accounting.unwrap().0);
+    assert_eq!(result.final_accounts[0].positions[&key].1.value, 5625);
+    assert_eq!(result.points[1].value, Err(Issue::Incomplete)); // missing broker fill charges
+    println!(
+        "ANALYTICS_SQLX two_snapshot_with_four_authority_checks_and_concurrent_account_read_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    sqlx::query(
+        "INSERT INTO portfolio.grant VALUES($1,$2,false,clock_timestamp()+interval '1 hour',false)",
+    )
+    .bind(other.portfolio)
+    .bind(actor.0)
+    .execute(admin)
+    .await
+    .unwrap();
+    let late = cash_event(
+        87300,
+        510,
+        sqlx::query_scalar("SELECT provider FROM execution.account WHERE tenant=$1 AND id=$2")
+            .bind(other.account.tenant)
+            .bind(other.account.id)
+            .fetch_one(admin)
+            .await
+            .unwrap(),
+        terms.currency,
+        "1",
+    );
+    let (both, written) = tokio::join!(
+        store.historical_valuation(
+            actor,
+            HistoricalRequest {
+                scopes: &accounts,
+                ..directed(AnalyticalUse::Internal)
+            }
+        ),
+        store.append(other, Principal(id(44)), &late)
+    );
+    assert_eq!(both.unwrap().revisions.len(), 2);
+    assert!(!written.unwrap().replay);
+    let rejected = store
+        .historical_valuation(actor, directed(AnalyticalUse::Display))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rejected.downcast_ref::<Issue>(),
+        Some(Issue::Unauthorized)
+    ));
+    sqlx::query("UPDATE source.dataset_permission SET recorded_during=tstzrange(lower(recorded_during),transaction_timestamp(),'[)')
+        WHERE use_code='derive' AND upper_inf(recorded_during)")
+        .execute(&authority).await.unwrap();
+    let rejected = store
+        .historical_valuation(actor, directed(AnalyticalUse::Internal))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rejected.downcast_ref::<Issue>(),
+        Some(Issue::Unauthorized)
+    ));
+    println!(
+        "PASS analytical restart, same-account capture, cross-account denial, missing fee coverage, display denial and source revocation"
     );
 }
 

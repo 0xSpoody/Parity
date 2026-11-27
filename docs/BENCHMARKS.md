@@ -87,3 +87,7 @@ The closeout adds an exact one-million-trade Windows diagnostic, queue and journ
 ## Phase 6 Assignment 1 portfolio accounting
 
 Release fixtures evaluate 100, 1,000 and 10,000 positions, selective valuation and equivalent full recalculation, one to 1,000 books sharing an instrument, exact acquisition-lot releases and bounded journal replay. A paired 100-lot weighted workload measures the effect of the exact rebasing shortcut. The Windows PostgreSQL 18.7 fixture separates client-observed authorization and lock wait from isolated server plan timing. It retains both the original empty-position trial and the seeded follow-up. [Results and commands](PHASE_6_ASSIGNMENT_1.md#performance-and-release-status)
+
+## Phase 6 Assignment 2 portfolio analytics
+
+The calculation baseline covers 252 to 2,520 observations and 100 to 10,000 positions. It retains exposure update versus exact repeated calculation, XIRR, rolling risk, covariance, linked attribution, scenarios, concurrent numerical computation and historical correction work. The isolated SQLx fixture exercises account and market-data authorization and keeps its timing distinct from computational kernels. [Results and commands](PHASE_6_ASSIGNMENT_2.md#initial-performance-baseline)

@@ -1,4 +1,5 @@
 mod amount;
+pub mod analytics;
 mod bond;
 mod ledger;
 mod store;

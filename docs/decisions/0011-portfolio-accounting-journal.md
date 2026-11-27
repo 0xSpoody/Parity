@@ -1,6 +1,6 @@
 # ADR 0011 Portfolio accounting journal and projections
 
-**Status** Proposed for Assignment 1 owner review.
+**Status** Accepted for isolated synthetic development. The Assignment 2 entry brief accepts the accounting foundation at `21c4caf`. The reviewed implementation uses the journal, projection transaction, fill evidence bridge and grant boundary described below. Source approval, broader broker reconciliation, mixed-load capacity and production recovery remain open.
 
 Retain the Rust domain boundary and plain PostgreSQL for durable portfolio events. Use separate account-scoped portfolio grants, immutable source identities, versioned analytical policies, and one serialized writer per book. Keep event, receipt and projection updates atomic. Store immutable source and temporal evidence for reconstruction and use bounded inline rebuild for the initial correction workload. Keep indicative valuation in a separate in-process cache supplied by authorized market observations. Preserve the execution account, instrument and listing identities and keep broker statements and order-authorization inputs under their existing authority.
 
