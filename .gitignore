@@ -2,6 +2,9 @@
 /experiments/distribution/target/
 /experiments/messaging/target/
 /experiments/history/target/
+/experiments/elite-chart/build/
+/experiments/elite-chart/.gradle/
+/experiments/elite-chart/.kotlin/
 /.env
 /.env.*
 /.parity-test/

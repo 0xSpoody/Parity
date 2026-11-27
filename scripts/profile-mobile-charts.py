@@ -54,6 +54,7 @@ def main():
                         help="load earlier pages before timing both renderers")
     parser.add_argument("--recover", action="store_true", help="temporarily interrupt the fixture WSS reverse mapping")
     parser.add_argument("--recovery-only", action="store_true", help="skip frame trials and exercise stale/resume")
+    parser.add_argument("--crosshair-split", action="store_true", help="repeat a single crosshair workload with and without tracing")
     args = parser.parse_args()
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
@@ -120,7 +121,12 @@ def main():
     shell("input", "keyevent", "4")
     click("SYN-CURRENCY-OPTION")
     find("Financial chart")
-    shell("input", "swipe", "55", "1650", "55", "1160", "350")
+    if args.crosshair_split:
+        size = shell("wm", "size")
+        display_height = int(re.findall(r"\d+x(\d+)", size)[-1])
+        shell("input", "swipe", "65", str(int(display_height * .80)), "65", str(int(display_height * .36)), "470")
+    else:
+        shell("input", "swipe", "55", "1650", "55", "1160", "350")
     clip = find("Financial chart")
     x1, y1, x2, y2 = clip
     height = y2 - y1
@@ -134,6 +140,59 @@ def main():
     for _ in range(args.warm_pages):
         click("Load older")
         sleep(.4)
+
+    if args.crosshair_split:
+        volume = find("Volume")
+        chips_y = (volume[1] + volume[3]) // 2
+        shell("input", "swipe", str(x2 - min(145, width // 5)), str(chips_y), str(x1 + 110), str(chips_y), "430")
+        click("SMA 9")
+        click("EMA 9")
+        click("Crosshair")
+        x = x1 + int(width * .20)
+        to_x = x1 + int(width * .68)
+        y = y1 + int(height * .45)
+        gestures = [f"input swipe {a} {b} {c} {b} 400" for a, b, c in [(x, y, to_x), (to_x, y, x)] * 6]
+        report = {}
+        for label, traced in [("a1", False), ("b1", True), ("b2", True), ("a2", False)]:
+            remote = f"/data/misc/perfetto-traces/parity-crosshair-{label}.pftrace"
+            tracing = None
+            if traced:
+                config = f'''buffers {{ size_kb: 16384 fill_policy: RING_BUFFER }}
+duration_ms: 8500
+data_sources {{ config {{ name: "android.surfaceflinger.frametimeline" }} }}
+data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
+    ftrace_events: "sched/sched_switch" ftrace_events: "sched/sched_waking"
+    atrace_categories: "gfx" atrace_categories: "view" atrace_categories: "input"
+    atrace_apps: "{APP}" }} }} }}
+'''
+                tracing = subprocess.Popen(["adb", "-s", args.serial, "shell", "perfetto", "--txt", "-c", "-", "-o", remote],
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                tracing.stdin.write(config.encode())
+                tracing.stdin.close()
+            try:
+                sleep(.5)
+                shell("dumpsys", "gfxinfo", APP, "reset")
+                started = monotonic()
+                shell("sh", "-c", "'" + "; ".join(gestures) + "'", timeout=40)
+                elapsed = monotonic() - started
+                sleep(.25)
+                gfx = shell("dumpsys", "gfxinfo", APP, "framestats")
+                (out / f"{label}-framestats.txt").write_text(gfx, encoding="utf-8")
+                report[label] = dict(traced=traced, duration_s=elapsed, **frames(gfx))
+                (out / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                if tracing:
+                    tracing.wait(timeout=12)
+                    (out / f"{label}-perfetto.log").write_bytes(tracing.stdout.read())
+                    if tracing.returncode != 0:
+                        raise RuntimeError(f"Perfetto failed in {label}")
+                    adb("pull", remote, str(out / f"{label}.pftrace"))
+                    shell("rm", remote)
+            finally:
+                if tracing and tracing.poll() is None:
+                    tracing.kill()
+                    tracing.wait(timeout=5)
+        snapshot("crosshair")
+        return
 
     snapshot("candlestick")
     click("Line")
