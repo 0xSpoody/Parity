@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod execution;
 pub mod gateway;
 pub mod history;
+pub mod identity;
 pub mod input;
 pub mod investment;
 pub mod market_data;

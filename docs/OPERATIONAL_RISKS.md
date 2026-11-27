@@ -83,3 +83,13 @@ Calculated exposure, VaR, scenarios and risk-adjusted ratios are conditional on 
 The synthetic listener uses per-request book and source checks and per-book epoch fences. PostgreSQL unavailability prevents publication and no process cache alone authorizes a value. A quote input queue can omit replaceable marks under backpressure. The bounded analytics sample ring clears on detected loss or authority changes. It is disposable after a process restart. The authoritative journal and bounded delta replay remain separate. Provision production account mapping and entitlements independently before exposing any prior result state.
 
 Hot-instrument fan-out and FX changes can dominate the shared owner. Average work on sparse portfolios cannot establish acceptable high-shared tails. The current book replacement rebuilds one book and scans its affected dependency vectors. Be careful about co-locating the most heavily shared portfolios with time-sensitive execution. Dedicated hardware scheduling, sustained concurrency, off-host recovery, source contracts, physical Android refresh-rate and long-session qualification remain open. [Phase 6 results](PHASE_6_FINAL.md)
+
+### Identity and account pilot
+
+| Open item | Remaining qualification |
+| --- | --- |
+| Identity-backed financial surfaces | Connect provisioned users to native financial views and the private transport through the existing domain and source grants. Qualify subscription termination during revocation and datastore failure under load. |
+| Credential delivery and recovery | Validate real Google signing-key rollover, email delivery, backup, active-key rotation and removal. Agree on data retention and provider access. Accounts that lose all factors cannot use the pilot's recovery flow. |
+| Deployment capacity | Coordinate rate limits across replicas. Load-test authentication queues, database sessions and concurrent stream checks on representative hardware. Define alert response and independent external security review. |
+| Native security | Verify strong biometrics, native PIN, Keystore recovery and refresh under backgrounding on physical Android. Confirm approved package signing and account-switch cache isolation in the full financial UI. |
+| Dependency review | Revisit the existing Rust advisory pins before enabling dormant features and update the Android lint toolchain when compatible fixes are available. [Audit scope](IDENTITY_SECURITY.md) |

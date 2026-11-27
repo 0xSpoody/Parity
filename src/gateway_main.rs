@@ -19,6 +19,8 @@ use uuid::Uuid;
 mod allocations;
 #[path = "gateway_cli/bench.rs"]
 mod bench;
+#[path = "gateway_cli/identity.rs"]
+mod identity;
 #[path = "gateway_cli/mobile.rs"]
 mod mobile;
 #[path = "gateway_cli/soak.rs"]
@@ -34,6 +36,8 @@ struct Cli {
 enum Operation {
     Serve(Serve),
     MobileFixture(mobile::Args),
+    Identity(identity::Args),
+    IdentityMigrate,
     Client(Client),
     Benchmark(bench::Benchmark),
     Soak(soak::Soak),
@@ -94,6 +98,8 @@ async fn main() -> Result<()> {
     match Cli::parse().operation {
         Operation::Serve(args) => serve(args).await,
         Operation::MobileFixture(args) => mobile::run(args).await,
+        Operation::Identity(args) => identity::run(args).await,
+        Operation::IdentityMigrate => identity::migrate().await,
         Operation::Client(args) => client(args).await,
         Operation::Benchmark(args) => bench::run(args).await,
         Operation::Soak(args) => soak::run(args).await,

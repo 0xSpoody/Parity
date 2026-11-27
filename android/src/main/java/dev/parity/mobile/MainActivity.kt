@@ -38,6 +38,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (BuildConfig.IDENTITY_ENDPOINT.isNotEmpty()) {
+            startActivity(android.content.Intent(this, IdentityActivity::class.java))
+            finish()
+            return
+        }
         val appearance = AppearanceStore(this)
         setContent {
             var mode by remember { mutableStateOf(appearance.appearance) }
@@ -73,8 +78,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStart() { super.onStart(); model.foreground(true) }
-    override fun onStop() { model.foreground(false); super.onStop() }
+    override fun onStart() {
+        super.onStart()
+        if (BuildConfig.IDENTITY_ENDPOINT.isEmpty()) model.foreground(true)
+    }
+
+    override fun onStop() {
+        if (BuildConfig.IDENTITY_ENDPOINT.isEmpty()) model.foreground(false)
+        super.onStop()
+    }
 }
 
 private enum class Workspace(val title: String, val glyph: Glyph, val page: Destination) {

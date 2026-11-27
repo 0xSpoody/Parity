@@ -14,7 +14,10 @@
     [switch] $ExecutionBenchmark,
     [switch] $Portfolio,
     [switch] $PortfolioRelease,
-    [switch] $PortfolioBenchmark
+    [switch] $PortfolioBenchmark,
+    [switch] $Identity,
+    [switch] $IdentityRelease,
+    [switch] $IdentityPilot
 )
 $ErrorActionPreference = 'Stop'
 $selected = @($BenchmarkRows,$ReferenceBenchmarkRows,$InvestmentBenchmark,$MarketsBenchmark,$RuntimeDatabaseRows | Where-Object { $_ })
@@ -28,6 +31,9 @@ if ($Execution -and $ExecutionBenchmark) { throw 'Select execution verification 
 if (($Portfolio -or $PortfolioBenchmark) -and ($Execution -or $ExecutionBenchmark -or $selected.Count)) { throw 'Use a separate portfolio fixture' }
 if ($Portfolio -and $PortfolioBenchmark) { throw 'Select portfolio verification or its release workload' }
 if ($PortfolioRelease -and -not $Portfolio) { throw 'Use -Portfolio with -PortfolioRelease' }
+if ($IdentityRelease -and -not $Identity) { throw 'Use -Identity with -IdentityRelease' }
+if ($IdentityPilot -and -not $Identity) { throw 'Use -Identity with -IdentityPilot' }
+if ($Identity -and ($Portfolio -or $PortfolioBenchmark -or $Execution -or $ExecutionBenchmark -or $selected.Count)) { throw 'Use a separate identity fixture' }
 
 function Invoke-Checked([string] $Executable, [string[]] $Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -136,7 +142,7 @@ try {
     } until ($ready -or [DateTime]::UtcNow -ge $deadline)
     $startup.Dispose()
     if (-not $ready) { Get-Content -LiteralPath $launch.RedirectStandardError; throw 'PostgreSQL test server failed to start' }
-    $databases = if ($Portfolio -or $PortfolioBenchmark) { @('execution') } elseif ($Execution -or $ExecutionBenchmark) { @('execution','broker') } elseif ($BenchmarkRows) { @('ingest') } elseif ($ReferenceBenchmarkRows) { @('reference') } elseif ($InvestmentBenchmark) { @('investment') } elseif ($MarketsBenchmark) { @('markets') } elseif ($RuntimeDatabaseRows) { @('runtime') } else { @($db.Keys | Where-Object { $_ -notin @('execution','broker') }) }
+    $databases = if ($Identity) { @('primary') } elseif ($Portfolio -or $PortfolioBenchmark) { @('execution') } elseif ($Execution -or $ExecutionBenchmark) { @('execution','broker') } elseif ($BenchmarkRows) { @('ingest') } elseif ($ReferenceBenchmarkRows) { @('reference') } elseif ($InvestmentBenchmark) { @('investment') } elseif ($MarketsBenchmark) { @('markets') } elseif ($RuntimeDatabaseRows) { @('runtime') } else { @($db.Keys | Where-Object { $_ -notin @('execution','broker') }) }
     foreach ($label in $databases) {
         $settings[$dbVariables[$label]] = "postgresql://${user}:${password}@127.0.0.1:${port}/$($db[$label])"
     }
@@ -162,7 +168,11 @@ try {
     }
     $cargoArgs = @('test','--locked')
     if ($Offline) { $cargoArgs += '--offline' }
-    if ($Portfolio -or $PortfolioBenchmark) {
+    if ($Identity) {
+        if ($IdentityRelease) { $cargoArgs += '--release' }
+        $identityTest = if ($IdentityPilot) { 'pilot_http' } else { 'durable_identity' }
+        Invoke-Checked 'cargo' ($cargoArgs + @('--lib',"identity::tests::$identityTest",'--','--ignored','--exact','--nocapture'))
+    } elseif ($Portfolio -or $PortfolioBenchmark) {
         if ($PortfolioBenchmark -or $PortfolioRelease) { $cargoArgs += '--release' }
         Invoke-Checked 'cargo' ($cargoArgs + @('--test','portfolio','--','--ignored','--exact','--nocapture','portfolio_db::durable_portfolio'))
     } elseif ($Execution -or $ExecutionBenchmark) {

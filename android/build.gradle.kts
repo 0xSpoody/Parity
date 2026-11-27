@@ -45,16 +45,26 @@ val fixtureAssets by tasks.registering(FixtureAssets::class) {
     generated.set(layout.buildDirectory.dir("generated/fixture-assets"))
 }
 
+val identityEndpoint = providers.gradleProperty("parityIdentityEndpoint").orElse("").get()
+val identityGoogleAudience = providers.gradleProperty("parityGoogleAudience").orElse("").get()
+check(identityEndpoint.isEmpty() || identityEndpoint.matches(Regex("https://localhost:[0-9]{1,5}")))
+check(identityGoogleAudience.isEmpty() || identityGoogleAudience.matches(Regex("[A-Za-z0-9.-]+\\.apps\\.googleusercontent\\.com")))
+check(identityEndpoint.isEmpty() || providers.gradleProperty("parityFixtureCa").isPresent) {
+    "Set parityFixtureCa to the configured localhost identity server certificate"
+}
+
 android {
     namespace = "dev.parity.mobile"
     compileSdk = 37
     defaultConfig {
-        applicationId = "dev.parity.mobile.fixture"
+        applicationId = if (identityEndpoint.isEmpty()) "dev.parity.mobile.fixture" else "dev.parity.mobile.identity"
         minSdk = 29
         targetSdk = 37
         versionCode = 1
         versionName = "0.1-fixture"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "IDENTITY_ENDPOINT", "\"$identityEndpoint\"")
+        buildConfigField("String", "IDENTITY_GOOGLE_AUDIENCE", "\"$identityGoogleAudience\"")
     }
     buildTypes {
         debug { applicationIdSuffix = ".debug" }
@@ -68,7 +78,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
 }
 androidComponents.onVariants { variant ->
     variant.sources.java?.addGeneratedSourceDirectory(wire, GenerateWire::generated)
@@ -85,6 +95,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.protobuf:protobuf-javalite:4.33.5")
+    implementation("androidx.credentials:credentials:1.6.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.6.0")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
