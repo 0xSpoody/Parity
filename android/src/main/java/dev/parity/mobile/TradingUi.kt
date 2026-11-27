@@ -116,7 +116,7 @@ private fun OrderSummary(order: TradeOrder) {
 
 @Composable
 internal fun TradeControls(
-    asset: Asset, trading: TradingSession, compact: Boolean, onCapital: () -> Unit,
+    asset: Asset, trading: TradingSession, compact: Boolean, onPortfolio: () -> Unit,
     content: @Composable (List<TradeMarker>) -> Unit,
 ) {
     val flow = remember(asset.key, trading) {
@@ -165,7 +165,7 @@ internal fun TradeControls(
                     stroke = true, tint = p.positive)
                 ActionLabel("Sell", { side = "sell" }, Modifier.weight(1f).testTag("trade-sell"), enabled = active && !state.pending,
                     stroke = true, tint = p.negative)
-                ActionLabel("Capital", onCapital, Modifier.weight(1f))
+                ActionLabel("Portfolio", onPortfolio, Modifier.weight(1f))
             }
             state.message?.let { StateLabel(it, p.caution, Modifier.padding(bottom = 8.dp)) }
         }

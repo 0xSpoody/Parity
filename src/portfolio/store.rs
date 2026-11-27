@@ -242,6 +242,73 @@ impl PortfolioStore {
         Ok((head.version, value))
     }
 
+    /// Version fence and fresh account-wide grant check for a derived cache read.
+    pub async fn authorized_revision(&self, scope: Scope, actor: Principal) -> Result<i64> {
+        let (tx, head) = self.lock(scope, actor, false).await?;
+        tx.commit().await?;
+        Ok(head.version)
+    }
+
+    /// Combined portfolio and market-data authority for an isolated display host.
+    /// The host must provision source-read privileges and independently bind the account lease.
+    pub async fn authorized_display_revision(
+        &self,
+        scope: Scope,
+        actor: Principal,
+        dataset: Uuid,
+        source_scope: &str,
+    ) -> Result<(i64, u128, u128)> {
+        use std::time::Instant;
+
+        let pool_started = Instant::now();
+        let mut tx = self.pool.begin().await?;
+        let pool_us = pool_started.elapsed().as_micros();
+        let query_started = Instant::now();
+        let version:Option<i64>=sqlx::query_scalar(
+            "WITH b AS MATERIALIZED (
+                SELECT id,version FROM portfolio.book WHERE id=$1 AND tenant=$2 AND account=$3 FOR SHARE
+             ) SELECT b.version FROM b WHERE portfolio.lock_grant(b.id,$4,false)
+             AND (SELECT count(DISTINCT use_code) FROM source.dataset_permission
+                WHERE dataset_id=$5 AND scope_code=$6 AND use_code IN ('derive','display') AND decision='allow'
+                AND effective_during @> statement_timestamp() AND recorded_during @> statement_timestamp())=2",
+        )
+        .bind(scope.portfolio).bind(scope.account.tenant).bind(scope.account.id).bind(actor.0)
+        .bind(dataset).bind(source_scope).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok((
+            version.ok_or(Fault::Scope)?,
+            pool_us,
+            query_started.elapsed().as_micros(),
+        ))
+    }
+
+    /// Bounded recovery of durable fills without a volatile execution cursor.
+    /// Import still verifies broker lineage, denormalized values and receipts.
+    pub async fn pending_fills(
+        &self,
+        scope: Scope,
+        actor: Principal,
+        limit: u16,
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        ensure!((1..=32).contains(&limit), Fault::Invalid);
+        let (mut tx, _) = self.lock(scope, actor, true).await?;
+        let rows = sqlx::query_as(
+            "SELECT f.order_id,f.fill_id FROM execution.orders o
+             JOIN execution.fill f ON f.order_id=o.id
+             WHERE o.account=$1 AND o.tenant=$2
+             AND NOT EXISTS(SELECT FROM portfolio.event p WHERE p.book=$3 AND p.id=f.fill_id)
+             ORDER BY f.order_id, f.broker_sequence LIMIT $4",
+        )
+        .bind(scope.account.id)
+        .bind(scope.account.tenant)
+        .bind(scope.portfolio)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
     pub async fn snapshot(&self, scope: Scope, actor: Principal) -> Result<(i64, Accounting)> {
         let (mut tx, head) = self.lock(scope, actor, false).await?;
         let mut book = Accounting::new(head.policy()?);

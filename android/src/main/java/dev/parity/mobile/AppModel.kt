@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.util.UUID
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,7 +58,7 @@ internal class WatchlistStore(context: Context) {
     fun clear() { prefs.edit().clear().apply() }
 }
 
-enum class Destination { Discover, Watchlists, Orders, Capital, Settings, Detail }
+enum class Destination { Discover, Watchlists, Orders, Portfolio, Broker, Settings, Detail }
 
 data class Browse(
     val assets: List<Asset> = emptyList(),
@@ -158,7 +159,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     fun search(next: SearchFilter) { filter.value = next }
 
-    internal suspend fun capitalListing(key: ListingKey): Asset? =
+    internal suspend fun portfolioListing(key: ListingKey): Asset? =
         if (_enabled.value) api?.detail(key)?.first else null
 
     fun loadMore() {
@@ -259,7 +260,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             Destination.Discover -> _browse.value.assets.take(12).filter(Asset::live).map(Asset::key)
             Destination.Watchlists -> currentList().keys.filter { _assets.value[it]?.live == true }
             Destination.Detail -> listOfNotNull(_detail.value?.takeIf(Asset::live)?.key)
-            Destination.Settings, Destination.Orders, Destination.Capital -> emptyList()
+            Destination.Settings, Destination.Orders, Destination.Portfolio, Destination.Broker -> emptyList()
         }
         val next = buildSet {
             keys.distinct().forEach { key ->
@@ -401,7 +402,14 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     fun loginFixture() { _enabled.value = true; trading.foreground(active.value); refresh() }
 
-    override fun onCleared() { client?.dispatcher?.cancelAll(); client?.connectionPool?.evictAll() }
+    override fun onCleared() {
+        client?.let { transport ->
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                transport.dispatcher.cancelAll()
+                transport.connectionPool.evictAll()
+            }
+        }
+    }
 
     private fun message(failure: Exception) = when ((failure as? FixtureError)?.kind) {
         "unauthorized" -> "The synthetic session was denied."

@@ -13,6 +13,7 @@
     [switch] $Execution,
     [switch] $ExecutionBenchmark,
     [switch] $Portfolio,
+    [switch] $PortfolioRelease,
     [switch] $PortfolioBenchmark
 )
 $ErrorActionPreference = 'Stop'
@@ -26,6 +27,7 @@ if (($Execution -or $ExecutionBenchmark) -and $selected.Count) { throw 'Use a se
 if ($Execution -and $ExecutionBenchmark) { throw 'Select execution verification or its release workload' }
 if (($Portfolio -or $PortfolioBenchmark) -and ($Execution -or $ExecutionBenchmark -or $selected.Count)) { throw 'Use a separate portfolio fixture' }
 if ($Portfolio -and $PortfolioBenchmark) { throw 'Select portfolio verification or its release workload' }
+if ($PortfolioRelease -and -not $Portfolio) { throw 'Use -Portfolio with -PortfolioRelease' }
 
 function Invoke-Checked([string] $Executable, [string[]] $Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -161,7 +163,7 @@ try {
     $cargoArgs = @('test','--locked')
     if ($Offline) { $cargoArgs += '--offline' }
     if ($Portfolio -or $PortfolioBenchmark) {
-        if ($PortfolioBenchmark) { $cargoArgs += '--release' }
+        if ($PortfolioBenchmark -or $PortfolioRelease) { $cargoArgs += '--release' }
         Invoke-Checked 'cargo' ($cargoArgs + @('--test','portfolio','--','--ignored','--exact','--nocapture','portfolio_db::durable_portfolio'))
     } elseif ($Execution -or $ExecutionBenchmark) {
         if ($ExecutionBenchmark) { $cargoArgs += '--release' }

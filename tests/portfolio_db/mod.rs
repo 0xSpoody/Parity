@@ -905,6 +905,22 @@ async fn verify_analytics_authority(
         "ANALYTICS_SQLX two_snapshot_with_four_authority_checks_and_concurrent_account_read_ms={:.3}",
         started.elapsed().as_secs_f64() * 1000.0
     );
+    if !cfg!(debug_assertions) {
+        let mut samples = Vec::with_capacity(120);
+        let wall = Instant::now();
+        for _ in 0..120 {
+            let start = Instant::now();
+            let (valuation, accounting) = tokio::join!(
+                store.historical_valuation(actor, directed(AnalyticalUse::Internal)),
+                store.snapshot(scope, actor)
+            );
+            let valuation = valuation.unwrap();
+            assert_eq!(valuation.revisions[0].version, accounting.unwrap().0);
+            assert_eq!(valuation.final_accounts[0].positions[&key].1.value, 5625);
+            samples.push(start.elapsed().as_nanos());
+        }
+        summarize("assignment_two_authorized_history_release", wall, samples);
+    }
     sqlx::query(
         "INSERT INTO portfolio.grant VALUES($1,$2,false,clock_timestamp()+interval '1 hour',false)",
     )

@@ -146,6 +146,47 @@ class MobileIntegrationTest {
         storage.clear()
     }
 
+    @Test fun portfolioUsesAuthorizedBackendAndThreePrimaryDestinations() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("portfolio") == "true")
+        val api = FixtureApi(fixtureClient(instrumentation.targetContext))
+        runBlocking {
+            val session = (api.execution(operation("login", "slot" to 0), null) as org.json.JSONObject).getString("session")
+            suspend fun read(query: org.json.JSONObject) = api.execution(operation("portfolio", "query" to query), session) as org.json.JSONObject
+            val first = PortfolioSnapshot.read(read(portfolioQuery("snapshot")))
+            assertEquals("1500.00", first.numbers["capital"])
+            val rows = read(portfolioQuery("holdings", "revision" to first.revision)).getJSONArray("rows")
+            assertEquals(1, rows.length())
+            val row = rows.getJSONObject(0)
+            val quantity = requireNotNull(row.portfolioNumber("quantity"))
+            assertTrue(quantity >= BigDecimal("25"))
+            row.portfolioNumber("value")?.let { value ->
+                assertEquals(0, quantity.multiply(requireNotNull(row.portfolioNumber("price"))).compareTo(value))
+            }
+            val live = PortfolioContinuity(first)
+            live.apply(read(portfolioQuery("delta", "epoch" to first.epoch, "after" to first.revision, "market" to first.market)))
+            assertEquals(first.revision, live.cursor)
+            api.execution(operation("logout"), session)
+            val denied = runCatching { read(portfolioQuery("snapshot")) }.exceptionOrNull() as FixtureError
+            assertEquals(401, denied.code)
+        }
+        instrumentation.targetContext.getSharedPreferences("synthetic_execution_v1", 0).edit().clear().commit()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            waitFor("Live fixture")
+            waitFor("Trade")
+            navigate("Portfolio", "Overview")
+            click("Account A")
+            waitFor("Economic value")
+            waitFor("1500.00 XTS")
+            navigate("Holdings", "Transactions")
+            scenario.recreate()
+            waitFor("Transactions")
+            click("Account B")
+            waitFor("No holdings")
+            click("Market")
+            navigate("Watchlists", "New watchlist")
+        }
+    }
+
     private fun waitFor(text: String): AccessibilityNodeInfo = find("text $text") { node ->
         node.text?.toString() == text || node.contentDescription?.toString() == text
     }

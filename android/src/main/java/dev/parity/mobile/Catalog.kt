@@ -8,7 +8,11 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -105,6 +109,45 @@ class FixtureApi(private val client: OkHttpClient) {
 
     internal suspend fun execution(operation: JSONObject, session: String?): Any =
         transfer("execution", emptyMap(), 65_536, operation, session)
+
+    internal suspend fun portfolioStream(
+        lease: String, epoch: UUID, after: Long, market: Long, consume: suspend (JSONObject) -> Unit,
+    ) {
+        val id = UUID.randomUUID().toString()
+        val url = "$CATALOG_URL/portfolio/stream".toHttpUrl().newBuilder()
+            .addQueryParameter("epoch", epoch.toString()).addQueryParameter("after", after.toString())
+            .addQueryParameter("market", market.toString()).build()
+        val stream = Channel<JSONObject>(4)
+        val request = Request.Builder().url(url).header("Authorization", FIXTURE_AUTH)
+            .header("X-Request-ID", id).header("X-Fixture-Session", lease).build()
+        val call = client.newCall(request)
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: java.io.IOException) { stream.close(e) }
+            override fun onResponse(call: Call, response: Response) {
+                response.use {
+                    val result = runCatching {
+                        if (!response.isSuccessful) throw FixtureError(response.code, "portfolio_stream")
+                        val source = requireNotNull(response.body).source()
+                        while (!source.exhausted()) {
+                            val record = JSONObject(source.readUtf8LineStrict(65_536))
+                            require(record.getInt("version") == 1 && record.getString("request_id") == id)
+                            if (record.has("status")) throw FixtureError(record.getInt("status"), "portfolio_stream")
+                            if (stream.trySend(record.getJSONObject("data")).isFailure) {
+                                throw java.io.IOException("portfolio stream consumer overflow")
+                            }
+                        }
+                    }
+                    stream.close(result.exceptionOrNull())
+                }
+            }
+        })
+        try {
+            for (record in stream) consume(record)
+        } finally {
+            stream.cancel()
+            withContext(NonCancellable + Dispatchers.IO) { call.cancel() }
+        }
+    }
 
     private suspend fun transfer(path: String, query: Map<String, String?>, maxBytes: Long, operation: JSONObject?, session: String?): Any =
         suspendCancellableCoroutine { continuation ->

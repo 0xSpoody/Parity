@@ -6,10 +6,10 @@ use std::{
 
 use anyhow::{Result, ensure};
 use axum::{
-    body::Bytes,
-    extract::State,
+    body::{Body, Bytes},
+    extract::{Query as Parameters, State},
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use parity_db::{execution as e, market_data::Decimal, runtime as r};
@@ -23,7 +23,7 @@ use sqlx::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{Asset, Mobile, answer};
+use super::{Asset, Mobile, answer, portfolio};
 
 const LEASE: Duration = Duration::from_secs(2);
 
@@ -36,9 +36,11 @@ struct Scope {
 
 pub(super) struct Api {
     engine: e::Engine<e::synthetic::SyntheticBroker>,
+    portfolio: Arc<portfolio::Api>,
     scopes: [Scope; 2],
     sessions: Mutex<[Option<(Uuid, Instant)>; 2]>,
     lifetime: Duration,
+    portfolio_streams: Arc<tokio::sync::Semaphore>,
 }
 
 fn options(name: &str) -> Result<PgConnectOptions> {
@@ -56,7 +58,11 @@ fn options(name: &str) -> Result<PgConnectOptions> {
     Ok(opts)
 }
 
-pub(super) async fn prepare(db: &mut PgConnection, assets: &[Asset]) -> Result<Option<Arc<Api>>> {
+pub(super) async fn prepare(
+    db: &mut PgConnection,
+    assets: &[Asset],
+    generation: Uuid,
+) -> Result<Option<Arc<Api>>> {
     if std::env::var_os("PARITY_MOBILE_BROKER_DATABASE_URL").is_none() {
         return Ok(None);
     }
@@ -172,6 +178,13 @@ pub(super) async fn prepare(db: &mut PgConnection, assets: &[Asset]) -> Result<O
             .execute(&mut external)
             .await?;
     }
+    let portfolio = portfolio::Api::prepare(
+        db,
+        writer.clone(),
+        generation,
+        scopes.map(|s| (s.account, s.actor)),
+    )
+    .await?;
     let route = e::Route {
         provider: r::ProviderRoute {
             provider,
@@ -221,12 +234,17 @@ pub(super) async fn prepare(db: &mut PgConnection, assets: &[Asset]) -> Result<O
             operator,
         ),
         scopes,
+        portfolio,
         sessions: Mutex::default(),
         lifetime: Duration::from_secs(ttl),
+        portfolio_streams: Arc::new(tokio::sync::Semaphore::new(4)),
     })))
 }
 
 impl Api {
+    pub(super) fn portfolio(&self) -> &Arc<portfolio::Api> {
+        &self.portfolio
+    }
     pub(super) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut next_tick = Instant::now();
         while !*stop.borrow() {
@@ -452,6 +470,9 @@ impl Api {
                 json!(history.into_iter().filter_map(|r| r.fill.map(|f| json!({"id":f.id,"sequence":r.sequence,
                     "price":f.price.to_string(),"quantity":f.quantity.to_string(),"effective_at":r.effective_at}))).collect::<Vec<_>>())
             }
+            Operation::Portfolio { query } => {
+                self.portfolio.query(s.account, s.actor, query).await?
+            }
             Operation::Login { .. } | Operation::Logout => unreachable!(),
         })
     }
@@ -511,6 +532,9 @@ enum Operation {
     Fills {
         order: Uuid,
     },
+    Portfolio {
+        query: portfolio::Query,
+    },
 }
 
 #[derive(Deserialize)]
@@ -566,6 +590,136 @@ impl Terms {
 
 fn failure(id: Uuid, status: StatusCode, error: &str) -> Response {
     answer(status, id, json!({"error":error}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Resume {
+    epoch: Uuid,
+    after: i64,
+    market: u64,
+}
+
+struct Subscription {
+    app: Arc<Mobile>,
+    api: Arc<Api>,
+    token: Uuid,
+    slot: usize,
+    id: Uuid,
+    resume: Resume,
+    expires: Instant,
+    delay: Duration,
+    done: bool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Subscription {
+    async fn next(
+        mut self,
+    ) -> Option<(std::result::Result<Bytes, std::convert::Infallible>, Self)> {
+        if self.done || Instant::now() >= self.expires {
+            return None;
+        }
+        tokio::time::sleep(self.delay).await;
+        let still_authorized = || self.api.slot(self.token) == Some(self.slot);
+        let scope = self.api.scopes[self.slot];
+        let result = if still_authorized() && self.app.current() {
+            self.api
+                .portfolio
+                .query(
+                    scope.account,
+                    scope.actor,
+                    portfolio::Query::Delta {
+                        epoch: self.resume.epoch,
+                        after: self.resume.after,
+                        market: self.resume.market,
+                    },
+                )
+                .await
+        } else {
+            Err(parity_db::portfolio::Fault::Scope.into())
+        };
+        let envelope = match result {
+            Ok(delta) if still_authorized() && self.app.current() => {
+                let head = delta["head"].as_i64()?;
+                let through = delta["through"].as_i64()?;
+                self.resume.after = through;
+                if let Some(market) = delta["display"]["market"].as_u64() {
+                    self.resume.market = market;
+                }
+                self.delay = Duration::from_millis(if through < head { 15 } else { 250 });
+                json!({"version":1,"request_id":self.id,"data":delta})
+            }
+            fault => {
+                self.done = true;
+                let status = if !still_authorized() {
+                    401
+                } else if matches!(
+                    fault.as_ref().err().and_then(|e| e.downcast_ref()),
+                    Some(parity_db::portfolio::Fault::Scope)
+                ) {
+                    403
+                } else {
+                    409
+                };
+                json!({"version":1,"request_id":self.id,"status":status})
+            }
+        };
+        let mut line = serde_json::to_vec(&envelope).ok()?;
+        if line.len() >= 65_536 {
+            return None;
+        }
+        line.push(b'\n');
+        Some((Ok(Bytes::from(line)), self))
+    }
+}
+
+pub(super) async fn portfolio_stream(
+    State(app): State<Arc<Mobile>>,
+    headers: HeaderMap,
+    Parameters(resume): Parameters<Resume>,
+) -> Response {
+    let id = match app.request(&headers) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    let Some(api) = app.execution.clone() else {
+        return failure(id, StatusCode::NOT_FOUND, "execution_disabled");
+    };
+    let Some(token) = headers
+        .get("x-fixture-session")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+    else {
+        return failure(id, StatusCode::UNAUTHORIZED, "session_unavailable");
+    };
+    let Some(slot) = api.slot(token) else {
+        return failure(id, StatusCode::UNAUTHORIZED, "session_unavailable");
+    };
+    let Ok(permit) = api.portfolio_streams.clone().try_acquire_owned() else {
+        return failure(id, StatusCode::TOO_MANY_REQUESTS, "busy");
+    };
+    let sub = Subscription {
+        app,
+        api,
+        token,
+        slot,
+        id,
+        resume,
+        expires: Instant::now() + Duration::from_secs(2),
+        delay: Duration::ZERO,
+        done: false,
+        _permit: permit,
+    };
+    (
+        StatusCode::OK,
+        [
+            ("Content-Type", "application/x-ndjson"),
+            ("Cache-Control", "no-store"),
+        ],
+        Body::from_stream(futures_util::stream::unfold(sub, Subscription::next)),
+    )
+        .into_response()
 }
 
 pub(super) async fn request(
@@ -640,7 +794,18 @@ pub(super) async fn request(
                 | e::Denial::RestoreFenced),
             ) => failure(id, StatusCode::SERVICE_UNAVAILABLE, &denial.to_string()),
             Some(denial) => failure(id, StatusCode::UNPROCESSABLE_ENTITY, &denial.to_string()),
-            None => failure(id, StatusCode::SERVICE_UNAVAILABLE, "execution_unavailable"),
+            None => match error.downcast_ref::<parity_db::portfolio::Fault>() {
+                Some(parity_db::portfolio::Fault::Scope) => {
+                    failure(id, StatusCode::FORBIDDEN, "unauthorized")
+                }
+                Some(parity_db::portfolio::Fault::Conflict) => {
+                    failure(id, StatusCode::CONFLICT, "portfolio_resnapshot")
+                }
+                Some(parity_db::portfolio::Fault::Invalid) => {
+                    failure(id, StatusCode::BAD_REQUEST, "invalid_portfolio_query")
+                }
+                _ => failure(id, StatusCode::SERVICE_UNAVAILABLE, "execution_unavailable"),
+            },
         },
     }
 }

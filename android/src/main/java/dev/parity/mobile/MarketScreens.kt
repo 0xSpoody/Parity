@@ -219,7 +219,7 @@ internal fun WatchlistScreen(model: AppModel, open: (Asset) -> Unit) {
 }
 
 internal enum class PaletteAction(val title: String) {
-    Market("Open Market"), Watchlists("Open Watchlists"), Orders("Open Orders"), Capital("Open Capital"),
+    Market("Open Market"), Watchlists("Open Watchlists"), Orders("Open Orders"), Portfolio("Open Portfolio"),
     Settings("Open Settings"), Reconnect("Reconnect fixture"),
 }
 

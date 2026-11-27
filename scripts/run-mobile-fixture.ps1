@@ -9,6 +9,9 @@ param(
     [switch] $Execution,
     [ValidateRange(5,900)] [int] $SessionSeconds = 300,
     [ValidateSet('Lifecycle','Expiry','Disabled')] [string] $VerifyExecution,
+    [ValidateSet('Lifecycle','Split','Combined','Mixed','Emulator')] [string] $VerifyPortfolio,
+    [ValidatePattern('^emulator-\d+$')] [string] $PortfolioEmulator = 'emulator-5554',
+    [ValidatePattern('^[a-z0-9-]+$')] [string] $PortfolioArtifacts = 'emulator-release',
     [switch] $VerifyChartFaults
 )
 $ErrorActionPreference = 'Stop'
@@ -36,6 +39,9 @@ Push-Location -LiteralPath $repo
 try {
     if ($VerifyChartFaults -and -not $Charts) { throw 'Chart fault verification requires -Charts' }
     if ($VerifyChartFaults -and $VerifyExecution) { throw 'Run one fixture verification per cluster' }
+    if ($VerifyPortfolio -and (-not $Execution -or $VerifyExecution -or $VerifyChartFaults)) { throw 'Run portfolio verification with its own execution fixture' }
+    if ($VerifyPortfolio -eq 'Mixed' -and -not $Charts) { throw 'Mixed portfolio verification requires charts and historical ingestion' }
+    if ($VerifyPortfolio -eq 'Emulator' -and -not $Charts) { throw 'Portfolio emulator verification requires charts' }
     if ($VerifyExecution -eq 'Disabled' -and $Execution) { throw 'Disabled verification requires execution to be off' }
     if ($VerifyExecution -in @('Lifecycle','Expiry') -and -not $Execution) { throw 'Execution verification requires -Execution' }
     if ($VerifyExecution -eq 'Expiry' -and $SessionSeconds -gt 10) { throw 'Use -SessionSeconds 5 for expiry verification' }
@@ -65,6 +71,7 @@ try {
     $broker = 'parity_test_' + [Guid]::NewGuid().ToString('N')
     $config.PARITY_MOBILE_BROKER_DATABASE_URL = if ($Execution) { "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/${broker}" } else { $null }
     $config.PARITY_MOBILE_SESSION_SECONDS = if ($Execution) { "$SessionSeconds" } else { $null }
+    $config.PARITY_PORTFOLIO_PROFILE = if ($VerifyPortfolio -in @('Split','Combined','Mixed')) { $VerifyPortfolio.ToLowerInvariant() } else { $null }
     if ($Charts) {
         $config.PARITY_MOBILE_HISTORY_URL = "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/${history}"
         $config.PARITY_MOBILE_HISTORY_AUTHORITY = "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/parity_history_test_$([Guid]::NewGuid().ToString('N'))"
@@ -87,7 +94,7 @@ try {
         Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $history"))
         Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $authority"))
     }
-    if ($VerifyChartFaults -or $VerifyExecution) {
+    if ($VerifyChartFaults -or $VerifyExecution -or $VerifyPortfolio) {
         $stdout = Join-Path $root 'gateway.log'
         $stderr = Join-Path $root 'gateway-errors.log'
         $arguments = 'mobile-fixture --cert "{0}" --key "{1}" --rate {2} --seconds {3}' -f $cert,$key,$Rate,$Seconds
@@ -105,6 +112,29 @@ try {
             if ($VerifyChartFaults) {
                 Run-Checked $python @('scripts/check-mobile-charts.py','--ca',$cert,'--faults',$psql)
                 if (-not $gateway.WaitForExit(10000) -or $gateway.ExitCode -ne 0) { throw 'Chart fixture did not close after revocation' }
+            } elseif ($VerifyPortfolio -eq 'Emulator') {
+                $device = @('-s',$PortfolioEmulator)
+                $artifacts = Join-Path 'target/phase-6-assignment-3' $PortfolioArtifacts
+                New-Item -ItemType Directory -Force $artifacts | Out-Null
+                $adb = (Get-Command adb -CommandType Application | Select-Object -First 1).Source
+                Run-Checked $adb ($device + @('reverse','tcp:8790','tcp:8790'))
+                Run-Checked $adb ($device + @('reverse','tcp:8791','tcp:8791'))
+                Run-Checked $adb ($device + @('install','-r','android/build/outputs/apk/debug/Parity-debug.apk'))
+                Run-Checked $adb ($device + @('install','-r','android/build/outputs/apk/androidTest/debug/Parity-debug-androidTest.apk'))
+                Run-Checked $adb ($device + @('shell','am','instrument','-w','-e','charts','true','-e','portfolio','true',
+                    'dev.parity.mobile.fixture.debug.test/androidx.test.runner.AndroidJUnitRunner')) |
+                    Tee-Object "$artifacts/instrumentation.log"
+                if (-not (Select-String -Quiet -Path "$artifacts/instrumentation.log" -Pattern 'OK \(5 tests\)')) {
+                    throw 'Portfolio instrumentation did not complete'
+                }
+                Run-Checked $adb ($device + @('install','-r','android/build/outputs/apk/release/Parity-release.apk'))
+                Run-Checked $python @('-u','scripts/profile-mobile-portfolio.py','--serial',$PortfolioEmulator,'--output',$artifacts)
+            } elseif ($VerifyPortfolio) {
+                $check = @('-u','scripts/check-mobile-portfolio.py','--ca',$cert)
+                if ($VerifyPortfolio -ne 'Lifecycle') { $check += @('--measure','300','--measure-only') }
+                else { $check += @('--psql',$psql) }
+                if ($VerifyPortfolio -eq 'Mixed') { $check += '--mixed' }
+                Run-Checked $python $check
             } else {
                 $check = @('-u','scripts/check-mobile-execution.py','--ca',$cert)
                 if ($VerifyExecution -ne 'Lifecycle') { $check += '--' + $VerifyExecution.ToLowerInvariant() }

@@ -38,6 +38,8 @@ use uuid::Uuid;
 mod chart;
 #[path = "mobile_execution.rs"]
 mod execution;
+#[path = "mobile_portfolio.rs"]
+mod portfolio;
 
 const LIFE: Duration = Duration::from_secs(3600);
 const SEARCH_CURSOR_LIMIT: usize = 128;
@@ -458,8 +460,9 @@ async fn http(
                 tasks.spawn(async move {
                     let _permit=permit;
                     let _=timeout(Duration::from_secs(4),async {
+                        tcp.set_nodelay(true)?;
                         let stream=acceptor.accept(tcp).await?;
-                        hyper::server::conn::http1::Builder::new().keep_alive(false).max_headers(24)
+                        hyper::server::conn::http1::Builder::new().keep_alive(true).max_headers(24)
                             .max_buf_size(8192).serve_connection(TokioIo::new(stream),service).await?;
                         Ok::<_,anyhow::Error>(())
                     }).await;
@@ -480,7 +483,8 @@ pub async fn run(args: Args) -> Result<()> {
         .acquire_fresh(LIFE)
         .map_err(|_| anyhow::anyhow!("fixture catalog unavailable"))?;
     let (rows, bindings) = catalog_rows(&mut db, &catalog).await?;
-    let execution = execution::prepare(&mut db, &rows).await?;
+    let execution = execution::prepare(&mut db, &rows, catalog.generation()).await?;
+    let portfolio = execution.as_ref().map(|api| api.portfolio().clone());
     let session = m::synthetic::Session::with_bindings(
         bindings.clone(),
         Instant::now(),
@@ -565,11 +569,19 @@ pub async fn run(args: Args) -> Result<()> {
             "/mobile/v1/execution",
             post(execution::request).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/mobile/v1/portfolio/stream",
+            get(execution::portfolio_stream),
+        )
         .with_state(data.clone());
     let web = TcpListener::bind((Ipv4Addr::LOCALHOST, 8791)).await?;
     let ws = TcpListener::bind((Ipv4Addr::LOCALHOST, 8790)).await?;
     let (stop, stopping) = watch::channel(false);
     let execution_task = execution.map(|api| {
+        let stopping = stopping.clone();
+        tokio::spawn(async move { api.run(stopping).await })
+    });
+    let portfolio_task = portfolio.clone().map(|api| {
         let stopping = stopping.clone();
         tokio::spawn(async move { api.run(stopping).await })
     });
@@ -598,8 +610,12 @@ pub async fn run(args: Args) -> Result<()> {
             reader: session.engine.reader(),
             sink: input,
         };
-        let mut consumer = chart::Consumer::new(consumer, producer_charts, &session)?;
-        consumer.start(origin)?;
+        let mut charts = chart::Consumer::new(consumer, producer_charts, &session)?;
+        charts.start(origin)?;
+        let mut consumer = portfolio::Feed {
+            inner: charts,
+            api: portfolio,
+        };
         let start = Instant::now();
         let mut applied = 0;
         for record in feed {
@@ -617,7 +633,9 @@ pub async fn run(args: Args) -> Result<()> {
             if session.on_frame(&frame, &mut consumer)?.is_some() {
                 applied += 1;
             }
-            consumer.publish(origin + chrono::TimeDelta::from_std(record.due)?)?;
+            consumer
+                .inner
+                .publish(origin + chrono::TimeDelta::from_std(record.due)?)?;
         }
         Ok(applied)
     });
@@ -653,6 +671,9 @@ pub async fn run(args: Args) -> Result<()> {
     let _ = stop.send(true);
     if let Some(execution) = execution_task {
         execution.await?;
+    }
+    if let Some(portfolio) = portfolio_task {
+        portfolio.await?;
     }
     http_task.await??;
     ws_task.await??;

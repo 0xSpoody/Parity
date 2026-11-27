@@ -138,7 +138,7 @@ internal class TradingSession(context: Context, private val api: FixtureApi?, pr
     private val prefs = context.getSharedPreferences("synthetic_execution_v1", Context.MODE_PRIVATE)
     private val state = MutableStateFlow(TradingState())
     val values = state.asStateFlow()
-    private var auth: Credentials? = null
+    @Volatile private var auth: Credentials? = null
     private var slot: Int? = prefs.getInt("slot", -1).takeIf { it in 0..1 }
     private var job: Job? = null
     private var mutationJob: Job? = null
@@ -318,6 +318,24 @@ internal class TradingSession(context: Context, private val api: FixtureApi?, pr
         val reply = call(operation("account", "listing" to requireNotNull(key.listing)), lease) as JSONObject
         check(reply.uuid("account") == lease.account && reply.getString("source") == "synthetic_broker")
         AccountView.read(reply)
+    }
+
+    suspend fun portfolio(query: JSONObject): JSONObject = scoped { lease ->
+        val reply = call(operation("portfolio", "query" to query), lease) as JSONObject
+        require(reply.getInt("version") == 1)
+        if (reply.has("account")) {
+            require(reply.uuid("account") == lease.account && reply.uuid("generation") == lease.generation)
+        }
+        reply
+    }
+
+    suspend fun portfolioStream(
+        epoch: UUID, after: Long, market: Long, consume: suspend (JSONObject) -> Unit,
+    ) = scoped { lease ->
+        requireNotNull(api).portfolioStream(lease.lease, epoch, after, market) { reply ->
+            if (auth !== lease) throw CancellationException("scope changed")
+            consume(reply)
+        }
     }
 
     suspend fun events(order: UUID, after: Long): List<TradeEvent> = scoped { events(order, after, it) }

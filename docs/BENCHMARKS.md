@@ -91,3 +91,7 @@ Release fixtures evaluate 100, 1,000 and 10,000 positions, selective valuation a
 ## Phase 6 Assignment 2 portfolio analytics
 
 The calculation baseline covers 252 to 2,520 observations and 100 to 10,000 positions. It retains exposure update versus exact repeated calculation, XIRR, rolling risk, covariance, linked attribution, scenarios, concurrent numerical computation and historical correction work. The isolated SQLx fixture exercises account and market-data authorization and keeps its timing distinct from computational kernels. [Results and commands](PHASE_6_ASSIGNMENT_2.md#initial-performance-baseline)
+
+## Phase 6 Assignment 3 live portfolio
+
+Retain the release distinction between eligible market inputs, individual dependent updates, warm TLS snapshots, authorized historical reconstruction and Android app stage timing. Hot-instrument bursts, mixed-read fixtures and retained mark coverage have distinct results and resource budgets. Earlier catalog, gateway, historical, execution and Android qualification targets remain open. [Evidence and commands](PHASE_6_FINAL.md#measurement-boundaries-and-reproducibility)

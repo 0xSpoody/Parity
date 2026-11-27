@@ -24,7 +24,7 @@ import kotlinx.coroutines.CancellationException
 @Composable
 internal fun InstrumentScreen(
     model: AppModel, chartHeight: Dp, fullscreen: Boolean, short: Boolean,
-    expand: () -> Unit, back: () -> Unit, orders: () -> Unit, capital: () -> Unit,
+    expand: () -> Unit, back: () -> Unit, orders: () -> Unit, portfolio: () -> Unit,
 ) {
     val asset by model.detail.collectAsStateWithLifecycle()
     val error by model.detailError.collectAsStateWithLifecycle()
@@ -66,7 +66,7 @@ internal fun InstrumentScreen(
                     InstrumentQuote(item, flow)
                 }
                 item("chart") {
-                    TradeControls(item, model.trading, compact = fullscreen, onCapital = capital) { markers ->
+                    TradeControls(item, model.trading, compact = fullscreen, onPortfolio = portfolio) { markers ->
                         ChartPanel(model.chart, markers, chartHeight, fullscreen, short, expand)
                     }
                 }
@@ -171,7 +171,7 @@ private fun InstrumentTerms(asset: Asset, trading: TradingSession, flow: kotlinx
 }
 
 @Composable
-internal fun CapitalScreen(model: AppModel, key: ListingKey?, select: () -> Unit) {
+internal fun BrokerAccountScreen(model: AppModel, key: ListingKey?, select: () -> Unit) {
     val state by model.trading.values.collectAsStateWithLifecycle()
     val p = LocalParityColors.current
     var listing by remember(key, state.slot) { mutableStateOf<Asset?>(null) }
@@ -190,7 +190,7 @@ internal fun CapitalScreen(model: AppModel, key: ListingKey?, select: () -> Unit
         }
         if (key?.listing != null && state.online) {
             try {
-                if (listing == null) listing = model.capitalListing(key)
+                if (listing == null) listing = model.portfolioListing(key)
                 report = model.trading.account(key)
                 if (quoteCurrency == null) listing?.currency?.let { code ->
                     quoteCurrency = model.trading.ticket(key).currency to code
@@ -202,7 +202,7 @@ internal fun CapitalScreen(model: AppModel, key: ListingKey?, select: () -> Unit
     fun currency(id: java.util.UUID) = quoteCurrency?.takeIf { it.first == id }?.second ?: id.toString()
     LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
-            Heading("Capital", "Broker observations by account and listing")
+            Heading("Portfolio", "Broker observations by account and listing")
             TradingAccounts(model.trading, state)
             Rule()
         }
@@ -215,7 +215,7 @@ internal fun CapitalScreen(model: AppModel, key: ListingKey?, select: () -> Unit
             }
         }
         when {
-            !state.available -> item { Notice("Capital unavailable", "This fixture has execution disabled.") }
+            !state.available -> item { Notice("Portfolio unavailable", "This fixture has execution disabled.") }
             state.slot == null -> item { Notice("Choose an account", "Sign in to read its broker observations.") }
             !state.online -> item { Notice("Broker observations unavailable", "Waiting for the authorized execution connection.") }
             key?.listing == null -> item { Notice("Choose a tradable listing", "Positions and holdings are scoped to a listing.") }

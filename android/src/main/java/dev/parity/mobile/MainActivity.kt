@@ -23,11 +23,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -82,9 +79,8 @@ class MainActivity : ComponentActivity() {
 
 private enum class Workspace(val title: String, val glyph: Glyph, val page: Destination) {
     Market("Market", Glyph.Market, Destination.Discover),
-    Watchlists("Watchlists", Glyph.Watch, Destination.Watchlists),
     Trade("Trade", Glyph.Trade, Destination.Orders),
-    Capital("Capital", Glyph.Capital, Destination.Capital),
+    Portfolio("Portfolio", Glyph.Portfolio, Destination.Portfolio),
 }
 
 @Composable
@@ -99,7 +95,7 @@ private fun ParityApp(
     var chartContext by rememberSaveable { mutableStateOf<String?>(null) }
     var fullChart by rememberSaveable { mutableStateOf(false) }
     var palette by rememberSaveable { mutableStateOf(false) }
-    var capitalPicker by rememberSaveable { mutableStateOf(false) }
+    var portfolioPicker by rememberSaveable { mutableStateOf(false) }
     var paletteQuery by rememberSaveable { mutableStateOf("") }
     var marketQuery by rememberSaveable { mutableStateOf("") }
     var kind by rememberSaveable { mutableStateOf<String?>(null) }
@@ -114,21 +110,25 @@ private fun ParityApp(
         fullChart = false
         route = to.page
     }
-    fun open(asset: Asset) {
+    fun openKey(key: ListingKey) {
         if (route != Destination.Detail) previous = route
-        chartContext = asset.key.stable
+        chartContext = key.stable
         fullChart = false
         route = Destination.Detail
-        workspace = Workspace.Trade
         palette = false
     }
+    fun open(asset: Asset) = openKey(asset.key)
+    fun watchlists() { workspace = Workspace.Market; route = Destination.Watchlists; fullChart = false }
     fun back() {
         if (fullChart) {
             fullChart = false
             return
         }
         route = previous.takeUnless { it == Destination.Detail } ?: Destination.Discover
-        workspace = Workspace.entries.firstOrNull { it.page == route } ?: Workspace.Market
+        workspace = when (route) {
+            Destination.Broker -> Workspace.Trade
+            else -> Workspace.entries.firstOrNull { it.page == route } ?: Workspace.Market
+        }
     }
     fun settings() {
         if (route != Destination.Settings) {
@@ -149,6 +149,7 @@ private fun ParityApp(
         when {
             route == Destination.Settings -> closeSettings()
             fullChart || route == Destination.Detail -> back()
+            route == Destination.Broker -> go(Workspace.Trade)
             else -> go(Workspace.Market)
         }
     }
@@ -159,7 +160,7 @@ private fun ParityApp(
             else if (wide) 390.dp else 300.dp
         Column(Modifier.fillMaxSize().imePadding()) {
             if (!fullChart) {
-                AppMasthead(model, { paletteQuery = ""; capitalPicker = false; palette = true }, ::settings,
+                AppMasthead(model, { paletteQuery = ""; portfolioPicker = false; palette = true }, ::settings,
                     onOrders = { go(Workspace.Trade) }, showOrders = workspace != Workspace.Trade,
                     market = route == Destination.Discover || route == Destination.Watchlists || route == Destination.Detail)
                 Rule()
@@ -177,18 +178,31 @@ private fun ParityApp(
                             if (!enabled && route != Destination.Settings) {
                                 Notice("Fixture session ended", "Start a new local session from Settings.", ::settings)
                             } else when (route) {
-                                Destination.Discover -> MarketScreen(model, marketQuery, { marketQuery = it }, kind, { kind = it },
-                                    venue, { venue = it }, segment, { segment = it }, ::open)
-                                Destination.Watchlists -> WatchlistScreen(model, ::open)
+                                Destination.Discover -> {
+                                    ActionLabel("Watchlists", ::watchlists)
+                                    MarketScreen(model, marketQuery, { marketQuery = it }, kind, { kind = it },
+                                        venue, { venue = it }, segment, { segment = it }, ::open)
+                                }
+                                Destination.Watchlists -> {
+                                    ActionLabel("Market", { go(Workspace.Market) })
+                                    WatchlistScreen(model, ::open)
+                                }
                                 Destination.Orders -> {
-                                    ActionLabel("Chart workspace", { if (chartContext == null) { paletteQuery = ""; capitalPicker = false; palette = true }
+                                    ActionLabel("Chart workspace", { if (chartContext == null) { paletteQuery = ""; portfolioPicker = false; palette = true }
                                         else { previous = Destination.Orders; route = Destination.Detail } })
                                     OrdersScreen(model.trading)
                                 }
-                                Destination.Capital -> CapitalScreen(model, key) { paletteQuery = ""; capitalPicker = true; palette = true }
+                                Destination.Portfolio -> PortfolioScreen(model, ::openKey) {
+                                    workspace = Workspace.Trade
+                                    route = Destination.Broker
+                                }
+                                Destination.Broker -> {
+                                    ActionLabel("Back to trade", { go(Workspace.Trade) })
+                                    BrokerAccountScreen(model, key) { paletteQuery = ""; portfolioPicker = true; palette = true }
+                                }
                                 Destination.Settings -> SettingsScreen(model, appearance, setAppearance, reduced, setReduced, ::closeSettings)
                                 Destination.Detail -> InstrumentScreen(model, chartHeight, fullChart, short,
-                                    { fullChart = !fullChart }, ::back, { go(Workspace.Trade) }, { go(Workspace.Capital) })
+                                    { fullChart = !fullChart }, ::back, { go(Workspace.Trade) }, { go(Workspace.Portfolio) })
                             }
                         }
                     }
@@ -199,14 +213,14 @@ private fun ParityApp(
     }
     if (palette && enabled) {
         CommandPalette(model, paletteQuery, { paletteQuery = it }, { palette = false }, { asset ->
-            if (capitalPicker) { chartContext = asset.key.stable; palette = false } else open(asset)
-        }, listingsOnly = capitalPicker) { target ->
+            if (portfolioPicker) { chartContext = asset.key.stable; palette = false } else open(asset)
+        }, listingsOnly = portfolioPicker) { target ->
             palette = false
             when (target) {
                 PaletteAction.Market -> go(Workspace.Market)
-                PaletteAction.Watchlists -> go(Workspace.Watchlists)
+                PaletteAction.Watchlists -> watchlists()
                 PaletteAction.Orders -> go(Workspace.Trade)
-                PaletteAction.Capital -> go(Workspace.Capital)
+                PaletteAction.Portfolio -> go(Workspace.Portfolio)
                 PaletteAction.Settings -> settings()
                 PaletteAction.Reconnect -> model.refresh()
             }
@@ -263,7 +277,6 @@ private fun ConnectionMark(model: AppModel, modifier: Modifier = Modifier) {
 @Composable
 private fun WorkspaceBar(selected: Workspace, navigate: (Workspace) -> Unit) {
     val p = LocalParityColors.current
-    val largeText = LocalDensity.current.fontScale >= 1.8f
     Column(Modifier.background(p.surface)) {
         Rule()
         Row(Modifier.fillMaxWidth().selectableGroup()) {
@@ -275,12 +288,7 @@ private fun WorkspaceBar(selected: Workspace, navigate: (Workspace) -> Unit) {
                     Box(Modifier.fillMaxWidth().height(2.dp).background(if (active) p.ink else p.surface))
                     Spacer(Modifier.height(2.dp))
                     Mark(page.glyph, if (active) p.ink else p.quiet, Modifier.size(19.dp))
-                    if (largeText && page == Workspace.Watchlists) {
-                        Text("Lists", Modifier.clearAndSetSemantics { contentDescription = page.title },
-                            color = if (active) p.ink else p.quiet, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                    } else {
-                        Text(page.title, color = if (active) p.ink else p.quiet, style = MaterialTheme.typography.labelMedium, maxLines = 2)
-                    }
+                    Text(page.title, color = if (active) p.ink else p.quiet, style = MaterialTheme.typography.labelMedium, maxLines = 2)
                 }
             }
         }

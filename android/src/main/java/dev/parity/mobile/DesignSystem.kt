@@ -126,7 +126,7 @@ internal fun ParityTheme(dark: Boolean, reduceMotion: Boolean, content: @Composa
 }
 
 internal enum class Glyph {
-    Market, Watch, Trade, Capital, Search, Settings, Back, Add, Check, Close, Up, Down, Expand, Shrink, Crosshair, More
+    Market, Watch, Trade, Portfolio, Search, Settings, Back, Add, Check, Close, Up, Down, Expand, Shrink, Crosshair, More
 }
 
 @Composable
@@ -150,7 +150,7 @@ internal fun Mark(icon: Glyph, color: Color, modifier: Modifier = Modifier.size(
             Glyph.Watch -> poly(6f,4f,18f,4f,18f,21f,12f,17f,6f,21f,6f,4f)
             Glyph.Trade -> { line(7f,3f,7f,21f); line(17f,3f,17f,21f); line(7f,8f,7f,13f); line(17f,11f,17f,16f)
                 poly(4f,8f,10f,8f,10f,14f,4f,14f,4f,8f); poly(14f,10f,20f,10f,20f,17f,14f,17f,14f,10f) }
-            Glyph.Capital -> { poly(4f,8f,20f,8f,20f,19f,4f,19f,4f,8f); poly(4f,8f,16f,4f,20f,8f); line(15f,13f,19f,13f) }
+            Glyph.Portfolio -> { poly(4f,8f,20f,8f,20f,19f,4f,19f,4f,8f); poly(4f,8f,16f,4f,20f,8f); line(15f,13f,19f,13f) }
             Glyph.Search -> { ring(10f,10f,6f); line(15f,15f,21f,21f) }
             Glyph.Settings -> { line(4f,6f,20f,6f); line(4f,12f,20f,12f); line(4f,18f,20f,18f)
                 line(8f,4f,8f,8f); line(16f,10f,16f,14f); line(11f,16f,11f,20f) }
