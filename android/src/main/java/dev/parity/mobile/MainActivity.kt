@@ -29,6 +29,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.math.BigDecimal
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import parity.gateway.v1.GatewayWire as Wire
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<AppModel>()
@@ -181,24 +184,39 @@ private fun InstrumentRow(asset: Asset, model: AppModel, pinned: Boolean, open: 
 
 @Composable
 private fun RowQuote(asset: Asset, model: AppModel) {
-    val tick by remember(asset.key) { model.row(asset.key) }.collectAsStateWithLifecycle()
-    val quote = tick.quote
-    val last = quote?.takeIf { it.hasLast() }?.last
-    val percent = FinancialText.percent(tick.change, tick.stat?.takeIf { it.hasRatioDenominator() }?.ratioDenominator)
+    val row = remember(asset.key) { model.row(asset.key) }
+    val display by remember(row) { row.map(::rowPrice).distinctUntilChanged() }
+        .collectAsStateWithLifecycle(initialValue = emptyRowPrice)
+    val last = display.last
+    val price = remember(last, display.scale) { FinancialText.scaled(last, display.scale) }
+    val change = remember(display.change) { display.change?.let { FinancialText.wide(it.high, it.low) } }
+    val percent = remember(change, display.denominator) { FinancialText.percent(change, display.denominator) }
     val status = when {
         !asset.live -> asset.status.replaceFirstChar(Char::uppercase)
-        tick.stale || quote?.lastFresh == false -> if (last == null) "Awaiting quote" else "Stale"
+        display.stale -> if (last == null) "Awaiting quote" else "Stale"
         last == null -> "No last price"
-        percent != null && tick.change?.signum() == 1 -> "Up $percent"
-        percent != null && tick.change?.signum() == -1 -> "Down ${percent.removePrefix("-")}"
+        percent != null && change?.signum() == 1 -> "Up $percent"
+        percent != null && change?.signum() == -1 -> "Down ${percent.removePrefix("-")}"
         percent != null -> "Flat $percent"
         else -> asset.currency ?: "Current"
     }
     Column(Modifier.widthIn(min = 80.dp).padding(start = 8.dp), horizontalAlignment = Alignment.End) {
-        Text(FinancialText.scaled(last, tick.priceScale), fontWeight = FontWeight.Medium)
+        Text(price, fontWeight = FontWeight.Medium)
         Text(status, style = MaterialTheme.typography.labelSmall,
             color = if (status.startsWith("Up")) Mint else if (status.startsWith("Down")) Down else Quiet)
     }
+}
+
+private data class RowPrice(val last: Long?, val scale: Int, val stale: Boolean, val change: Wire.Wide?, val denominator: Long?)
+
+private val emptyRowPrice = RowPrice(null, 0, true, null, null)
+
+private fun rowPrice(row: MarketRow): RowPrice {
+    val quote = row.quote
+    val statistics = row.stat
+    return RowPrice(quote?.takeIf { it.hasLast() }?.last, row.priceScale, row.stale || quote?.lastFresh == false,
+        statistics?.takeIf { it.hasChange() && it.fresh }?.change,
+        statistics?.takeIf { it.hasRatioDenominator() }?.ratioDenominator)
 }
 
 @Composable
@@ -268,7 +286,7 @@ private fun InstrumentDetail(model: AppModel, back: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall)
             TextButton({ model.toggle(item) }) { Text(if (pinned) "Remove from watchlist" else "Add to watchlist") }
         }
-        item { ChartHost { Message("Chart", "Historical charts are planned for the next assignment.") } }
+        item { ChartPanel(model.chart) }
         item {
             Text("Market depth", style = MaterialTheme.typography.titleMedium)
             val current = quote.quote?.takeUnless { quote.stale || !it.bestFresh }
@@ -294,17 +312,10 @@ private fun InstrumentDetail(model: AppModel, back: () -> Unit) {
 }
 
 @Composable
-private fun ChartHost(content: @Composable () -> Unit) {
-    Surface(Modifier.fillMaxWidth().heightIn(min = 112.dp), shape = RoundedCornerShape(12.dp), color = Panel) {
-        Box(Modifier.padding(12.dp), contentAlignment = Alignment.CenterStart) { content() }
-    }
-}
-
-@Composable
 private fun Settings(model: AppModel, link: ConnectionState, enabled: Boolean) {
     Section("Settings", "Local synthetic session")
     Field("Market feed", link.status)
-    Field("Historical service", "Unavailable in Assignment 1")
+    Field("Historical service", "Local synthetic candle fixture")
     Field("Execution", "Disabled")
     if (enabled) {
         TextButton(model::refresh) { Text("Reconnect and refresh") }

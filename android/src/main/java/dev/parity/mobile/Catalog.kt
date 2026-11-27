@@ -97,7 +97,7 @@ class FixtureApi(private val client: OkHttpClient) {
         return row to UUID.fromString(body.getString("generation"))
     }
 
-    private suspend fun get(path: String, query: Map<String, String?> = emptyMap()): JSONObject = suspendCancellableCoroutine { continuation ->
+    internal suspend fun get(path: String, query: Map<String, String?> = emptyMap(), maxBytes: Long = 65_536): JSONObject = suspendCancellableCoroutine { continuation ->
         val endpoint = "$CATALOG_URL/$path".toHttpUrl().newBuilder().apply {
             query.forEach { (key, value) -> if (value != null) addQueryParameter(key, value) }
         }.build()
@@ -111,7 +111,7 @@ class FixtureApi(private val client: OkHttpClient) {
                 response.use {
                     val result = runCatching {
                         val source = response.body?.source() ?: error("empty fixture reply")
-                        require(!source.request(65_537)) { "fixture reply exceeds bound" }
+                        require(!source.request(maxBytes + 1)) { "fixture reply exceeds bound" }
                         val reply = JSONObject(source.readUtf8())
                         require(reply.getInt("version") == 1 && reply.getString("request_id") == id)
                         val data = reply.getJSONObject("data")

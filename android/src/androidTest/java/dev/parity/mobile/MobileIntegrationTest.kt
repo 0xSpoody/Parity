@@ -12,7 +12,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.math.BigDecimal
 import java.util.UUID
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -21,6 +24,46 @@ import org.junit.runner.RunWith
 class MobileIntegrationTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val automation get() = instrumentation.uiAutomation
+
+    @Test fun authoritativeChartHistoryAndLiveCandleInteroperate() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("charts") == "true")
+        val client = fixtureClient(instrumentation.targetContext)
+        val api = FixtureApi(client)
+        runBlocking {
+            val authority = api.health()
+            val option = api.search(SearchFilter("currency-option"), null).assets.single { it.symbol == "SYN-CURRENCY-OPTION" }
+            val frame = ChartTimeframe.initial
+            val first = api.chart(option.key, frame, null)
+            assertEquals(authority.generation, first.identity.generation)
+            assertTrue(first.gaps.any { it.reason == "InputLoss" })
+            assertTrue(first.rows.any { it.bar == null })
+            assertTrue(first.rows.any { it.bar?.quality?.and(2) == 2 })
+            val cursor = requireNotNull(first.next)
+            assertEquals(api.chart(option.key, frame, cursor), api.chart(option.key, frame, cursor))
+
+            val active = kotlinx.coroutines.CompletableDeferred<ChartChange>()
+            val connection = launch {
+                FixtureMarket(client).stream(authority, setOf(first.identity.selector)) { applied, _ ->
+                    applied.chart.firstOrNull { it.edition?.bar?.phase == 1 }?.let { active.complete(it) }
+                }
+            }
+            try {
+                val chart = withTimeout(12_000) { active.await() }
+                assertEquals(first.identity, chart.identity)
+                assertTrue(requireNotNull(chart.edition?.bar).high >= chart.edition.bar.close)
+            } finally {
+                connection.cancel()
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            waitFor("Live fixture")
+            setText("currency-option")
+            click("SYN-CURRENCY-OPTION")
+            waitFor("Financial chart")
+            click("5m")
+            waitFor("5m")
+        }
+    }
 
     @Test fun localHttpsCatalogAndActualGatewayConnect() {
         val api = FixtureApi(fixtureClient(instrumentation.targetContext))
@@ -63,7 +106,7 @@ class MobileIntegrationTest {
             click("Watchlists")
             waitFor("SYN-CURRENCY-OPTION")
             click("Settings")
-            waitFor("Unavailable in Assignment 1")
+            waitFor("Local synthetic candle fixture")
             click("End session and clear watchlists")
             waitFor("Start fixture session")
         }

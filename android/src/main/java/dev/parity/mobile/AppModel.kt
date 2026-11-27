@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,6 +72,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     private val client = runCatching { fixtureClient(application) }.getOrNull()
     private val api = client?.let(::FixtureApi)
     private val market = client?.let(::FixtureMarket)
+    internal val chart = ChartSession(api, viewModelScope)
     private val rowFlows = LinkedHashMap<ListingKey, MutableStateFlow<MarketRow>>()
     private val desired = MutableStateFlow(emptySet<Select>())
     private val scope = MutableStateFlow<MarketScope?>(null)
@@ -101,6 +104,9 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            chart.values.map { it.identity?.selector }.distinctUntilChanged().collect { updateDesired() }
+        }
+        viewModelScope.launch {
             combine(filter, active, retry) { f, running, _ -> f to running }.collectLatest { (current, running) ->
                 if (running && _enabled.value) {
                     pageJob?.cancel()
@@ -127,10 +133,14 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     fun foreground(running: Boolean) {
         active.value = running
-        if (running && _enabled.value) refreshSelected() else {
+        if (running && _enabled.value) {
+            refreshSelected()
+            chart.refresh()
+        } else {
             pageJob?.cancel()
             watchJob?.cancel()
             detailJob?.cancel()
+            chart.pause()
             stale()
         }
     }
@@ -180,6 +190,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     fun show(screen: Destination, key: ListingKey? = null) {
         destination = screen
         if (detailKey != key) {
+            chart.close()
             detailKey = key
             _detail.value = null
             _detailError.value = null
@@ -190,6 +201,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     private fun refreshSelected() {
         val client = api ?: return
         if (!active.value || !_enabled.value) return
+        if (destination != Destination.Detail) chart.close()
         detailJob?.cancel()
         watchJob?.cancel()
         if (destination == Destination.Detail) detailKey?.let { requested ->
@@ -197,7 +209,11 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             detailJob = viewModelScope.launch {
                 try {
                     val (asset, _) = client.detail(requested)
-                    if (detailKey == requested) { _detail.value = asset; updateDesired() }
+                    if (detailKey == requested) {
+                        _detail.value = asset
+                        chart.open(asset.key.takeIf { asset.live }, chart.values.value.frame)
+                        updateDesired()
+                    }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) {
                     _detail.value = null
@@ -235,6 +251,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             keys.distinct().forEach { key ->
                 add(Select(key, 1)); add(Select(key, 3))
                 if (destination == Destination.Detail && key.listing != null) add(Select(key, 2))
+                if (destination == Destination.Detail) chart.values.value.identity?.selector?.takeIf { it.key == key }?.let(::add)
             }
         }
         val requestedKeys = next.map(Select::key).toSet()
@@ -276,9 +293,10 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                                 if (flow.value != value) { flow.value = value; published++ }
                             }
                             if (application.snapshot) {
+                                chart.snapshot(wants, application.chart)
                                 _connection.value = ConnectionState.Live
                                 Log.i("ParityFixturePerf", "subscription_snapshot_ns=${System.nanoTime() - socketStart} keys=${wants.size}")
-                            }
+                            } else chart.accept(application.chart)
                             if (frames % 128 == 0L) Log.i("ParityFixturePerf", "frames=$frames decode_avg_ns=${decodeNs / frames} row_publications=$published")
                         }
                     }
@@ -288,6 +306,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                 throw cancelled
             } catch (failure: Exception) {
                 stale()
+                if (wants.any { it.field == 4 }) chart.refresh()
                 if (failure is FixtureError && failure.code == 401) { _connection.value = ConnectionState.Denied; return }
             }
         }
@@ -298,9 +317,13 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         retry.update { it + 1 }
         _assets.value = emptyMap()
         refreshSelected()
+        chart.refresh()
     }
 
-    private fun stale() { rowFlows.values.forEach { it.value = it.value.copy(stale = true, hasBook = false) } }
+    private fun stale() {
+        rowFlows.values.forEach { it.value = it.value.copy(stale = true, hasBook = false) }
+        chart.stale()
+    }
 
     private fun currentList() = _lists.value.first { it.id == _selected.value }
 
@@ -351,6 +374,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         _browse.value = Browse(loading = false)
         _detail.value = null
         scope.value = null
+        chart.close()
         rowFlows.values.forEach { it.value = MarketRow() }
         desired.value = emptySet()
         detailJob?.cancel(); watchJob?.cancel(); pageJob?.cancel()

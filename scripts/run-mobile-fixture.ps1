@@ -4,7 +4,9 @@ param(
     [string] $Certificate = 'target/phase-5-assignment-1/localhost.crt',
     [string] $PrivateKey = 'target/phase-5-assignment-1/localhost.key',
     [int] $Rate = 100,
-    [int] $Seconds = 180
+    [int] $Seconds = 180,
+    [switch] $Charts,
+    [switch] $VerifyChartFaults
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -29,6 +31,7 @@ function Run-Checked([string] $Exe, [string[]] $Parameters) {
 
 Push-Location -LiteralPath $repo
 try {
+    if ($VerifyChartFaults -and -not $Charts) { throw 'Chart fault verification requires -Charts' }
     $cert = (Resolve-Path -LiteralPath $Certificate).Path
     $key = (Resolve-Path -LiteralPath $PrivateKey).Path
     $exe = (Resolve-Path -LiteralPath $Binary).Path
@@ -36,7 +39,8 @@ try {
     [IO.File]::WriteAllText($credentialFile, $password)
     Run-Checked (Join-Path $PgBin 'initdb.exe') @('-D',$data,'-U','parity_test_admin','--auth=scram-sha-256',"--pwfile=$credentialFile",'--encoding=UTF8','--locale=C','--no-instructions')
     Remove-Item -LiteralPath $credentialFile
-    $starter = Start-Process -FilePath $pgCtl -ArgumentList ('start -D "{0}" -l "{1}" -o "-h 127.0.0.1 -p {2} -c timezone=UTC" -w -t 20' -f $data,(Join-Path $root 'postgres.log'),$port) -WindowStyle Hidden -PassThru
+    $historySettings = if ($Charts) { ' -c shared_preload_libraries=timescaledb -c timescaledb.telemetry_level=off' } else { '' }
+    $starter = Start-Process -FilePath $pgCtl -ArgumentList ('start -D "{0}" -l "{1}" -o "-h 127.0.0.1 -p {2} -c timezone=UTC{3}" -w -t 20' -f $data,(Join-Path $root 'postgres.log'),$port,$historySettings) -WindowStyle Hidden -PassThru
     $readyBy = [DateTime]::UtcNow.AddSeconds(20)
     do {
         & (Join-Path $PgBin 'pg_isready.exe') -q -h 127.0.0.1 -p $port -t 1
@@ -50,6 +54,14 @@ try {
         PARITY_MOBILE_TEST_DATABASE_URL="postgresql://parity_test_admin:${password}@127.0.0.1:${port}/${database}"
         PARITY_GATEWAY_SECRET='parity-android-disposable-fixture-session-v1'
     }
+    $history = 'parity_history_test_' + $id
+    if ($Charts) {
+        $config.PARITY_MOBILE_HISTORY_URL = "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/${history}"
+        $config.PARITY_MOBILE_HISTORY_AUTHORITY = "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/parity_history_test_$([Guid]::NewGuid().ToString('N'))"
+    } else {
+        $config.PARITY_MOBILE_HISTORY_URL = $null
+        $config.PARITY_MOBILE_HISTORY_AUTHORITY = $null
+    }
     foreach ($name in $config.Keys) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
         [Environment]::SetEnvironmentVariable($name,$config[$name],'Process')
@@ -57,7 +69,36 @@ try {
     $db = @('-X','-w','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p',"$port",'-U','parity_test_admin')
     Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $database"))
     Run-Checked $psql ($db + @('-d',$database,'-f','bootstrap/roles.sql'))
-    Run-Checked $exe @('mobile-fixture','--cert',$cert,'--key',$key,'--rate',"$Rate",'--seconds',"$Seconds")
+    if ($Charts) {
+        $authority = $config.PARITY_MOBILE_HISTORY_AUTHORITY.Split('/')[-1]
+        Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $history"))
+        Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $authority"))
+    }
+    if ($VerifyChartFaults) {
+        $stdout = Join-Path $root 'gateway.log'
+        $stderr = Join-Path $root 'gateway-errors.log'
+        $arguments = 'mobile-fixture --cert "{0}" --key "{1}" --rate {2} --seconds {3}' -f $cert,$key,$Rate,$Seconds
+        $gateway = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        try {
+            $until = [DateTime]::UtcNow.AddSeconds(35)
+            do {
+                if ($gateway.HasExited) { throw 'Chart fault fixture exited before readiness' }
+                $ready = Select-String -LiteralPath $stdout -SimpleMatch 'MOBILE_FIXTURE_READY' -Quiet
+                if (-not $ready) { Start-Sleep -Milliseconds 150 }
+            } until ($ready -or [DateTime]::UtcNow -ge $until)
+            if (-not $ready) { throw 'Chart fault fixture did not become ready' }
+            $python = Get-Command python -CommandType Application | Select-Object -First 1 -ExpandProperty Source
+            Run-Checked $python @('scripts/check-mobile-charts.py','--ca',$cert,'--faults',$psql)
+            if (-not $gateway.WaitForExit(10000) -or $gateway.ExitCode -ne 0) { throw 'Chart fixture did not close after revocation' }
+        } finally {
+            if (-not $gateway.HasExited) { Stop-Process -Id $gateway.Id }
+            $gateway.Dispose()
+            Get-Content -LiteralPath $stdout,$stderr
+        }
+    } else {
+        Run-Checked $exe @('mobile-fixture','--cert',$cert,'--key',$key,'--rate',"$Rate",'--seconds',"$Seconds")
+    }
 } finally {
     if (Test-Path -LiteralPath (Join-Path $data 'postmaster.pid')) {
         & $pgCtl stop -m fast -w -D $data

@@ -34,6 +34,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "mobile_chart.rs"]
+mod chart;
+
 const LIFE: Duration = Duration::from_secs(3600);
 const SEARCH_CURSOR_LIMIT: usize = 128;
 
@@ -94,6 +97,7 @@ struct Mobile {
     hub: Arc<g::Hub>,
     digest: [u8; 32],
     rows: Vec<Asset>,
+    charts: Option<chart::Api>,
     cursors: Mutex<HashMap<Uuid, (r::SearchCursor, Instant)>>,
 }
 
@@ -425,7 +429,7 @@ async fn health(State(s): State<Arc<Mobile>>, headers: HeaderMap) -> Response {
         StatusCode::OK,
         id,
         serde_json::json!({"catalog":if s.current(){"current"}else{"stale"},
-        "generation":s.catalog.generation(),"synthetic":true,"history":"unavailable","execution":"disabled",
+        "generation":s.catalog.generation(),"synthetic":true,"history":if s.charts.is_some(){"fixture"}else{"unavailable"},"execution":"disabled",
         "source":m::synthetic::SOURCE.provider,"dataset":m::synthetic::SOURCE.dataset,"stream":1}),
     )
 }
@@ -473,7 +477,37 @@ pub async fn run(args: Args) -> Result<()> {
         .acquire_fresh(LIFE)
         .map_err(|_| anyhow::anyhow!("fixture catalog unavailable"))?;
     let (rows, bindings) = catalog_rows(&mut db, &catalog).await?;
-    let routes: Vec<_> = bindings
+    let session = m::synthetic::Session::with_bindings(
+        bindings.clone(),
+        Instant::now(),
+        m::Policy::default(),
+    )?;
+    let chart_listings: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            r.symbol == "SYN-CURRENCY-OPTION"
+                || (r.symbol == "SYN-EQ" && r.venue.as_deref() == Some("FIXTURE-XA"))
+        })
+        .filter_map(|r| r.listing)
+        .collect();
+    let chart_specs = if std::env::var_os("PARITY_MOBILE_HISTORY_URL").is_some() {
+        sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT l.id,coalesce(s.id,t.id) FROM instrument.listing l
+             JOIN instrument.listing_terms t ON t.listing_id=l.id
+                 AND t.effective_during @> transaction_timestamp() AND upper_inf(t.recorded_during)
+             LEFT JOIN instrument.contract_specification s ON s.contract_id=l.instrument_id
+                 AND s.effective_during @> transaction_timestamp() AND upper_inf(s.recorded_during)
+             WHERE l.id=ANY($1)",
+        )
+        .bind(&chart_listings)
+        .fetch_all(&mut db)
+        .await?
+    } else {
+        vec![]
+    };
+    let (chart_api, producer_charts, chart_writer) =
+        chart::prepare(&session, &bindings, &chart_specs).await?;
+    let mut routes: Vec<_> = bindings
         .iter()
         .flat_map(|&b| {
             [g::Field::Quote, g::Field::Statistics, g::Field::Depth]
@@ -482,6 +516,9 @@ pub async fn run(args: Args) -> Result<()> {
                 .map(move |f| (b, f, None))
         })
         .collect();
+    if let Some(chart) = &chart_api {
+        routes.extend(chart.routes());
+    }
     let keys = routes
         .iter()
         .map(|(b, f, _)| g::Key::new(*b, *f))
@@ -511,12 +548,14 @@ pub async fn run(args: Args) -> Result<()> {
         hub: hub.clone(),
         digest: Sha256::digest(secret.as_bytes()).into(),
         rows,
+        charts: chart_api,
         cursors: Mutex::default(),
     });
     let router = Router::new()
         .route("/mobile/v1/search", get(search))
         .route("/mobile/v1/instruments/{id}", get(detail))
         .route("/mobile/v1/health", get(health))
+        .route("/mobile/v1/charts/{id}", get(chart::read))
         .with_state(data.clone());
     let web = TcpListener::bind((Ipv4Addr::LOCALHOST, 8791)).await?;
     let ws = TcpListener::bind((Ipv4Addr::LOCALHOST, 8790)).await?;
@@ -540,13 +579,14 @@ pub async fn run(args: Args) -> Result<()> {
         Some(origin),
     )?
     .catalog_terms(&bindings)?;
-    let mut session =
-        m::synthetic::Session::with_bindings(bindings, Instant::now(), m::Policy::default())?;
+    let mut session = session;
     let mut producer = tokio::task::spawn_blocking(move || -> Result<usize> {
-        let mut consumer = g::MarketConsumer {
+        let consumer = g::MarketConsumer {
             reader: session.engine.reader(),
             sink: input,
         };
+        let mut consumer = chart::Consumer::new(consumer, producer_charts, &session)?;
+        consumer.start(origin)?;
         let start = Instant::now();
         let mut applied = 0;
         for record in feed {
@@ -564,6 +604,7 @@ pub async fn run(args: Args) -> Result<()> {
             if session.on_frame(&frame, &mut consumer)?.is_some() {
                 applied += 1;
             }
+            consumer.publish(origin + chrono::TimeDelta::from_std(record.due)?)?;
         }
         Ok(applied)
     });
@@ -578,7 +619,14 @@ pub async fn run(args: Args) -> Result<()> {
             let published = sqlx::query_scalar::<_, i64>("SELECT ops.catalog_version()")
                 .fetch_one(&mut db)
                 .await;
-            if published.ok() != Some(data.catalog.version().publication) || !data.current() {
+            let grant = match &data.charts {
+                Some(api) => api.verify_display().await,
+                None => Ok(()),
+            };
+            if published.ok() != Some(data.catalog.version().publication)
+                || !data.current()
+                || !matches!(grant, Ok(()) | Err(parity_db::history::HistoryError::Busy))
+            {
                 data.hub.ingress_gap();
                 break;
             }
@@ -593,6 +641,9 @@ pub async fn run(args: Args) -> Result<()> {
     http_task.await??;
     ws_task.await??;
     worker.abort();
+    if let Some(writer) = chart_writer {
+        writer.await??;
+    }
     println!("MOBILE_FIXTURE_STOP applied={}", result?);
     Ok(())
 }

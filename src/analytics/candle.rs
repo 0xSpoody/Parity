@@ -106,7 +106,7 @@ pub struct SeriesConfig {
     pub frames: Vec<Timeframe>,
 }
 impl SeriesConfig {
-    pub(crate) fn identity(&self) -> SeriesKey {
+    pub fn identity(&self) -> SeriesKey {
         SeriesKey {
             instrument: self.binding.instrument,
             listing: self.binding.listing,

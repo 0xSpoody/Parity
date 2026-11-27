@@ -169,4 +169,13 @@ The original initialization brief, product boundaries, long-term directive and A
 | --- | --- |
 | Native Android shell and ADR 0010 | Owner approved Kotlin and Compose for the isolated fixture app. The architecture and chart experiment checkpoint is `ab195b3`. Physical chart renderer adoption and approved performance budgets remain open. [ADR 0010](decisions/0010-native-android-fixture-architecture.md) |
 | Discovery, market state and persistent watchlists | The fixture reuses authoritative catalog migrations and search, normalized market state and the WSS v1 schema. Android uses permanent instrument/listing keys and distinct stale/unavailable states. Pinned local credentials and endpoint confinement bound the scope. [Assignment 1](PHASE_5_ASSIGNMENT_1.md) |
+
+## Phase 5 Assignment 2 evidence
+
+| Requirement | Implementation and verification scope |
+| --- | --- |
+| Historical and live financial identity | Existing Rust candle series, TimescaleDB revisions and signed cursors, and WSS v1 chart records provide synthetic OHLC, volume, corrections and status. Android joins on catalog generation and full chart series identity. The fixture oracle checks exact seed facts. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
+| Native chart and viewport | Both Android hosts render the same candles, line, area, volume, indicators and axes. Display aggregation preserves extrema and session identity, and viewport coordinates stay separate from authoritative values. JVM tests exercise precision, gaps, revision precedence and zoom geometry. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
+| Renderer and watchlist qualification | Original probe evidence and the matched complete-chart emulator runs are retained. Physical 60/90/120 Hz, power, thermal and touch qualification remain open. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
+| Stale data, recovery and permissions | Fixture history and live paths are scoped to two synthetic listings with a separate source authority. The synthetic fixture receipt does not cover uncommitted queue contents. Backend release gates and customer recovery requirements remain open. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
 | Phase 3 and 4 dependencies | History/pagination, client-facing execution and real broker qualification remain separate. No earlier acceptance or release gate was revised. [Historical closeout](PHASE_3_FINAL.md) ? [Execution closeout](PHASE_4_FINAL.md) |

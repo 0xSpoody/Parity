@@ -58,10 +58,10 @@ internal fun ByteString.uuid(): UUID {
     return UUID(buffer.long, buffer.long).also { require(it != UUID(0, 0)) }
 }
 
-data class Select(val key: ListingKey, val field: Int) {
+data class Select(val key: ListingKey, val field: Int, val timeframe: Int = 0) {
     fun wire(scope: MarketScope): Wire.Selector = Wire.Selector.newBuilder().setInstrument(key.instrument.bytes())
         .setListing(key.listing?.bytes() ?: ByteString.EMPTY).setProvider(scope.provider.bytes()).setDataset(scope.dataset.bytes())
-        .setStream(scope.stream).setField(field).build()
+        .setStream(scope.stream).setField(field).setTimeframe(timeframe).build()
 }
 
 data class MarketRow(
@@ -83,7 +83,7 @@ enum class ConnectionState(val status: String) {
     Background("Updates paused"), Unavailable("Fixture unavailable"), Denied("Session denied"),
 }
 
-internal data class Applied(val snapshot: Boolean, val rows: Map<ListingKey, MarketRow>)
+internal data class Applied(val snapshot: Boolean, val rows: Map<ListingKey, MarketRow>, val chart: List<ChartChange> = emptyList())
 
 /** Decode and apply one bounded gateway session in wire order before publishing. */
 internal class MarketDecoder(private val scope: MarketScope, private val desired: Set<Select>) {
@@ -110,7 +110,7 @@ internal class MarketDecoder(private val scope: MarketScope, private val desired
             for (definition in frame.dictionaryList) {
                 val match = selectors[definition.selector] ?: error("unexpected selector")
                 require(definition.key != 0 && unique.add(match) && definition.priceScale in 0..18 &&
-                    definition.quantityScale in 0..18 && definition.tick > 0 && definition.step > 0 && !definition.hasSeries())
+                    definition.quantityScale in 0..18 && definition.tick > 0 && definition.step > 0 && definition.hasSeries() == (match.field == 4))
                 require(byKey.put(definition.key, match to definition) == null)
             }
             dictionary = byKey
@@ -121,8 +121,10 @@ internal class MarketDecoder(private val scope: MarketScope, private val desired
             require(sequence != ULong.MAX_VALUE && frame.sequence.toULong() == sequence + 1uL) { "gateway sequence gap" }
         }
         val changed = LinkedHashMap<ListingKey, MarketRow>()
+        val chart = ArrayList<ChartChange>(2)
         if (initial) {
             for ((selector, definition) in dictionary.values) {
+                if (selector.field == 4) continue
                 val seed = MarketRow(priceScale = definition.priceScale, sizeScale = definition.quantityScale)
                 val previous = changed.putIfAbsent(selector.key, seed)
                 require(previous == null || previous == seed)
@@ -130,7 +132,11 @@ internal class MarketDecoder(private val scope: MarketScope, private val desired
         }
         for (record in frame.recordsList) {
             val row = Wire.Record.parseFrom(record)
-            val (selector, _) = dictionary[row.key] ?: error("unknown dictionary key")
+            val (selector, definition) = dictionary[row.key] ?: error("unknown dictionary key")
+            if (selector.field == 4) {
+                chart += row.chartChange(scope.generation, selector, definition)
+                continue
+            }
             val previous = changed[selector.key] ?: rows.getValue(selector.key)
             val next = when (row.dataCase) {
                 Wire.Record.DataCase.QUOTE -> {
@@ -163,7 +169,7 @@ internal class MarketDecoder(private val scope: MarketScope, private val desired
         rows.putAll(changed)
         sequence = frame.sequence.toULong()
         watermark = frame.watermark.toULong()
-        return Applied(initial, changed)
+        return Applied(initial, changed, chart)
     }
 
     private fun book(row: MarketRow, book: Wire.Book, initial: Boolean): MarketRow {
