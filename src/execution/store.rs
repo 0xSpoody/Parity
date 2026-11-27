@@ -1,5 +1,8 @@
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -7,15 +10,15 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    PgConnection, PgPool,
+    Acquire, PgConnection, PgPool,
     migrate::Migrator,
     types::{BigDecimal, Json},
 };
 use uuid::Uuid;
 
 use super::{
-    Account, Action, Binding, Capability, Command, CommandState, CommandStatus, Denial, Principal,
-    Projection, Quality, Receipt, Route, Status, Terms,
+    Account, Action, Binding, Capabilities, Capability, Command, CommandState, CommandStatus,
+    Denial, Principal, Product, Projection, Quality, Receipt, Route, Status, Terms,
 };
 use crate::runtime::{CatalogStore, Scope};
 
@@ -52,10 +55,32 @@ pub struct ExecutionStore {
     pub(crate) pool: PgPool,
     catalog: Arc<CatalogStore>,
     pub(crate) route: Route,
+    busy_armed: AtomicU64,
+    busy_pending: AtomicU64,
+    busy_outbox: AtomicU64,
+    #[cfg(test)]
+    queue_behind_active_dispatch: bool,
 }
 
 type StoredOrder = (Json<Projection>, Json<Binding>);
 type Replay = (Uuid, Uuid, DateTime<Utc>, Vec<u8>);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IntakeProfile {
+    pub canonicalize: Duration,
+    pub acquire: Duration,
+    pub begin: Duration,
+    pub account_lock: Duration,
+    pub authorization: Duration,
+    pub idempotency: Duration,
+    pub budget: Duration,
+    pub resolve: Duration,
+    pub financial: Duration,
+    pub order: Duration,
+    pub command: Duration,
+    pub outbox: Duration,
+    pub commit: Duration,
+}
 
 impl ExecutionStore {
     pub fn new(pool: PgPool, catalog: Arc<CatalogStore>, route: Route) -> Self {
@@ -63,7 +88,21 @@ impl ExecutionStore {
             pool,
             catalog,
             route,
+            busy_armed: AtomicU64::new(0),
+            busy_pending: AtomicU64::new(0),
+            busy_outbox: AtomicU64::new(0),
+            #[cfg(test)]
+            queue_behind_active_dispatch: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evaluate_queued_admission(&mut self) {
+        self.queue_behind_active_dispatch = true;
+    }
+
+    pub fn busy_refusals(&self) -> [u64; 3] {
+        [&self.busy_armed, &self.busy_pending, &self.busy_outbox].map(|c| c.load(Ordering::Relaxed))
     }
 
     pub(crate) async fn binding(
@@ -111,8 +150,14 @@ impl ExecutionStore {
              WHERE l.id=$1 AND l.instrument_id=$2 AND ops.catalog_version()=$7 LIMIT 2",
         ).bind(listing).bind(instrument).bind(self.route.provider.namespace).bind(scope)
           .bind(&terms.alias).bind(self.route.provider.capability).bind(terms.publication)
-          .fetch_all(conn).await?;
+          .fetch_all(&mut *conn).await?;
         let [e] = evidence.as_slice() else {
+            let current: i64 = sqlx::query_scalar("SELECT ops.catalog_version()")
+                .fetch_one(conn)
+                .await?;
+            if current != terms.publication {
+                return Err(Denial::StaleCatalog.into());
+            }
             return Err(Denial::OutsideSession.into());
         };
         Ok(Binding {
@@ -136,6 +181,9 @@ impl ExecutionStore {
             lot: terms.lot,
             maximum: terms.maximum,
             multiplier: terms.multiplier,
+            asset: Some(terms.asset),
+            settlement_currency: terms.settlement_currency,
+            settlement_convention: terms.settlement_convention,
         })
     }
 
@@ -143,24 +191,49 @@ impl ExecutionStore {
         &self,
         actor: Principal,
         command: Command,
-        supported: bool,
-    ) -> Result<(Receipt, Duration)> {
+        caps: Capabilities,
+    ) -> Result<(Receipt, IntakeProfile)> {
+        let canonical_start = Instant::now();
         if command.key.is_nil()
-            || command
-                .action
-                .terms()
-                .is_some_and(|t| t.quantity.scale > 18 || t.limit.scale > 18)
+            || command.action.terms().is_some_and(|t| !t.supported_scale())
+            || matches!(&command.action, Action::ExitPosition { expected_position, .. } if expected_position.scale > 18)
         {
             return Err(Denial::InvalidTerms.into());
         }
         let account = command.account;
         let action = command.action.canonical();
         let canonical = serde_json::to_vec(&(1, &action))?;
-        let mut tx = self.pool.begin().await?;
-        let (enabled, _) = lock_account(&mut tx, account, self.route.provider.provider).await?;
+        let digest = Sha256::digest(&canonical).to_vec();
+        let mut profile = IntakeProfile {
+            canonicalize: canonical_start.elapsed(),
+            ..IntakeProfile::default()
+        };
+        let t = Instant::now();
+        let mut conn = self.pool.acquire().await?;
+        profile.acquire = t.elapsed();
+        let t = Instant::now();
+        let mut tx = conn.begin().await?;
+        profile.begin = t.elapsed();
+        let t = Instant::now();
+        let (enabled, cancellations_enabled, _) =
+            lock_account(&mut tx, account, self.route.provider.provider).await?;
+        profile.account_lock = t.elapsed();
 
+        let t = Instant::now();
         let (instrument, listing, side, existing) = match &action {
             Action::Place {
+                instrument,
+                listing,
+                side,
+                ..
+            }
+            | Action::PlaceOrder {
+                instrument,
+                listing,
+                side,
+                ..
+            }
+            | Action::ExitPosition {
                 instrument,
                 listing,
                 side,
@@ -173,6 +246,8 @@ impl ExecutionStore {
             }
         };
         authorize(&mut tx, actor, account, listing, action.kind()).await?;
+        profile.authorization = t.elapsed();
+        let t = Instant::now();
         let replay: Option<Replay> = sqlx::query_as(
             "SELECT id,order_id,accepted_at,canonical FROM execution.command
              WHERE tenant=$1 AND account=$2 AND key=$3",
@@ -182,73 +257,116 @@ impl ExecutionStore {
         .bind(command.key)
         .fetch_optional(&mut *tx)
         .await?;
+        profile.idempotency = t.elapsed();
         if let Some((id, order, accepted_at, old)) = replay {
             if old != canonical {
                 return Err(Denial::Conflict.into());
             }
+            let t = Instant::now();
             tx.commit().await?;
+            profile.commit = t.elapsed();
             return Ok((
                 Receipt {
                     command: id,
                     order,
                     accepted_at,
                 },
-                Duration::ZERO,
+                profile,
             ));
         }
-        if !enabled {
+        let cancel = action.kind() == "cancel";
+        if !(if cancel {
+            cancellations_enabled
+        } else {
+            enabled
+        }) {
             return Err(Denial::Disabled.into());
         }
-        let (queued, armed, uncertain): (i64, bool, bool) = sqlx::query_as(
+        let t = Instant::now();
+        let (queued, armed, uncertain, undelivered, accepted_at): (i64, bool, bool, i64, DateTime<Utc>) = sqlx::query_as(
             "SELECT count(*),coalesce(bool_or(state='armed'),false),
-             coalesce(bool_or(state IN ('unknown','escalated')),false)
+             coalesce(bool_or(state IN ('unknown','escalated')),false),
+             (SELECT count(*) FROM (
+                 SELECT 1 FROM execution.orders o JOIN execution.outbox e ON e.order_id=o.id
+                 JOIN execution.outbox_delivery d ON d.event=e.id
+                 WHERE o.account=$1 AND d.delivered_at IS NULL LIMIT 544
+              ) pending),transaction_timestamp()
              FROM execution.command WHERE account=$1 AND state IN ('accepted','armed','unknown','escalated')",
         ).bind(account.id).fetch_one(&mut *tx).await?;
         if uncertain {
             return Err(Denial::UnknownOutcome.into());
         }
-        if armed || queued >= PENDING_LIMIT {
+        #[cfg(test)]
+        let refuse_armed = armed && !self.queue_behind_active_dispatch;
+        #[cfg(not(test))]
+        let refuse_armed = armed;
+        if refuse_armed || queued >= PENDING_LIMIT {
+            let count = if refuse_armed {
+                &self.busy_armed
+            } else {
+                &self.busy_pending
+            };
+            count.fetch_add(1, Ordering::Relaxed);
             return Err(Denial::Busy.into());
         }
-        let undelivered: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM (
-                SELECT 1 FROM execution.orders o JOIN execution.outbox e ON e.order_id=o.id
-                JOIN execution.outbox_delivery d ON d.event=e.id
-                WHERE o.account=$1 AND d.delivered_at IS NULL LIMIT 512
-             ) pending",
-        )
-        .bind(account.id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if undelivered >= 512 {
+        if undelivered >= if cancel { 544 } else { 512 } {
+            self.busy_outbox.fetch_add(1, Ordering::Relaxed);
             return Err(Denial::Busy.into());
         }
-        if !supported
+        profile.budget = t.elapsed();
+        if matches!(action, Action::Amend { .. } | Action::AmendOrder { .. }) && !caps.amend_total
+            || cancel && !caps.cancel
+            || matches!(action, Action::ExitPosition { .. }) && !caps.position_exit
             || matches!(
                 action,
                 Action::Place {
                     capability: Capability::Other,
+                    ..
+                } | Action::PlaceOrder {
+                    instruction: super::Instruction {
+                        product: Product::Legacy,
+                        ..
+                    },
+                    ..
+                } | Action::ExitPosition {
+                    product: Product::Legacy,
                     ..
                 }
             )
         {
             return Err(Denial::Unsupported.into());
         }
-        let validation_start = Instant::now();
-        let binding = self.binding(&mut tx, instrument, listing).await?;
+        let t = Instant::now();
+        let binding = if cancel {
+            existing.as_ref().unwrap().1.clone()
+        } else {
+            self.binding(&mut tx, instrument, listing).await?
+        };
+        profile.resolve = t.elapsed();
+        let t = Instant::now();
+        let instruction = existing
+            .as_ref()
+            .map_or_else(|| action.instruction(), |(p, _)| p.working.instruction);
+        let exit = match action {
+            Action::ExitPosition {
+                expected_position, ..
+            } => Some(expected_position),
+            _ => None,
+        };
+        if !cancel && !caps.permits(binding.asset.ok_or(Denial::Specification)?, instruction) {
+            return Err(Denial::Unsupported.into());
+        }
         let terms = action
             .terms()
-            .map(|terms| binding.check(terms))
+            .map(|terms| binding.check(terms, instruction, side, exit))
             .transpose()?;
-        let validation = validation_start.elapsed();
-        let accepted_at: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
+        profile.financial = t.elapsed();
+        let t = Instant::now();
         let mut projection = if let Some((mut p, original)) = existing {
             if p.version != action.target().unwrap().1 {
                 return Err(Denial::StaleOrder.into());
             }
-            if original != binding {
+            if !cancel && !original.matches_route(binding.clone()) {
                 return Err(Denial::StaleCatalog.into());
             }
             if p.status.terminal() || p.broker_order.is_none() || p.quality != Quality::Verified {
@@ -256,6 +374,9 @@ impl ExecutionStore {
             }
             if terms.is_some_and(|t| t.total <= p.filled) {
                 return Err(Denial::InvalidTerms.into());
+            }
+            if terms.is_some_and(|t| !instruction.prices(side, p.working, t, p.status)) {
+                return Err(Denial::Unsupported.into());
             }
             let pending: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM execution.command WHERE order_id=$1 AND state IN ('accepted','armed','unknown','escalated'))",
@@ -281,28 +402,50 @@ impl ExecutionStore {
                 broker_order: None,
                 venue_order: None,
             };
-            sqlx::query("INSERT INTO execution.orders VALUES($1,$2,$3,$4,$5,$6,$7,1)")
-                .bind(p.order)
-                .bind(account.tenant)
-                .bind(account.id)
-                .bind(instrument)
-                .bind(listing)
-                .bind(Json(&binding))
-                .bind(Json(&p))
-                .execute(&mut *tx)
-                .await?;
-            write_terms(&mut tx, &binding, p.order, 0, None, p.working).await?;
+            sqlx::query(
+                "WITH new_order AS (
+                    INSERT INTO execution.orders VALUES($1,$2,$3,$4,$5,$6,$7,1) RETURNING id
+                 )
+                 INSERT INTO execution.terms_revision
+                    (order_id,revision,quantity,limit_price,trigger_price,order_type)
+                 SELECT id,0,$8,$9,$10,$11 FROM new_order",
+            )
+            .bind(p.order)
+            .bind(account.tenant)
+            .bind(account.id)
+            .bind(instrument)
+            .bind(listing)
+            .bind(Json(&binding))
+            .bind(Json(&p))
+            .bind(exact(p.working.total, binding.precision.quantity_scale))
+            .bind(
+                p.working
+                    .limit
+                    .map(|v| exact(v, binding.precision.price_scale)),
+            )
+            .bind(
+                p.working
+                    .trigger
+                    .map(|v| exact(v, binding.precision.price_scale)),
+            )
+            .bind(p.working.instruction.order_type.code())
+            .execute(&mut *tx)
+            .await?;
             p
         };
+        profile.order = t.elapsed();
         let id = Uuid::new_v4();
+        let t = Instant::now();
         sqlx::query(
             "INSERT INTO execution.command
             (id,tenant,account,order_id,principal,key,action,canonical,digest,normalized,accepted_at,state)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'accepted')",
         ).bind(id).bind(account.tenant).bind(account.id).bind(projection.order)
           .bind(actor.0).bind(command.key).bind(action.kind()).bind(&canonical)
-          .bind(Sha256::digest(&canonical).to_vec()).bind(terms.map(Json)).bind(accepted_at)
+          .bind(digest).bind(terms.map(Json)).bind(accepted_at)
           .execute(&mut *tx).await?;
+        profile.command = t.elapsed();
+        let t = Instant::now();
         append(
             &mut tx,
             &mut projection,
@@ -313,14 +456,17 @@ impl ExecutionStore {
             false,
         )
         .await?;
+        profile.outbox = t.elapsed();
+        let t = Instant::now();
         tx.commit().await?;
+        profile.commit = t.elapsed();
         Ok((
             Receipt {
                 command: id,
                 order: projection.order,
                 accepted_at,
             },
-            validation,
+            profile,
         ))
     }
 
@@ -336,10 +482,37 @@ impl ExecutionStore {
         account: Account,
         order: Uuid,
     ) -> Result<Projection> {
+        self.projection_and_listing(actor, account, order)
+            .await
+            .map(|(projection, _)| projection)
+    }
+
+    pub(crate) async fn authorize_broker_read(
+        &self,
+        principal: Principal,
+        account: Account,
+        listing: Uuid,
+    ) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        let owned:bool=sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM execution.account WHERE tenant=$1 AND id=$2 AND provider=$3)",
+        ).bind(account.tenant).bind(account.id).bind(self.route.provider.provider).fetch_one(&mut *conn).await?;
+        if !owned {
+            return Err(Denial::Unauthorized.into());
+        }
+        authorize(&mut conn, principal, account, listing, "read").await
+    }
+
+    pub(crate) async fn projection_and_listing(
+        &self,
+        actor: Principal,
+        account: Account,
+        order: Uuid,
+    ) -> Result<(Projection, Uuid)> {
         let mut conn = self.pool.acquire().await?;
         let (Json(p), Json(b)) = read_order(&mut conn, account, order, false).await?;
         authorize(&mut conn, actor, account, b.listing, "read").await?;
-        Ok(p)
+        Ok((p, b.listing))
     }
 
     pub async fn command_status(
@@ -385,8 +558,8 @@ pub(crate) async fn lock_account(
     conn: &mut PgConnection,
     a: Account,
     provider: Uuid,
-) -> Result<(bool, i64)> {
-    sqlx::query_as("SELECT enabled,generation FROM execution.account WHERE tenant=$1 AND id=$2 AND provider=$3 FOR UPDATE")
+) -> Result<(bool, bool, i64)> {
+    sqlx::query_as("SELECT enabled,cancellations_enabled,generation FROM execution.account WHERE tenant=$1 AND id=$2 AND provider=$3 FOR UPDATE")
         .bind(a.tenant).bind(a.id).bind(provider).fetch_optional(conn).await?.ok_or_else(|| Denial::Unauthorized.into())
 }
 
@@ -451,14 +624,20 @@ pub(crate) async fn write_terms(
     seq: Option<i64>,
     t: Terms,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO execution.terms_revision VALUES($1,$2,$3,$4,$5)")
-        .bind(order)
-        .bind(revision)
-        .bind(seq)
-        .bind(exact(t.total, b.precision.quantity_scale))
-        .bind(exact(t.limit, b.precision.price_scale))
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "INSERT INTO execution.terms_revision
+        (order_id,revision,broker_sequence,quantity,limit_price,trigger_price,order_type)
+        VALUES($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(order)
+    .bind(revision)
+    .bind(seq)
+    .bind(exact(t.total, b.precision.quantity_scale))
+    .bind(t.limit.map(|p| exact(p, b.precision.price_scale)))
+    .bind(t.trigger.map(|p| exact(p, b.precision.price_scale)))
+    .bind(t.instruction.order_type.code())
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -476,14 +655,17 @@ pub(crate) async fn append(
         write_projection(conn, p).await?;
     }
     let event = Uuid::new_v4();
-    sqlx::query("INSERT INTO execution.outbox(id,order_id,sequence,version,kind,authority,command,effective_at,payload)
-                 VALUES ($1,$2,$3,1,$4,$5,$6,$7,$8)")
-        .bind(event).bind(p.order).bind(p.version).bind(kind).bind(authority).bind(command)
+    let version: i16 = if p.working.instruction.product == Product::Legacy {
+        1
+    } else {
+        2
+    };
+    sqlx::query("WITH event AS (
+                    INSERT INTO execution.outbox(id,order_id,sequence,version,kind,authority,command,effective_at,payload)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id
+                 ) INSERT INTO execution.outbox_delivery(event) SELECT id FROM event")
+        .bind(event).bind(p.order).bind(p.version).bind(version).bind(kind).bind(authority).bind(command)
         .bind(effective_at).bind(Json(&*p)).execute(&mut *conn).await?;
-    sqlx::query("INSERT INTO execution.outbox_delivery(event) VALUES($1)")
-        .bind(event)
-        .execute(conn)
-        .await?;
     Ok(())
 }
 

@@ -14,6 +14,7 @@ pub struct Delivery {
     pub sequence: i64,
     pub version: i16,
     pub kind: String,
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
     pub payload: Json<Projection>,
 }
 
@@ -41,7 +42,7 @@ impl ExecutionStore {
                 SET claim=gen_random_uuid(),claimed_until=clock_timestamp()+($2 * interval '1 millisecond')
                 FROM ready WHERE ready.event=d.event RETURNING d.event,d.claim
              )
-             SELECT e.id,c.claim,e.order_id,e.sequence,e.version,e.kind,e.payload
+             SELECT e.id,c.claim,e.order_id,e.sequence,e.version,e.kind,e.recorded_at,e.payload
              FROM claimed c JOIN execution.outbox e ON e.id=c.event",
         ).bind(limit).bind(ms).fetch_all(&self.pool).await?)
     }

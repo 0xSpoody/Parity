@@ -23,6 +23,12 @@ use crate::{
 const EXECUTION_URL: &str = "PARITY_EXECUTION_TEST_DATABASE_URL";
 const BROKER_URL: &str = "PARITY_SYNTHETIC_BROKER_TEST_DATABASE_URL";
 const CHILD: &str = "PARITY_EXECUTION_TEST_CHILD";
+#[path = "expanded_tests.rs"]
+mod expanded;
+#[path = "profile_tests.rs"]
+mod profile;
+#[path = "protocol_tests.rs"]
+mod protocol;
 
 fn options(variable: &str) -> PgConnectOptions {
     let value =
@@ -108,6 +114,9 @@ fn operator() -> Principal {
 
 async fn initialize(admin: &PgPool, mock: &PgPool) {
     let mut db = admin.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO parity_migrator',current_database()); END $$;",
+    ).execute(&mut *db).await.unwrap();
     sqlx::query("SET ROLE parity_migrator")
         .execute(&mut *db)
         .await
@@ -120,18 +129,42 @@ async fn initialize(admin: &PgPool, mock: &PgPool) {
         include_str!("../../tests/sql/import_registry.sql"),
         include_str!("../../tests/sql/reference_registry.sql"),
         include_str!("../../tests/sql/execution_catalog.sql"),
+        include_str!("../../tests/sql/execution_assets.sql"),
     ] {
         sqlx::raw_sql(file).execute(&mut *db).await.unwrap();
     }
     sqlx::query("RESET ROLE").execute(&mut *db).await.unwrap();
+    sqlx::raw_sql(
+        "DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM parity_migrator',current_database()); END $$;
+         CREATE SCHEMA execution_migrations; SET search_path=execution_migrations,pg_catalog",
+    ).execute(&mut *db).await.unwrap();
+    let mut legacy = sqlx::migrate!("./execution-migrations");
+    legacy.migrations.to_mut().truncate(1);
+    legacy.run_direct(&mut *db).await.unwrap();
+    sqlx::raw_sql(
+        "RESET search_path;
+         INSERT INTO execution.account(tenant,id,provider)
+         VALUES(md5('legacy-tenant')::uuid,md5('legacy-account')::uuid,md5('reference-fixture')::uuid);
+         INSERT INTO execution.orders(id,tenant,account,instrument,listing,binding,projection,sequence)
+         VALUES(md5('legacy-order')::uuid,md5('legacy-tenant')::uuid,md5('legacy-account')::uuid,
+                md5('execution-instrument')::uuid,md5('execution-listing')::uuid,'{}',
+                jsonb_build_object('working',jsonb_build_object('total',5,'limit',10025)),1);
+         INSERT INTO execution.terms_revision VALUES(md5('legacy-order')::uuid,0,NULL,5,100.25)",
+    ).execute(&mut *db).await.unwrap();
     migrate_synthetic(&mut db).await.unwrap();
     migrate_synthetic(&mut db).await.unwrap();
+    let (Json(legacy),shape):(Json<Terms>,bool)=sqlx::query_as(
+        "SELECT projection->'working', order_type='limit' AND quantity=5 AND limit_price=100.25 AND trigger_price IS NULL
+         FROM execution.orders o JOIN execution.terms_revision t ON t.order_id=o.id
+         WHERE o.id=md5('legacy-order')::uuid",
+    ).fetch_one(&mut *db).await.unwrap();
+    assert!(shape && legacy.limit == Some(10025) && legacy.trigger.is_none());
     let migrations: (i64,i64,i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM public._sqlx_migrations WHERE success),
          (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),
          (SELECT count(*) FROM pg_tables WHERE schemaname IN ('reference','source','instrument','ops'))",
     ).fetch_one(&mut *db).await.unwrap();
-    assert_eq!(migrations, (14, 1, 52));
+    assert_eq!(migrations, (14, 2, 52));
     let rights: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT has_table_privilege('parity_execution','execution.command','INSERT'),
          has_column_privilege('parity_execution','execution.command','state','UPDATE'),
@@ -236,13 +269,19 @@ async fn state(admin: &PgPool, receipt: &Receipt) -> (String, Option<String>) {
 }
 
 async fn check_financial_oracle(admin: &PgPool, mock: &PgPool) {
-    let independent: Vec<(Uuid, Uuid, Json<Vec<Report>>)> =
-        sqlx::query_as("SELECT account,id,reports FROM synthetic_broker.orders ORDER BY id")
+    use sqlx::types::BigDecimal;
+    type BrokerLedger = (Uuid, Uuid, Uuid, i16, Json<Vec<Report>>);
+    let independent: Vec<BrokerLedger> =
+        sqlx::query_as("SELECT account,id,currency,quantity_scale,reports FROM synthetic_broker.orders ORDER BY id")
             .fetch_all(mock)
             .await
             .unwrap();
+    let currency_fixture: Uuid = sqlx::query_scalar("SELECT md5('exec-xyq')::uuid")
+        .fetch_one(admin)
+        .await
+        .unwrap();
     let mut exact = 0;
-    for (account, broker_order, Json(ledger)) in independent {
+    for (account, broker_order, currency, quantity_scale, Json(ledger)) in independent {
         let local: Option<(Uuid,Json<Projection>)> = sqlx::query_as(
             "SELECT o.id,o.projection FROM execution.external_order e JOIN execution.orders o ON e.order_id=o.id
              WHERE e.account=$1 AND e.broker_order=$2",
@@ -255,20 +294,31 @@ async fn check_financial_oracle(admin: &PgPool, mock: &PgPool) {
         let final_report = ledger.last().unwrap();
         let original_fills: Vec<_> = ledger.iter().filter_map(|r| r.fill).collect();
         let independent_qty: i64 = original_fills.iter().map(|f| f.quantity).sum();
-        let durable: (i64, i64, Vec<String>) = sqlx::query_as(
-            "SELECT count(*)::bigint,coalesce(sum(quantity),0)::bigint,
-             coalesce(array_agg(price::text ORDER BY fill_id),ARRAY[]::text[]) FROM execution.fill WHERE order_id=$1",
+        let durable: (i64, BigDecimal, Vec<BigDecimal>) = sqlx::query_as(
+            "SELECT count(*)::bigint,coalesce(sum(quantity),0)::numeric,
+             coalesce(array_agg(price::numeric ORDER BY fill_id),ARRAY[]::numeric[]) FROM execution.fill WHERE order_id=$1",
         ).bind(id).fetch_one(admin).await.unwrap();
         let mut by_id = original_fills.clone();
         by_id.sort_unstable_by_key(|f| f.id);
         assert_eq!(durable.0, i64::try_from(by_id.len()).unwrap());
-        assert_eq!(durable.1, independent_qty);
+        assert_eq!(
+            durable.1,
+            BigDecimal::new(independent_qty.into(), i64::from(quantity_scale))
+        );
+        let price_scale = if currency == currency_fixture { 3 } else { 2 };
         assert_eq!(
             durable.2,
             by_id
                 .iter()
-                .map(|f| format!("{}.{:02}", f.price / 100, f.price % 100))
+                .map(|f| BigDecimal::new(f.price.into(), price_scale))
                 .collect::<Vec<_>>()
+        );
+        let local_evidence:Vec<Json<Report>>=sqlx::query_scalar(
+            "SELECT payload FROM execution.broker_evidence WHERE order_id=$1 ORDER BY broker_sequence",
+        ).bind(id).fetch_all(admin).await.unwrap();
+        assert_eq!(
+            local_evidence.into_iter().map(|j| j.0).collect::<Vec<_>>(),
+            ledger
         );
         assert_eq!(
             (p.filled, p.status, p.working, p.broker_sequence),
@@ -304,8 +354,28 @@ async fn integrated() {
     initialize(&admin, &mock).await;
     let (instrument, listing, route) = fixture_ids(&admin).await;
     let (a, actor) = add_account(&admin, 0, listing, route.provider.provider).await;
-    let engine = new_engine(&admin, true).await;
+    let mut engine = new_engine(&admin, true).await;
     if std::env::var_os("PARITY_EXECUTION_BENCHMARK").is_some() {
+        if std::env::var_os("PARITY_EXECUTION_PROTOCOL").is_some() {
+            protocol::evaluate(&admin, &mock, instrument, listing, route).await;
+            return;
+        }
+        if std::env::var_os("PARITY_EXECUTION_PROFILE").is_some() {
+            if std::env::var_os("PARITY_EXECUTION_EVAL_ACCEPT_WHILE_ARMED").is_some() {
+                engine.store.evaluate_queued_admission();
+                println!("EXECUTION_EXPERIMENT queue_behind_active_dispatch");
+            }
+            profile::run(
+                &admin,
+                &mock,
+                &engine,
+                instrument,
+                listing,
+                route.provider.provider,
+            )
+            .await;
+            return;
+        }
         benchmark(
             &admin,
             &mock,
@@ -322,14 +392,18 @@ async fn integrated() {
     let absent = Arc::new(CatalogStore::new(Limits::default(), vec![route.provider]));
     let unavailable = ExecutionStore::new(engine.store.pool.clone(), absent.clone(), route);
     denied(
-        unavailable.accept(actor, request.clone(), true).await,
+        unavailable
+            .accept(actor, request.clone(), engine.broker.capabilities())
+            .await,
         Denial::StaleCatalog,
     );
     let mut data_route = route;
     data_route.provider.purpose = ProviderPurpose::MarketData;
     let data_only = ExecutionStore::new(engine.store.pool.clone(), absent, data_route);
     denied(
-        data_only.accept(actor, request.clone(), true).await,
+        data_only
+            .accept(actor, request.clone(), engine.broker.capabilities())
+            .await,
         Denial::Mapping,
     );
     denied(
@@ -617,7 +691,7 @@ async fn integrated() {
     let p = order(&engine, actor, a, &sell).await;
     assert_eq!(
         (p.working.total, p.working.limit, p.filled, p.terms_revision),
-        (30, 10100, 10, 2)
+        (30, Some(10100), 10, 2)
     );
     assert_eq!(state(&admin, &amendment).await.0, "resolved");
     let last = engine
@@ -812,12 +886,66 @@ async fn integrated() {
     assert_eq!(state(&admin, &hidden).await.0, "escalated");
     assert_eq!(blind.work_once().await.unwrap().result, Step::Idle);
     check_financial_oracle(&admin, &mock).await;
+    queued_admission_fault(&admin, &mock, &request, route).await;
+    expanded::scenarios(&admin, &mock, &engine, route.provider.provider).await;
+    check_financial_oracle(&admin, &mock).await;
     let (stop, watch) = watch::channel(false);
     stop.send(true).unwrap();
     engine.run(watch).await.unwrap();
     println!(
         "EXECUTION_GATE independent_broker_ledger ordered_outbox exact_tick_lot account_isolation"
     );
+}
+
+async fn queued_admission_fault(admin: &PgPool, mock: &PgPool, sample: &Command, route: Route) {
+    let Action::Place { listing, .. } = sample.action else {
+        unreachable!()
+    };
+    let (account, actor) = add_account(admin, 37, listing, route.provider.provider).await;
+    let mut probe = new_engine(admin, true).await;
+    probe.store.evaluate_queued_admission();
+    let original = Command {
+        account,
+        ..request_with_key(sample.clone())
+    };
+    let first = probe.accept(actor, original.clone()).await.unwrap();
+    let (_, Some(arm)) = probe.arm().await.unwrap() else {
+        panic!("expected one armed mutation")
+    };
+    let second = probe
+        .accept(actor, request_with_key(original.clone()))
+        .await
+        .unwrap();
+    probe
+        .broker
+        .script(Script {
+            lose_response: true,
+            ..Script::default()
+        })
+        .unwrap();
+    let (reply, _) = probe.send_if_enabled(&arm).await.unwrap().unwrap();
+    assert_eq!(
+        probe.persist_response(&arm, reply).await.unwrap(),
+        Step::Unknown
+    );
+    assert_eq!(probe.work_once().await.unwrap().result, Step::Idle);
+    assert_eq!(state(admin, &second).await.0, "accepted");
+    denied(
+        probe.accept(actor, request_with_key(original)).await,
+        Denial::UnknownOutcome,
+    );
+    let writes: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM synthetic_broker.mutations WHERE account=$1")
+            .bind(account.id)
+            .fetch_one(mock)
+            .await
+            .unwrap();
+    assert_eq!(writes, 1);
+    assert_eq!(probe.reconcile_next().await.unwrap(), Some(true));
+    assert_eq!(state(admin, &first).await.0, "resolved");
+    assert_eq!(probe.work_once().await.unwrap().result, Step::Recorded);
+    assert_eq!(state(admin, &second).await.0, "resolved");
+    println!("EXECUTION_GATE queued_admission_unknown_holds_all_new_dispatch");
 }
 
 async fn atomic_boundaries(

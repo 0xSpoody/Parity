@@ -2,6 +2,8 @@
 
 The independent Phase 4 synthetic execution work has its own [requirements and evidence matrix](PHASE_4_SYNTHETIC_EXECUTION.md#requirements-and-evidence). The original 49 statuses below continue to govern Phase 3.
 
+The subsequent isolated Phase 4 addition traces the expanded order, product, financial, broker and recovery requirements in its [execution and financial contracts](PHASE_4_EXPANDED_EXECUTION.md#execution-and-financial-contracts), [acceptance and subscriber evidence](PHASE_4_EXPANDED_EXECUTION.md#durable-acceptance-profile), and [broker evaluation](PHASE_4_BROKER_EVALUATION.md). It preserves the original phase acceptance register.
+
 ## Scope and sources
 
 This audit uses the original **PARITY — PHASE 3R: HISTORICAL MARKET-DATA STORAGE AND DATABASE EVALUATION**, all 49 numbered sections in order. The owner's source attachment is identified by SHA-256 `caf4d1a5b52466819dc96cb94205f6f6c365c8162cc54548f99075403f25aa3a`. The matched GitHub Actions brief, resume brief, extended-evaluation brief and final decision review supplement it. No separate earlier omission list was available in the supplied attachments or repository. The open items below come directly from the original 49 sections and the supplied follow-ups.

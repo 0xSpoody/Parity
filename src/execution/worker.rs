@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -8,8 +9,8 @@ use tokio::sync::{Mutex, Semaphore, watch};
 use uuid::Uuid;
 
 use super::{
-    Account, Broker, BrokerAction, Command, Denial, Dispatch, ExecutionStore, Lookup, PreSend,
-    Principal, Projection, Quality, Receipt, Report, Response, Terms,
+    Account, AccountReport, Broker, BrokerAction, Command, Denial, Dispatch, ExecutionStore,
+    Lookup, PreSend, Principal, Projection, Quality, Receipt, Report, Response, Terms,
     store::{BROKER_TIMEOUT, append, authorize, lock_account, read_order},
 };
 
@@ -71,19 +72,130 @@ impl<B: Broker> Engine<B> {
             .map(|(receipt, _)| receipt)
     }
 
+    pub async fn broker_account(
+        &self,
+        actor: Principal,
+        account: Account,
+        listing: Uuid,
+        max_age: Duration,
+    ) -> Result<AccountReport> {
+        self.store
+            .authorize_broker_read(actor, account, listing)
+            .await?;
+        let report =
+            tokio::time::timeout(BROKER_TIMEOUT, self.broker.account_report(account, listing))
+                .await
+                .ok()
+                .flatten()
+                .ok_or(Denial::BrokerUnavailable)?;
+        self.store
+            .authorize_broker_read(actor, account, listing)
+            .await?;
+        if report.account != account
+            || report.provider != self.store.route.provider.provider
+            || report.positions.len() > 32
+            || report.holdings.len() > 32
+            || report.balances.len() > 32
+        {
+            return Err(Denial::BrokerConflict.into());
+        }
+        let age = (Utc::now() - report.observed_at)
+            .to_std()
+            .map_err(|_| Denial::BrokerConflict)?;
+        if age > max_age {
+            return Err(Denial::BrokerStale.into());
+        }
+        let mut balances = HashSet::new();
+        let mut positions = HashSet::new();
+        let mut holdings = HashSet::new();
+        if report.balances.iter().any(|r| {
+            r.currency.is_nil()
+                || !balances.insert(r.currency)
+                || [
+                    r.available_funds,
+                    r.available_margin,
+                    r.utilized_margin,
+                    r.margin_requirement,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|v| v.scale > 18)
+        }) || report.positions.iter().any(|p| {
+            p.listing != listing
+                || p.currency.is_nil()
+                || p.quantity.scale > 18
+                || !positions.insert(p.product.code())
+        }) || report.holdings.iter().any(|h| {
+            h.listing != listing
+                || h.currency.is_nil()
+                || h.quantity.scale > 18
+                || h.quantity.coefficient < 0
+                || !holdings.insert(h.listing)
+        }) {
+            return Err(Denial::BrokerConflict.into());
+        }
+        Ok(report)
+    }
+
+    pub async fn broker_order_history(
+        &self,
+        actor: Principal,
+        account: Account,
+        local_order: Uuid,
+    ) -> Result<Vec<Report>> {
+        let (projection, listing) = self
+            .store
+            .projection_and_listing(actor, account, local_order)
+            .await?;
+        let broker_order = projection.broker_order.ok_or(Denial::OrderUnavailable)?;
+        let reports = tokio::time::timeout(
+            BROKER_TIMEOUT,
+            self.broker.lookup(Lookup {
+                account,
+                command: None,
+                broker_order: Some(broker_order),
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or(Denial::BrokerUnavailable)?;
+        self.store
+            .authorize_broker_read(actor, account, listing)
+            .await?;
+        if reports.is_empty()
+            || reports.len() > super::REPORT_LIMIT
+            || reports.iter().enumerate().any(|(i, r)| {
+                r.account != account
+                    || r.listing != listing
+                    || r.order != broker_order
+                    || r.sequence != i as i64 + 1
+            })
+        {
+            return Err(Denial::BrokerConflict.into());
+        }
+        Ok(reports)
+    }
+
     pub async fn accept_profile(
         &self,
         actor: Principal,
         command: Command,
     ) -> Result<(Receipt, Duration)> {
+        self.accept_detailed(actor, command)
+            .await
+            .map(|(receipt, profile)| (receipt, profile.resolve + profile.financial))
+    }
+
+    pub async fn accept_detailed(
+        &self,
+        actor: Principal,
+        command: Command,
+    ) -> Result<(Receipt, super::IntakeProfile)> {
         let _slot = self.intake.try_acquire().map_err(|_| Denial::Busy)?;
-        let profile = self.broker.capabilities();
-        let supported = match command.action {
-            super::Action::Place { .. } => profile.day_limit,
-            super::Action::Amend { .. } => profile.amend_total,
-            super::Action::Cancel { .. } => profile.cancel,
-        };
-        self.store.accept(actor, command, supported).await
+        self.store
+            .accept(actor, command, self.broker.capabilities())
+            .await
     }
 
     /// One bounded operating loop. Shutdown finishes the active bounded
@@ -146,15 +258,19 @@ impl<B: Broker> Engine<B> {
                 JOIN execution.orders o ON c.order_id=o.id
                 JOIN execution.account_grant g
                     ON g.tenant=a.tenant AND g.account=a.id AND g.listing=o.listing AND g.principal=c.principal
-                WHERE a.tenant=$1 AND a.id=$2 AND a.enabled AND a.generation=$3 AND d.fence=$4
+                WHERE a.tenant=$1 AND a.id=$2 AND a.generation=$3 AND d.fence=$4
                 AND c.state='armed' AND NOT g.revoked AND g.expires_at>clock_timestamp()
-                AND CASE c.action WHEN 'place' THEN g.may_place WHEN 'amend' THEN g.may_amend
-                    WHEN 'cancel' THEN g.may_cancel ELSE false END
-                AND (o.binding->>'session_end')::timestamptz>clock_timestamp()
-                AND (o.binding->>'catalog_version')::bigint=ops.catalog_version())",
+                AND CASE c.action WHEN 'place' THEN a.enabled AND g.may_place
+                    WHEN 'amend' THEN a.enabled AND g.may_amend
+                    WHEN 'cancel' THEN a.cancellations_enabled AND g.may_cancel ELSE false END
+                AND (c.action='cancel' OR ((o.binding->>'session_end')::timestamptz>clock_timestamp()
+                AND (o.binding->>'catalog_version')::bigint=ops.catalog_version())))",
         ).bind(a.tenant).bind(a.id).bind(work.generation).bind(work.fence)
           .fetch_one(&self.store.pool).await?;
-        if !eligible || !self.store.catalog_current(work.publication) {
+        if !eligible
+            || !matches!(work.request.action, BrokerAction::Cancel { .. })
+                && !self.store.catalog_current(work.publication)
+        {
             self.finish(work, "denied", "send_fence_closed", false)
                 .await?;
             return Ok(None);
@@ -212,8 +328,8 @@ impl<B: Broker> Engine<B> {
         let mut tx = self.store.pool.begin().await?;
         // Lock only the eligible account. Admission and evidence use the
         // same account-first order. An inherited attempt remains blocked.
-        let row: Option<(Uuid, Uuid, bool, i64)> = sqlx::query_as(
-            "SELECT a.tenant,a.id,a.enabled,a.generation FROM execution.account a
+        let row: Option<(Uuid, Uuid, bool, bool, i64)> = sqlx::query_as(
+            "SELECT a.tenant,a.id,a.enabled,a.cancellations_enabled,a.generation FROM execution.account a
              JOIN LATERAL (
                 SELECT accepted_at FROM execution.command WHERE account=a.id AND state='accepted'
                 ORDER BY accepted_at,id LIMIT 1
@@ -223,7 +339,7 @@ impl<B: Broker> Engine<B> {
              )
              ORDER BY next.accepted_at,a.id LIMIT 1 FOR UPDATE OF a SKIP LOCKED",
         ).bind(self.store.route.provider.provider).fetch_optional(&mut *tx).await?;
-        let Some((tenant, id, enabled, generation)) = row else {
+        let Some((tenant, id, enabled, cancellations_enabled, generation)) = row else {
             return Ok((Step::Idle, None));
         };
         let a = Account { tenant, id };
@@ -248,28 +364,43 @@ impl<B: Broker> Engine<B> {
         };
         let (Json(mut p), Json(binding)) = read_order(&mut tx, a, order, true).await?;
         let eligible: Result<BrokerAction> = async {
-            if !enabled {
+            if !(if kind == "cancel" {
+                cancellations_enabled
+            } else {
+                enabled
+            }) {
                 return Err(Denial::Disabled.into());
             }
             authorize(&mut tx, Principal(actor), a, binding.listing, &kind).await?;
-            let current = self
-                .store
-                .binding(&mut tx, binding.instrument, binding.listing)
-                .await?;
-            if current != binding {
-                return Err(Denial::StaleCatalog.into());
-            }
             if kind != "place" && (p.status.terminal() || p.quality != Quality::Verified) {
                 return Err(Denial::OrderUnavailable.into());
             }
             let profile = self.broker.capabilities();
+            if kind != "cancel" {
+                let current = self
+                    .store
+                    .binding(&mut tx, binding.instrument, binding.listing)
+                    .await?;
+                if !profile.permits(
+                    current.asset.ok_or(Denial::Specification)?,
+                    p.working.instruction,
+                ) || p.working.reduce_from.is_some() && !profile.position_exit
+                {
+                    return Err(Denial::Unsupported.into());
+                }
+                if !binding.matches_route(current) {
+                    return Err(Denial::StaleCatalog.into());
+                }
+            }
             match (kind.as_str(), terms, p.broker_order) {
-                ("place", Some(Json(t)), None) if profile.day_limit => Ok(BrokerAction::Place {
+                ("place", Some(Json(t)), None) => Ok(BrokerAction::Place {
                     side: p.side,
                     terms: t,
                 }),
                 ("amend", Some(Json(t)), Some(broker_order))
-                    if profile.amend_total && t.total > p.filled =>
+                    if profile.amend_total
+                        && t.total > p.filled
+                        && t.instruction.prices(p.side, p.working, t, p.status) =>
                 {
                     Ok(BrokerAction::Amend {
                         broker_order,
@@ -349,6 +480,9 @@ impl<B: Broker> Engine<B> {
                     account: a,
                     command,
                     listing: binding.listing,
+                    currency: binding.currency,
+                    quantity_scale: binding.precision.quantity_scale,
+                    signed_prices: binding.valid_price(p.working.instruction, 0),
                     action,
                     sent_at: at,
                 },
@@ -483,22 +617,51 @@ impl<B: Broker> Engine<B> {
     }
 
     pub async fn set_enabled(&self, actor: Principal, a: Account, enabled: bool) -> Result<()> {
+        self.set_control(actor, a, enabled, false).await
+    }
+
+    pub async fn set_cancellations_enabled(
+        &self,
+        actor: Principal,
+        a: Account,
+        enabled: bool,
+    ) -> Result<()> {
+        self.set_control(actor, a, enabled, true).await
+    }
+
+    async fn set_control(
+        &self,
+        actor: Principal,
+        a: Account,
+        enabled: bool,
+        cancel: bool,
+    ) -> Result<()> {
         if actor != self.operator {
             return Err(Denial::Unauthorized.into());
         }
         let _send = self.send.lock().await;
         let mut tx = self.store.pool.begin().await?;
         lock_account(&mut tx, a, self.store.route.provider.provider).await?;
-        sqlx::query("UPDATE execution.account SET enabled=$3,generation=generation+1 WHERE tenant=$1 AND id=$2")
-            .bind(a.tenant).bind(a.id).bind(enabled).execute(&mut *tx).await?;
+        let sql = if cancel {
+            "UPDATE execution.account SET cancellations_enabled=$3,generation=generation+1 WHERE tenant=$1 AND id=$2"
+        } else {
+            "UPDATE execution.account SET enabled=$3,generation=generation+1 WHERE tenant=$1 AND id=$2"
+        };
+        sqlx::query(sql)
+            .bind(a.tenant)
+            .bind(a.id)
+            .bind(enabled)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("INSERT INTO execution.audit(id,tenant,account,kind) VALUES($1,$2,$3,$4)")
             .bind(Uuid::new_v4())
             .bind(a.tenant)
             .bind(a.id)
-            .bind(if enabled {
-                "execution_enabled"
-            } else {
-                "execution_disabled"
+            .bind(match (cancel, enabled) {
+                (true, true) => "cancellations_enabled",
+                (true, false) => "cancellations_disabled",
+                (false, true) => "execution_enabled",
+                (false, false) => "execution_disabled",
             })
             .execute(&mut *tx)
             .await?;

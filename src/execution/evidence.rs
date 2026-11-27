@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::{
     Account, Binding, Disposition, ExecutionStore, Projection, Quality, REPORT_LIMIT, Rejection,
-    Report, Side, Status, Terms,
+    Report, Status, Terms,
     store::{append, exact, lock_account, read_order, write_terms},
 };
 
@@ -160,11 +160,9 @@ async fn apply(
 ) -> Result<()> {
     require(p.broker_order.is_none_or(|order| order == r.order))?;
     require(
-        r.terms.total > 0
-            && r.terms.total <= b.maximum
-            && r.terms.total % b.lot == 0
-            && r.terms.limit > 0
-            && r.terms.limit % b.precision.tick == 0
+        b.valid_terms(r.terms)
+            && r.terms.instruction == p.working.instruction
+            && r.terms.reduce_from == p.working.reduce_from
             && r.cumulative >= 0
             && r.cumulative <= r.terms.total,
     )?;
@@ -177,7 +175,11 @@ async fn apply(
             },
     )?;
     require(match r.status {
-        Status::Registered | Status::Working | Status::Rejected => r.cumulative == 0,
+        Status::Registered
+        | Status::AwaitingTrigger
+        | Status::Triggered
+        | Status::Working
+        | Status::Rejected => r.cumulative == 0,
         Status::Partial => r.cumulative > 0 && r.cumulative < r.terms.total,
         Status::Filled => r.cumulative == r.terms.total,
         Status::Canceled | Status::Expired => r.cumulative < r.terms.total,
@@ -186,12 +188,34 @@ async fn apply(
     require(
         !p.status.terminal() || (r.status == p.status && r.terms == p.working && r.fill.is_none()),
     )?;
-    require(
-        p.status != Status::Partial
-            || r.status != Status::Registered && r.status != Status::Working,
-    )?;
-    require(p.status != Status::Working || r.status != Status::Registered)?;
+    require(match r.status {
+        Status::Registered => matches!(p.status, Status::Unreported | Status::Registered),
+        Status::AwaitingTrigger => matches!(p.status, Status::Registered | Status::AwaitingTrigger),
+        Status::Triggered => matches!(p.status, Status::AwaitingTrigger | Status::Triggered),
+        Status::Working => matches!(
+            p.status,
+            Status::Registered | Status::Triggered | Status::Working
+        ),
+        Status::Rejected => matches!(p.status, Status::Unreported | Status::Rejected),
+        _ => p.status != Status::Unreported,
+    })?;
     require(p.venue_order.is_none() || p.venue_order == r.venue_order)?;
+    let stop = p.working.instruction.order_type.is_stop();
+    match r.trigger_observed {
+        Some(price) => require(
+            stop && p.status == Status::AwaitingTrigger
+                && r.status == Status::Triggered
+                && r.outcome.is_none()
+                && r.fill.is_none()
+                && b.valid_price(r.terms.instruction, price)
+                && p.working.triggered(p.side, price),
+        )?,
+        None => {
+            require(r.status != Status::Triggered || p.status == Status::Triggered)?;
+            require(r.status != Status::AwaitingTrigger || stop)?;
+            require(!stop || !r.status.activated() || p.status.activated())?;
+        }
+    }
 
     let mut outcome = None;
     let changed = r.terms_revision != p.terms_revision;
@@ -219,6 +243,10 @@ async fn apply(
                     && changed
                     && terms.is_some_and(|v| v.0 == r.terms)
                     && !r.status.terminal()
+                    && r.terms
+                        .instruction
+                        .prices(p.side, p.working, r.terms, p.status)
+                    && r.status == p.status
             }
             ("cancel", Disposition::Accepted) => {
                 p.broker_sequence > 0 && !changed && r.status == Status::Canceled
@@ -250,6 +278,12 @@ async fn apply(
             Disposition::Rejected(Rejection::Margin) => "broker_margin_rejected",
             Disposition::Rejected(Rejection::AlreadyClosed) => "broker_already_closed",
             Disposition::Rejected(Rejection::InvalidTotal) => "broker_invalid_total",
+            Disposition::Rejected(Rejection::Funds) => "broker_insufficient_funds",
+            Disposition::Rejected(Rejection::Product) => "broker_product_rejected",
+            Disposition::Rejected(Rejection::PositionChanged) => "broker_position_changed",
+            Disposition::Rejected(Rejection::TriggerAmendment) => {
+                "broker_trigger_amendment_rejected"
+            }
         };
         sqlx::query("UPDATE execution.command SET state='resolved',disposition=$2 WHERE id=$1")
             .bind(command)
@@ -281,12 +315,9 @@ async fn apply(
             !fill.id.is_nil()
                 && fill.quantity > 0
                 && fill.quantity % b.lot == 0
-                && fill.price > 0
-                && fill.price % b.precision.tick == 0
-                && match p.side {
-                    Side::Buy => fill.price <= p.working.limit,
-                    Side::Sell => fill.price >= p.working.limit,
-                },
+                && b.valid_price(r.terms.instruction, fill.price)
+                && p.working.price_allowed(p.side, fill.price)
+                && (!stop || p.status.activated()),
         )?;
         // The profile identifies reports by scope + sequence and fills by
         // scope + fill ID. The exact same report was removed before reduction.

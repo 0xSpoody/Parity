@@ -132,7 +132,7 @@ pub(super) struct AvailabilityRow {
 const INSTRUMENTS: &str = "
 SELECT i.id,i.kind,left(i.display_name,4097) name,left(issuer.legal_name,4097) issuer,
   left(coalesce(sp.name,scheme.name),4097) scheme,
-  coalesce(p.product_key,security.debt_form,security.trust_kind,
+  coalesce(p.product_key,security.debt_form,security.trust_kind,sp.vehicle,
     a.commodity_code,benchmark.benchmark_key)::text product,
   coalesce(sp.category,method.category,equity.share_form)::text category
 FROM instrument.instrument i
