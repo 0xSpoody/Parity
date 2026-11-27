@@ -189,3 +189,13 @@ The original initialization brief, product boundaries, long-term directive and A
 | Trade management, funds and chart integration | Native action dialogs, exact fill and account-source presentations, visible order-price line, and physical release recovery after network loss and process restart. A separate pinned HTTPS test recovers a discarded acceptance receipt with one dispatch. | Account-report fields can be unavailable. Position-entry price requires an authoritative observation. Premium UI refinement, physical screen accessibility and production capacity remain open. |
 
 [Assignment 3 results and checkpoint](PHASE_5_ASSIGNMENT_3.md)
+
+## Phase 5 premium Android presentation
+
+| Requirement | Implementation and evidence | Remaining verification |
+| --- | --- | --- |
+| Native Market, Trade and Capital workspaces | Carbon and Porcelain, local OFL fonts, command palette, stable listing navigation and read-only broker reports. Samsung release screenshots verify both themes and major workflows. The emulator verifies 200% type and fullscreen landscape. | Representative tablets, physical TalkBack navigation and a larger set of locales. |
+| Professional chart and exact financial interaction | Compose Canvas, incremental chart series, accessible crosshair actions, timeframe and viewport restoration, explicit review and exact broker fills. Independent wire checks cover corrections, gaps, pagination and scoped order recovery. Samsung repeats preserve the allocation reduction. | Navigation tails, higher-refresh-rate qualification, calibrated real touch timing and longer integrated workloads. Position entry prices still require an authoritative source field. |
+| Access and architecture | The same backend, auth, command identity and replay under the release fixture. Physical recovered snapshot, exact fills and the 25-unit holding were observed. Regression suites and archive integrity passed. | Original Phase 3 and Phase 4 acceptance and production gates remain open. |
+
+[Premium Android report](PHASE_5_PREMIUM_ANDROID.md)

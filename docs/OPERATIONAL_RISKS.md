@@ -61,3 +61,7 @@ The subsequent synthetic scope includes market, limit and stop orders, separate 
 | Mobile exposure and market boundaries | Release fixture APKs exercise synthetic observations. No real broker connectivity or real trading entitlement was added. Phase 2E distribution limits and all Phase 3 and Phase 4 production gates remain in force. |
 
 [Assignment 3 evidence](PHASE_5_ASSIGNMENT_3.md)
+
+### Premium Android presentation follow-up
+
+The redesigned fixture retains the same market, historical and execution contracts. One Samsung supplies finite synthetic workloads. Calibrated human touch latency, extended presentation pacing, sustained app-wide allocation, battery draw, thermal headroom and other panels need separate qualification. On the matched 60 Hz emulator, initial watchlist P99 increased from 36.281 to 69.153 ms. The Samsung watchlist P99 improved from 14.319 to 12.033 ms in the first hardware pair, while navigation gained eight traced app-layer drops and its non-dropped duration P99 rose to 38.822 ms. Keep both workloads in the hardware release gate and retain the prior Phase 3 and Phase 4 performance and production requirements. [Design verification and open qualifications](PHASE_5_PREMIUM_ANDROID.md)

@@ -440,8 +440,9 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         if args.resume == "matched":
             record("launch.txt",shell("am","start","-W","-S","-n",ACTIVITY,"--ez","fixtureProfile","true"))
             node("Live fixture")
-            click("Watchlists")
-            click(args.watchlist_name)
+            tab("Watchlists")
+            if maybe(f"10 listings in {args.watchlist_name}") is None:
+                click(args.watchlist_name)
             node(f"10 listings in {args.watchlist_name}")
             shot("12-watchlist")
             watchlist_measure()
