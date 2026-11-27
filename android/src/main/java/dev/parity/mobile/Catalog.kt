@@ -1,0 +1,153 @@
+package dev.parity.mobile
+
+import java.math.BigDecimal
+import java.math.BigInteger
+import java.math.RoundingMode
+import java.nio.ByteBuffer
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONObject
+import parity.gateway.v1.GatewayWire
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+data class ListingKey(val instrument: UUID, val listing: UUID?) {
+    val stable: String get() = "$instrument/${listing ?: "reference"}"
+
+    companion object {
+        fun parse(raw: String): ListingKey {
+            val (instrument, listing) = raw.split('/', limit = 2)
+            return ListingKey(UUID.fromString(instrument), listing.takeUnless { it == "reference" }?.let(UUID::fromString))
+        }
+    }
+}
+
+data class Asset(
+    val key: ListingKey,
+    val name: String,
+    val symbol: String,
+    val kind: String,
+    val venue: String?,
+    val venueId: String?,
+    val segment: String?,
+    val segmentId: String?,
+    val currency: String?,
+    val timezone: String?,
+    val status: String,
+    val referenceOnly: Boolean,
+    val live: Boolean,
+    val tick: String?,
+    val step: String?,
+    val expiry: String?,
+    val strike: String?,
+    val right: String?,
+    val lot: String?,
+    val multiplier: String?,
+    val underlying: String?,
+)
+
+data class SearchFilter(val query: String = "", val kind: String? = null, val venue: String? = null, val segment: String? = null)
+data class CatalogPage(val assets: List<Asset>, val cursor: String?, val partial: Boolean, val generation: UUID)
+data class MarketScope(val generation: UUID, val provider: UUID, val dataset: UUID, val stream: Int)
+
+private fun JSONObject.optional(key: String): String? = if (isNull(key)) null else getString(key)
+
+private fun JSONObject.asset() = Asset(
+    ListingKey(UUID.fromString(getString("instrument")), optional("listing")?.let(UUID::fromString)),
+    getString("name"), getString("symbol"), getString("kind"), optional("venue"), optional("venue_id"),
+    optional("segment"), optional("segment_id"), optional("currency"), optional("timezone"), getString("status"),
+    getBoolean("reference_only"), getBoolean("live"), optional("tick"), optional("step"), optional("expiry"),
+    optional("strike"), optional("right"), optional("lot"), optional("multiplier"), optional("underlying"),
+)
+
+class FixtureError(val code: Int, val kind: String) : Exception(kind)
+
+/** There is no configurable endpoint or broker client in this artifact. */
+class FixtureApi(private val client: OkHttpClient) {
+    suspend fun health(): MarketScope {
+        val body = get("health")
+        check(body.getBoolean("synthetic") && body.getString("execution") == "disabled") { "unsupported fixture" }
+        if (body.getString("catalog") != "current") throw FixtureError(503, "stale_catalog")
+        return MarketScope(UUID.fromString(body.getString("generation")), UUID.fromString(body.getString("source")),
+            UUID.fromString(body.getString("dataset")), body.getInt("stream"))
+    }
+
+    suspend fun search(filter: SearchFilter, cursor: String?): CatalogPage {
+        val body = get("search", mapOf("q" to filter.query, "kind" to filter.kind, "venue" to filter.venue,
+            "segment" to filter.segment, "cursor" to cursor))
+        val rows = body.getJSONArray("rows")
+        require(rows.length() <= 64)
+        return CatalogPage(List(rows.length()) { rows.getJSONObject(it).asset() }, body.optional("cursor"),
+            body.getBoolean("partial"), UUID.fromString(body.getString("generation")))
+    }
+
+    suspend fun detail(key: ListingKey): Pair<Asset, UUID> {
+        val body = get("instruments/${key.instrument}", mapOf("listing" to key.listing?.toString()))
+        val row = body.getJSONObject("row").asset()
+        check(row.key == key) { "fixture returned a different listing" }
+        return row to UUID.fromString(body.getString("generation"))
+    }
+
+    private suspend fun get(path: String, query: Map<String, String?> = emptyMap()): JSONObject = suspendCancellableCoroutine { continuation ->
+        val endpoint = "$CATALOG_URL/$path".toHttpUrl().newBuilder().apply {
+            query.forEach { (key, value) -> if (value != null) addQueryParameter(key, value) }
+        }.build()
+        val id = UUID.randomUUID().toString()
+        val call = client.newCall(Request.Builder().url(endpoint).header("Authorization", FIXTURE_AUTH)
+            .header("X-Request-ID", id).build())
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: java.io.IOException) { continuation.resumeWithException(e) }
+            override fun onResponse(call: Call, response: Response) {
+                response.use {
+                    val result = runCatching {
+                        val source = response.body?.source() ?: error("empty fixture reply")
+                        require(!source.request(65_537)) { "fixture reply exceeds bound" }
+                        val reply = JSONObject(source.readUtf8())
+                        require(reply.getInt("version") == 1 && reply.getString("request_id") == id)
+                        val data = reply.getJSONObject("data")
+                        if (!response.isSuccessful) throw FixtureError(response.code, data.getString("error"))
+                        data
+                    }
+                    result.fold(continuation::resume, continuation::resumeWithException)
+                }
+            }
+        })
+    }
+}
+
+internal const val CATALOG_URL = "https://localhost:8791/mobile/v1"
+internal const val MARKET_URL = "wss://localhost:8790/gateway/v1"
+internal const val FIXTURE_AUTH = "Bearer parity-android-disposable-fixture-session-v1"
+
+object FinancialText {
+    fun scaled(coefficient: Long?, scale: Int): String = coefficient?.let { BigDecimal.valueOf(it, scale).toPlainString() } ?: "—"
+
+    fun wide(high: Long, low: Long): BigInteger = BigInteger(ByteBuffer.allocate(16).putLong(high).putLong(low).array())
+
+    fun percent(change: BigInteger?, denominator: Long?): String? {
+        if (change == null || denominator == null || denominator <= 0) return null
+        return BigDecimal(change).movePointRight(2).divide(BigDecimal.valueOf(denominator), 2, RoundingMode.HALF_EVEN)
+            .toPlainString() + "%"
+    }
+
+    fun time(stamp: Instant?, timezone: String?): String {
+        if (stamp == null) return "—"
+        val zone = timezone?.let(ZoneId::of) ?: ZoneId.of("UTC")
+        return DateTimeFormatter.ofPattern("dd MMM HH:mm:ss z").withZone(zone).format(stamp)
+    }
+}
+
+internal fun GatewayWire.Stamp.instant(): Instant {
+    require(nanos in 0..999_999_999)
+    return Instant.ofEpochSecond(seconds, nanos.toLong())
+}

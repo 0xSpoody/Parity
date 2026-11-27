@@ -216,10 +216,20 @@ impl Directory {
         lifetime: Duration,
         routes: impl IntoIterator<Item = (Binding, Field, Option<SeriesKey>)>,
     ) -> Result<Self> {
+        Self::synthetic_version(generation, 1, lifetime, routes)
+    }
+
+    /// Isolated feeds backed by an explicitly versioned fixture catalog.
+    pub fn synthetic_version(
+        generation: Uuid,
+        version: i64,
+        lifetime: Duration,
+        routes: impl IntoIterator<Item = (Binding, Field, Option<SeriesKey>)>,
+    ) -> Result<Self> {
         let deadline = Instant::now()
             .checked_add(lifetime)
             .ok_or_else(|| anyhow::anyhow!("invalid catalog lifetime"))?;
-        Self::build(generation, 1, deadline, None, routes)
+        Self::build(generation, version, deadline, None, routes)
     }
 
     fn build(

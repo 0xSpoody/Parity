@@ -15,6 +15,7 @@ path = "tests/database.rs"
 [dependencies]
 anyhow = "1"
 arc-swap = "1.9.5"
+axum = { version = "=0.8.9", default-features = false, features = ["json", "query"] }
 bytes = "1"
 calamine = { version = "0.38", features = ["chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -23,6 +24,8 @@ csv = "1"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
+hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["service", "tokio"] }
 log = "0.4"
 prost = "0.14.6"
 ring = "0.17"

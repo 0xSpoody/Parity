@@ -1,6 +1,6 @@
 # ADR 0010 — Native Android fixture architecture and evaluation baseline
 
-**Status** Proposed for owner review. This establishes evaluation candidates and revisit conditions. It does not adopt a renderer, app dependency, Android support floor or release target. The authorized chart probe pins its own disposable dependencies. [Conditional entry review](../PHASE_5_ENTRY_PROPOSAL.md)
+**Status** Accepted for Kotlin and Jetpack Compose as the Assignment 1 fixture-only native shell. The owner authorized that assignment from architecture checkpoint `ab195b3`. Renderer, dependency adoption beyond the fixture, Android support floor, numerical budgets and release targets remain separate decisions. Compose Canvas and custom Android View remain the first rendering candidates. OpenGL ES, Vulkan and wgpu remain in the original evidence-based evaluation scope. [Conditional entry review](../PHASE_5_ENTRY_PROPOSAL.md)
 
 ## Environment verified
 

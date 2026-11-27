@@ -29,6 +29,7 @@ const QUOTE_SNAPSHOT: u8 = 11;
 const INTEREST: u8 = 12;
 const STATUS: u8 = 13;
 const SESSION: u8 = 14;
+const IMAGE_WITH_PREVIOUS_CLOSE: u8 = 15;
 
 pub const SOURCE: Source = Source {
     provider: Uuid::from_u128(0x50524132),
@@ -92,6 +93,7 @@ pub struct Synthetic {
     sequence: u64,
     disconnected: bool,
     previous: Option<Record>,
+    fixture_terms: Vec<(Precision, bool)>,
 }
 
 impl Synthetic {
@@ -117,6 +119,27 @@ impl Synthetic {
             sequence: 0,
             disconnected: false,
             previous: None,
+            fixture_terms: Vec::new(),
+        })
+    }
+
+    /// Use the exact bindings of a disposable catalog in the normal fixture feed.
+    pub fn catalog_terms(mut self, bindings: &[Binding]) -> Result<Self> {
+        if bindings.len() != self.config.instruments || bindings.iter().any(|b| b.source != SOURCE)
+        {
+            return Err(Fault::Limit);
+        }
+        self.fixture_terms = bindings
+            .iter()
+            .map(|b| (b.precision, b.listing.is_none()))
+            .collect();
+        Ok(self)
+    }
+
+    fn terms(&self, slot: usize) -> (Precision, bool) {
+        self.fixture_terms.get(slot).copied().unwrap_or_else(|| {
+            let kind = product(slot);
+            (kind.precision(), matches!(kind, Product::Index))
         })
     }
 }
@@ -156,19 +179,29 @@ impl Iterator for Synthetic {
         } else {
             QUOTE
         };
-        if matches!(product(slot as usize), Product::Index) {
+        if self.terms(slot as usize).1 {
             tag = LAST;
         }
-        if self.config.depth_every > 0 && i.is_multiple_of(self.config.depth_every) {
+        let depth_index = i.checked_sub(self.fixture_terms.len() as u64);
+        if self.config.depth_every > 0
+            && let Some(depth_index) = depth_index
+            && depth_index.is_multiple_of(self.config.depth_every)
+        {
             slot = 0;
-            tag = if (i / self.config.depth_every).is_multiple_of(8) {
+            tag = if (depth_index / self.config.depth_every).is_multiple_of(8) {
                 SNAPSHOT
             } else {
                 DELTA
             };
         }
-        if i % (u64::from(self.config.rate).max(1) / 2 + 1) == 1 {
+        if (self.fixture_terms.is_empty() || tag != SNAPSHOT)
+            && i % (u64::from(self.config.rate).max(1) / 2 + 1) == 1
+        {
             tag = HEARTBEAT;
+        }
+        if !self.fixture_terms.is_empty() && i < self.config.instruments as u64 {
+            slot = i as u32;
+            tag = IMAGE_WITH_PREVIOUS_CLOSE;
         }
         if self.disconnected {
             self.disconnected = false;
@@ -202,11 +235,16 @@ impl Iterator for Synthetic {
         record.put(&sequence.to_le_bytes());
         record.put(&self.date.num_days_from_ce().to_le_bytes());
         record.put(&time.to_le_bytes());
-        let terms = product(slot as usize).precision();
+        let (terms, _) = self.terms(slot as usize);
         record.put(&[terms.price_scale, terms.quantity_scale]);
         record.put(&[0; 4]); // reserved bytes for this fixture version
         let tick = terms.tick;
-        let price = (2_000 + i64::from(slot % 80)) * tick;
+        let center = (2_000 + i64::from(slot % 80)) * tick;
+        let price = if self.fixture_terms.is_empty() || matches!(tag, SNAPSHOT | DELTA) {
+            center
+        } else {
+            center + (i % 13) as i64 * tick - 6 * tick
+        };
         let size = (self.state % 100 + 1) as i64 * terms.step;
         match tag {
             TRADE => {
@@ -237,6 +275,11 @@ impl Iterator for Synthetic {
                 record.amount(size);
             }
             LAST | VOLUME => record.amount(price),
+            IMAGE_WITH_PREVIOUS_CLOSE => {
+                record.amount(price);
+                record.amount(0);
+                record.amount(center + (i64::from(slot % 3) - 1) * tick);
+            }
             _ => {}
         }
         self.previous = Some(record.clone());
@@ -308,7 +351,7 @@ impl Decoder for WireDecoder {
         let submicro = u32::from_le_bytes(take(&mut fields)?);
         if submicro >= 1_000
             || (submicro != 0 && exchange.is_none())
-            || !(LAST..=SESSION).contains(&tag)
+            || !(LAST..=IMAGE_WITH_PREVIOUS_CLOSE).contains(&tag)
         {
             return Err(Fault::Malformed);
         }
@@ -430,6 +473,18 @@ impl Scratch {
                 volume: Some(read_qty(&mut body)?),
                 interest: None,
                 stats: None,
+                details: None,
+                depth: None,
+            }),
+            IMAGE_WITH_PREVIOUS_CLOSE => Observation::QuoteImage(QuoteImage {
+                last: read_price(&mut body)?,
+                indicative: false,
+                volume: Some(read_qty(&mut body)?),
+                interest: None,
+                stats: Some(SessionStats {
+                    previous_close: Some(read_price(&mut body)?),
+                    ..Default::default()
+                }),
                 details: None,
                 depth: None,
             }),
@@ -621,6 +676,45 @@ pub fn product(slot: usize) -> Product {
     Product::ALL[slot % Product::ALL.len()]
 }
 
+#[cfg(test)]
+#[test]
+fn catalog_fixture_seeds_closes_before_emitting_ordered_depth() {
+    let generation = Uuid::from_u128(42);
+    let bindings: Vec<_> = (0..13).map(|i| binding(i, generation, 4)).collect();
+    let from = Utc::now();
+    let start = Instant::now();
+    let mut session = Session::with_bindings(bindings.clone(), start, Policy::default()).unwrap();
+    let records = Synthetic::new(
+        Config {
+            instruments: bindings.len(),
+            rate: 100,
+            events: 160,
+            ..Default::default()
+        },
+        from.date_naive(),
+        Some(from),
+    )
+    .unwrap()
+    .catalog_terms(&bindings)
+    .unwrap();
+    for record in records {
+        let at = from + chrono::TimeDelta::from_std(record.due).unwrap();
+        let frame = Frame::new(record.bytes(), at, Instant::now()).unwrap();
+        session.on_frame(&frame, &mut NoConsumer).unwrap();
+    }
+    let key = session.subscription(0).unwrap();
+    let reader = session.engine.reader();
+    assert!(
+        reader
+            .quote(key, Instant::now())
+            .unwrap()
+            .statistics
+            .previous_close
+            .is_some()
+    );
+    assert!(reader.book(key, Instant::now()).is_some());
+}
+
 pub struct ReplayWriter<W>(W);
 
 impl<W: Write> ReplayWriter<W> {
@@ -741,8 +835,7 @@ pub struct Session {
     dispatch: Vec<Dispatch>,
     scratch: Scratch,
     decoder: WireDecoder,
-    generation: Uuid,
-    version: i64,
+    bindings: Vec<Binding>,
     heartbeat_timeout: Duration,
     backoff: Reconnect,
     reconnect_at: Option<Instant>,
@@ -754,7 +847,29 @@ impl Session {
             return Err(Fault::Limit);
         }
         let generation = Uuid::new_v4();
-        let version = 1;
+        Self::with_bindings(
+            (0..instruments)
+                .map(|slot| binding(slot, generation, 1))
+                .collect(),
+            now,
+            policy,
+        )
+    }
+
+    pub fn with_bindings(bindings: Vec<Binding>, now: Instant, policy: Policy) -> Result<Self> {
+        let instruments = bindings.len();
+        let first = bindings.first().ok_or(Fault::Limit)?;
+        let generation = first.catalog_generation;
+        let version = first.catalog_version;
+        if instruments > policy.subscriptions
+            || bindings.iter().any(|b| {
+                b.source != SOURCE
+                    || b.catalog_generation != generation
+                    || b.catalog_version != version
+            })
+        {
+            return Err(Fault::Limit);
+        }
         let capabilities = Capabilities {
             sequences: SequenceMode::Stream,
             depth: DepthMode::Full { updates: true },
@@ -776,19 +891,17 @@ impl Session {
             dispatch: Vec::with_capacity(instruments),
             scratch: Scratch::default(),
             decoder: WireDecoder,
-            generation,
-            version,
+            bindings,
             heartbeat_timeout: policy.heartbeat_timeout,
             backoff: Reconnect::new(Duration::from_millis(1), Duration::from_millis(100), 71)?,
             reconnect_at: None,
         };
-        session.restore(instruments, now)?;
+        session.restore(now)?;
         Ok(session)
     }
-    fn restore(&mut self, instruments: usize, now: Instant) -> Result<()> {
+    fn restore(&mut self, now: Instant) -> Result<()> {
         self.dispatch.clear();
-        for index in 0..instruments {
-            let binding = binding(index, self.generation, self.version);
+        for &binding in &self.bindings {
             let subscription = self
                 .engine
                 .subscribe(self.engine.connection(), binding, now)?;
@@ -852,7 +965,7 @@ impl Session {
                     }
                     let now = Instant::now();
                     self.engine.reconnect(now)?;
-                    self.restore(self.dispatch.len(), now)?;
+                    self.restore(now)?;
                     self.backoff.reset();
                 }
             }

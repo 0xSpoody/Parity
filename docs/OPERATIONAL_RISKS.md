@@ -40,3 +40,11 @@ The subsequent synthetic scope includes market, limit and stop orders, separate 
 | Subscriber capacity and credentials | Scoped leases and durable order cursors passed with independent subscribers, revocation and publisher exit. Agree subscription retention, replay horizons, trusted drain admission, authenticated network contracts, durable client deduplication and multi-client resource ceilings. |
 | Throughput and operational backpressure | Final Windows 100/s cells varied between 6.98 and 16.39 ms durable acceptance P99 with zero and eight refusals. The 200/s cells queued more than 100. Dedicated Linux and matched co-located workloads with longer steady operation are open. The proposed 10 ms objective remains unestablished. |
 | Dependency and pilot exposure | Chrono is active with a RustSec maintenance advisory. Preserve exact calendar behavior during any change. Audit the actual deployed graph and secret and role boundaries before an authorized partner evaluation. The proposed partner transport and all real permissions remain open. [Final review](PHASE_4_FINAL.md) |
+
+## Native Android fixture risks
+
+| Open item | Remaining qualification |
+| --- | --- |
+| Data rights, identity and session | Assignment 1 uses local test credentials, an isolated certificate and disposable PostgreSQL data. Customer authentication, multi-account/entitlement controls, data rights and certificate rotation need their production-facing service contracts. |
+| Lifecycle and capacity | Complete physical-device 60/90/120 Hz, network change, release security, power, thermal and longer runtime tests. Fixture limits do not qualify market-wide catalog size, mixed reliable-event load or production reconnection. |
+| History and order surfaces | Chart, order entry, durable customer execution replay, mobile broker reports and product UI remain separate assignments. The original historical and execution load and operational recovery gates remain open. [Assignment 1](PHASE_5_ASSIGNMENT_1.md) |

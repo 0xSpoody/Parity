@@ -162,3 +162,11 @@ The original initialization brief, product boundaries, long-term directive and A
 | ADR 0004 partner protocol evaluation | Persistent versus cold HTTPS and authenticated WebSocket/read recovery measured with equivalent 50-order oracles. FIX session support was unavailable. [Protocol analysis](PHASE_4_BROKER_EVALUATION.md) | Partial. Partner-certified expiration and renewal, quotas, recovery and FIX where supported require written access. Owner approval blocks adoption. |
 | Proposed performance and final co-location | Windows timed acceptance stages, WAL estimate, dispatch ownership and scoped subscriber recovery recorded. Both 200/s final cells built queues of more than 100. [Performance findings](PHASE_4_FINAL.md#outbox-and-performance) | Partial. Proposed 10 ms P99 and sustained performance gates remain open. Representative Linux, longer trials, network subscriber measurements and operator-approved capacity objectives remain pending. |
 | Phase 5 native direction and ADR 0004 | Conditional entry maps backend service capabilities and gaps, proposes matched Canvas/Skia and GPU evaluation on devices. [Entry proposal](PHASE_5_ENTRY_PROPOSAL.md) | Proposed only. Owner authorization gates fixture-backed Android implementation. Deployment inherits applicable backend rights and qualification. |
+
+## Phase 5 Assignment 1 evidence
+
+| Requirement | Disposition |
+| --- | --- |
+| Native Android shell and ADR 0010 | Owner approved Kotlin and Compose for the isolated fixture app. The architecture and chart experiment checkpoint is `ab195b3`. Physical chart renderer adoption and approved performance budgets remain open. [ADR 0010](decisions/0010-native-android-fixture-architecture.md) |
+| Discovery, market state and persistent watchlists | The fixture reuses authoritative catalog migrations and search, normalized market state and the WSS v1 schema. Android uses permanent instrument/listing keys and distinct stale/unavailable states. Pinned local credentials and endpoint confinement bound the scope. [Assignment 1](PHASE_5_ASSIGNMENT_1.md) |
+| Phase 3 and 4 dependencies | History/pagination, client-facing execution and real broker qualification remain separate. No earlier acceptance or release gate was revised. [Historical closeout](PHASE_3_FINAL.md) ? [Execution closeout](PHASE_4_FINAL.md) |
