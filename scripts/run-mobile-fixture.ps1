@@ -6,6 +6,9 @@ param(
     [int] $Rate = 100,
     [int] $Seconds = 180,
     [switch] $Charts,
+    [switch] $Execution,
+    [ValidateRange(5,900)] [int] $SessionSeconds = 300,
+    [ValidateSet('Lifecycle','Expiry','Disabled')] [string] $VerifyExecution,
     [switch] $VerifyChartFaults
 )
 $ErrorActionPreference = 'Stop'
@@ -32,6 +35,10 @@ function Run-Checked([string] $Exe, [string[]] $Parameters) {
 Push-Location -LiteralPath $repo
 try {
     if ($VerifyChartFaults -and -not $Charts) { throw 'Chart fault verification requires -Charts' }
+    if ($VerifyChartFaults -and $VerifyExecution) { throw 'Run one fixture verification per cluster' }
+    if ($VerifyExecution -eq 'Disabled' -and $Execution) { throw 'Disabled verification requires execution to be off' }
+    if ($VerifyExecution -in @('Lifecycle','Expiry') -and -not $Execution) { throw 'Execution verification requires -Execution' }
+    if ($VerifyExecution -eq 'Expiry' -and $SessionSeconds -gt 10) { throw 'Use -SessionSeconds 5 for expiry verification' }
     $cert = (Resolve-Path -LiteralPath $Certificate).Path
     $key = (Resolve-Path -LiteralPath $PrivateKey).Path
     $exe = (Resolve-Path -LiteralPath $Binary).Path
@@ -55,6 +62,9 @@ try {
         PARITY_GATEWAY_SECRET='parity-android-disposable-fixture-session-v1'
     }
     $history = 'parity_history_test_' + $id
+    $broker = 'parity_test_' + [Guid]::NewGuid().ToString('N')
+    $config.PARITY_MOBILE_BROKER_DATABASE_URL = if ($Execution) { "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/${broker}" } else { $null }
+    $config.PARITY_MOBILE_SESSION_SECONDS = if ($Execution) { "$SessionSeconds" } else { $null }
     if ($Charts) {
         $config.PARITY_MOBILE_HISTORY_URL = "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/${history}"
         $config.PARITY_MOBILE_HISTORY_AUTHORITY = "postgresql://parity_test_admin:${password}@127.0.0.1:${port}/parity_history_test_$([Guid]::NewGuid().ToString('N'))"
@@ -69,12 +79,15 @@ try {
     $db = @('-X','-w','-v','ON_ERROR_STOP=1','-h','127.0.0.1','-p',"$port",'-U','parity_test_admin')
     Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $database"))
     Run-Checked $psql ($db + @('-d',$database,'-f','bootstrap/roles.sql'))
+    if ($Execution) {
+        Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $broker"))
+    }
     if ($Charts) {
         $authority = $config.PARITY_MOBILE_HISTORY_AUTHORITY.Split('/')[-1]
         Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $history"))
         Run-Checked $psql ($db + @('-d','postgres','-c',"CREATE DATABASE $authority"))
     }
-    if ($VerifyChartFaults) {
+    if ($VerifyChartFaults -or $VerifyExecution) {
         $stdout = Join-Path $root 'gateway.log'
         $stderr = Join-Path $root 'gateway-errors.log'
         $arguments = 'mobile-fixture --cert "{0}" --key "{1}" --rate {2} --seconds {3}' -f $cert,$key,$Rate,$Seconds
@@ -83,14 +96,20 @@ try {
         try {
             $until = [DateTime]::UtcNow.AddSeconds(35)
             do {
-                if ($gateway.HasExited) { throw 'Chart fault fixture exited before readiness' }
+                if ($gateway.HasExited) { throw 'Mobile verification fixture exited before readiness' }
                 $ready = Select-String -LiteralPath $stdout -SimpleMatch 'MOBILE_FIXTURE_READY' -Quiet
                 if (-not $ready) { Start-Sleep -Milliseconds 150 }
             } until ($ready -or [DateTime]::UtcNow -ge $until)
-            if (-not $ready) { throw 'Chart fault fixture did not become ready' }
+            if (-not $ready) { throw 'Mobile verification fixture did not become ready' }
             $python = Get-Command python -CommandType Application | Select-Object -First 1 -ExpandProperty Source
-            Run-Checked $python @('scripts/check-mobile-charts.py','--ca',$cert,'--faults',$psql)
-            if (-not $gateway.WaitForExit(10000) -or $gateway.ExitCode -ne 0) { throw 'Chart fixture did not close after revocation' }
+            if ($VerifyChartFaults) {
+                Run-Checked $python @('scripts/check-mobile-charts.py','--ca',$cert,'--faults',$psql)
+                if (-not $gateway.WaitForExit(10000) -or $gateway.ExitCode -ne 0) { throw 'Chart fixture did not close after revocation' }
+            } else {
+                $check = @('-u','scripts/check-mobile-execution.py','--ca',$cert)
+                if ($VerifyExecution -ne 'Lifecycle') { $check += '--' + $VerifyExecution.ToLowerInvariant() }
+                Run-Checked $python $check
+            }
         } finally {
             if (-not $gateway.HasExited) { Stop-Process -Id $gateway.Id }
             $gateway.Dispose()

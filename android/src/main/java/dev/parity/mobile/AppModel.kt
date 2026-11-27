@@ -57,7 +57,7 @@ internal class WatchlistStore(context: Context) {
     fun clear() { prefs.edit().clear().apply() }
 }
 
-enum class Destination { Discover, Watchlists, Settings, Detail }
+enum class Destination { Discover, Watchlists, Orders, Settings, Detail }
 
 data class Browse(
     val assets: List<Asset> = emptyList(),
@@ -73,7 +73,17 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     private val api = client?.let(::FixtureApi)
     private val market = client?.let(::FixtureMarket)
     internal val chart = ChartSession(api, viewModelScope)
+    internal val trading = TradingSession(application, api, viewModelScope)
     private val rowFlows = LinkedHashMap<ListingKey, MutableStateFlow<MarketRow>>()
+    private val pendingRows = LinkedHashMap<ListingKey, MarketRow>()
+    private var published = 0L
+    private val rowDisplay = DisplayPublication {
+        pendingRows.forEach { (key, value) ->
+            val flow = row(key)
+            if (flow.value != value) { flow.value = value; published++ }
+        }
+        pendingRows.clear()
+    }
     private val desired = MutableStateFlow(emptySet<Select>())
     private val scope = MutableStateFlow<MarketScope?>(null)
     private val active = MutableStateFlow(false)
@@ -133,6 +143,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     fun foreground(running: Boolean) {
         active.value = running
+        trading.foreground(running && _enabled.value)
         if (running && _enabled.value) {
             refreshSelected()
             chart.refresh()
@@ -245,7 +256,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             Destination.Discover -> _browse.value.assets.take(12).filter(Asset::live).map(Asset::key)
             Destination.Watchlists -> currentList().keys.filter { _assets.value[it]?.live == true }
             Destination.Detail -> listOfNotNull(_detail.value?.takeIf(Asset::live)?.key)
-            Destination.Settings -> emptyList()
+            Destination.Settings, Destination.Orders -> emptyList()
         }
         val next = buildSet {
             keys.distinct().forEach { key ->
@@ -255,7 +266,10 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val requestedKeys = next.map(Select::key).toSet()
-        desired.value.map(Select::key).filterNot { it in requestedKeys }.forEach { rowFlows[it]?.value = MarketRow() }
+        desired.value.map(Select::key).filterNot { it in requestedKeys }.forEach {
+            pendingRows.remove(it)
+            rowFlows[it]?.value = MarketRow()
+        }
         desired.value = next
     }
 
@@ -281,17 +295,14 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                 }
                 var frames = 0L
                 var decodeNs = 0L
-                var published = 0L
                 val socketStart = System.nanoTime()
                 withContext(Dispatchers.Default) {
                     stream.stream(authority, wants) { application, nanos ->
                         frames++
                         decodeNs += nanos
                         withContext(Dispatchers.Main.immediate) {
-                            application.rows.forEach { (key, value) ->
-                                val flow = row(key)
-                                if (flow.value != value) { flow.value = value; published++ }
-                            }
+                            pendingRows.putAll(application.rows)
+                            if (pendingRows.isNotEmpty()) rowDisplay.request()
                             if (application.snapshot) {
                                 chart.snapshot(wants, application.chart)
                                 _connection.value = ConnectionState.Live
@@ -321,6 +332,8 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stale() {
+        rowDisplay.cancel()
+        pendingRows.clear()
         rowFlows.values.forEach { it.value = it.value.copy(stale = true, hasBook = false) }
         chart.stale()
     }
@@ -367,6 +380,8 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     fun logout() {
         _enabled.value = false
+        trading.logout()
+        trading.foreground(false)
         storage.clear()
         _lists.value = initialLists()
         _selected.value = _lists.value.first().id
@@ -381,7 +396,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         retry.update { it + 1 }
     }
 
-    fun loginFixture() { _enabled.value = true; refresh() }
+    fun loginFixture() { _enabled.value = true; trading.foreground(active.value); refresh() }
 
     override fun onCleared() { client?.dispatcher?.cancelAll(); client?.connectionPool?.evictAll() }
 

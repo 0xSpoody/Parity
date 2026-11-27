@@ -14,10 +14,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path as Param, Query, State},
+    extract::{DefaultBodyLimit, Path as Param, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
@@ -36,6 +36,8 @@ use uuid::Uuid;
 
 #[path = "mobile_chart.rs"]
 mod chart;
+#[path = "mobile_execution.rs"]
+mod execution;
 
 const LIFE: Duration = Duration::from_secs(3600);
 const SEARCH_CURSOR_LIMIT: usize = 128;
@@ -98,6 +100,7 @@ struct Mobile {
     digest: [u8; 32],
     rows: Vec<Asset>,
     charts: Option<chart::Api>,
+    execution: Option<Arc<execution::Api>>,
     cursors: Mutex<HashMap<Uuid, (r::SearchCursor, Instant)>>,
 }
 
@@ -429,7 +432,7 @@ async fn health(State(s): State<Arc<Mobile>>, headers: HeaderMap) -> Response {
         StatusCode::OK,
         id,
         serde_json::json!({"catalog":if s.current(){"current"}else{"stale"},
-        "generation":s.catalog.generation(),"synthetic":true,"history":if s.charts.is_some(){"fixture"}else{"unavailable"},"execution":"disabled",
+        "generation":s.catalog.generation(),"synthetic":true,"history":if s.charts.is_some(){"fixture"}else{"unavailable"},"execution":if s.execution.is_some(){"fixture"}else{"disabled"},
         "source":m::synthetic::SOURCE.provider,"dataset":m::synthetic::SOURCE.dataset,"stream":1}),
     )
 }
@@ -477,6 +480,7 @@ pub async fn run(args: Args) -> Result<()> {
         .acquire_fresh(LIFE)
         .map_err(|_| anyhow::anyhow!("fixture catalog unavailable"))?;
     let (rows, bindings) = catalog_rows(&mut db, &catalog).await?;
+    let execution = execution::prepare(&mut db, &rows).await?;
     let session = m::synthetic::Session::with_bindings(
         bindings.clone(),
         Instant::now(),
@@ -549,6 +553,7 @@ pub async fn run(args: Args) -> Result<()> {
         digest: Sha256::digest(secret.as_bytes()).into(),
         rows,
         charts: chart_api,
+        execution: execution.clone(),
         cursors: Mutex::default(),
     });
     let router = Router::new()
@@ -556,10 +561,18 @@ pub async fn run(args: Args) -> Result<()> {
         .route("/mobile/v1/instruments/{id}", get(detail))
         .route("/mobile/v1/health", get(health))
         .route("/mobile/v1/charts/{id}", get(chart::read))
+        .route(
+            "/mobile/v1/execution",
+            post(execution::request).layer(DefaultBodyLimit::max(4096)),
+        )
         .with_state(data.clone());
     let web = TcpListener::bind((Ipv4Addr::LOCALHOST, 8791)).await?;
     let ws = TcpListener::bind((Ipv4Addr::LOCALHOST, 8790)).await?;
     let (stop, stopping) = watch::channel(false);
+    let execution_task = execution.map(|api| {
+        let stopping = stopping.clone();
+        tokio::spawn(async move { api.run(stopping).await })
+    });
     let http_task = tokio::spawn(http(router, web, server.tls.clone(), stopping.clone()));
     let ws_task = tokio::spawn(server.serve(ws, stopping));
     let (input, drain) = g::feed(&hub, 1024)?;
@@ -638,6 +651,9 @@ pub async fn run(args: Args) -> Result<()> {
         _=verify=>{ alive.store(false,Ordering::Release);producer.await? },
     };
     let _ = stop.send(true);
+    if let Some(execution) = execution_task {
+        execution.await?;
+    }
     http_task.await??;
     ws_task.await??;
     worker.abort();

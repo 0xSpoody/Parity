@@ -1,4 +1,4 @@
-﻿package dev.parity.mobile
+package dev.parity.mobile
 
 import java.math.BigInteger
 import java.time.Instant
@@ -37,70 +37,84 @@ internal class ChartSeries(
     history: List<ChartBar>, overlay: List<ChartEdition>, previousHistory: ChartSeries? = null,
 ) {
     val bars: List<ChartBar>
-    val starts: DoubleArray
     val base: Long
-    val zoneIndependentSma: DoubleArray
-    val zoneIndependentEma: DoubleArray
-    private val runStart: IntArray
+    private val shared = previousHistory?.takeIf { it.bars === history && overlay.isNotEmpty() }
+    private val prefix = shared?.let { history.binarySearchBy(overlay.first().from, selector = ChartBar::from)
+        .let { index -> if (index >= 0) index else -index - 1 } } ?: 0
+    private val starts: DoubleArray
+    private val averages: DoubleArray
+    private val exponential: DoubleArray
+    private val runs: IntArray
+    private val sums: DoubleArray
 
     init {
-        if (overlay.isEmpty()) {
-            bars = history
-        } else {
-            val combined = ArrayList<ChartBar>(history.size + overlay.size)
-            var index = 0
+        bars = if (overlay.isEmpty()) history else {
+            val tail = ArrayList<ChartBar>(history.size - prefix + overlay.size)
+            var index = prefix
             for (edition in overlay) {
-                while (index < history.size && history[index].from < edition.from) combined.add(history[index++])
+                while (index < history.size && history[index].from < edition.from) tail.add(history[index++])
                 if (index < history.size && history[index].from == edition.from) index++
-                edition.bar?.let(combined::add)
+                edition.bar?.let(tail::add)
             }
-            while (index < history.size) combined.add(history[index++])
-            bars = combined
+            while (index < history.size) tail.add(history[index++])
+            if (prefix == 0) tail else PrefixedBars(history, prefix, tail)
         }
-        base = previousHistory?.base ?: bars.firstOrNull()?.open ?: 0L
-        val prefix = if (previousHistory != null && overlay.isNotEmpty())
-            previousHistory.lower(overlay.first().from.chartSeconds()) else 0
-        starts = DoubleArray(bars.size)
-        runStart = IntArray(bars.size)
-        zoneIndependentSma = DoubleArray(bars.size) { Double.NaN }
-        zoneIndependentEma = DoubleArray(bars.size) { Double.NaN }
-        if (prefix > 0 && previousHistory != null) {
-            previousHistory.starts.copyInto(starts, endIndex = prefix)
-            previousHistory.runStart.copyInto(runStart, endIndex = prefix)
-            previousHistory.zoneIndependentSma.copyInto(zoneIndependentSma, endIndex = prefix)
-            previousHistory.zoneIndependentEma.copyInto(zoneIndependentEma, endIndex = prefix)
-        }
-        var start = if (prefix == 0) 0 else runStart[prefix - 1]
-        var sum = 0.0
-        for (i in maxOf(start, prefix - PERIOD) until prefix) sum += elapsed(bars[i].close, base)
+        base = shared?.base ?: bars.firstOrNull()?.open ?: 0L
+        val length = bars.size - prefix
+        starts = DoubleArray(length)
+        averages = DoubleArray(length) { Double.NaN }
+        exponential = DoubleArray(length) { Double.NaN }
+        runs = IntArray(length)
+        sums = DoubleArray(length)
+        var run = if (prefix == 0) 0 else shared!!.runStart(prefix - 1)
+        var sum = if (prefix == 0) 0.0 else shared!!.sumAt(prefix - 1)
         for (i in prefix until bars.size) {
-            starts[i] = bars[i].from.chartSeconds()
-            if (i > 0 && !adjacent(bars[i - 1], bars[i])) {
-                start = i
+            val offset = i - prefix
+            val bar = bars[i]
+            starts[offset] = bar.from.chartSeconds()
+            if (i > 0 && !adjacent(bars[i - 1], bar)) {
+                run = i
                 sum = 0.0
             }
-            runStart[i] = start
-            val current = elapsed(bars[i].close, base)
+            runs[offset] = run
+            val current = elapsed(bar.close, base)
             sum += current
-            val count = i - start + 1
+            val count = i - run + 1
             if (count > PERIOD) sum -= elapsed(bars[i - PERIOD].close, base)
+            sums[offset] = sum
             if (count >= PERIOD) {
-                zoneIndependentSma[i] = sum / PERIOD
-                zoneIndependentEma[i] = if (count == PERIOD) zoneIndependentSma[i]
-                    else current * (2.0 / (PERIOD + 1)) + zoneIndependentEma[i - 1] * (1.0 - 2.0 / (PERIOD + 1))
+                averages[offset] = sum / PERIOD
+                exponential[offset] = if (count == PERIOD) averages[offset]
+                    else current * EMA_WEIGHT + emaAt(i - 1) * (1.0 - EMA_WEIGHT)
             }
         }
     }
 
-    /** First exact candle start greater than or equal to time. */
+    fun startAt(index: Int): Double = if (index < prefix) shared!!.startAt(index) else starts[index - prefix]
+    fun smaAt(index: Int): Double = if (index < prefix) shared!!.smaAt(index) else averages[index - prefix]
+    fun emaAt(index: Int): Double = if (index < prefix) shared!!.emaAt(index) else exponential[index - prefix]
+    private fun runStart(index: Int): Int = if (index < prefix) shared!!.runStart(index) else runs[index - prefix]
+    private fun sumAt(index: Int): Double = if (index < prefix) shared!!.sumAt(index) else sums[index - prefix]
+
+    /** First plotted candle start greater than or equal to time. */
     fun lower(time: Double): Int {
         var lo = 0
-        var hi = starts.size
+        var hi = bars.size
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
-            if (starts[mid] < time) lo = mid + 1 else hi = mid
+            if (startAt(mid) < time) lo = mid + 1 else hi = mid
         }
         return lo
+    }
+
+    private class PrefixedBars(
+        private val history: List<ChartBar>, private val prefix: Int, private val tail: List<ChartBar>,
+    ) : AbstractList<ChartBar>(), RandomAccess {
+        override val size = prefix + tail.size
+        override fun get(index: Int): ChartBar {
+            if (index !in indices) throw IndexOutOfBoundsException(index.toString())
+            return if (index < prefix) history[index] else tail[index - prefix]
+        }
     }
 
     fun levelOfDetail(begin: Int, end: Int, left: Double, secondsPerBin: Double, output: MutableList<DisplayBar>) {
@@ -108,7 +122,7 @@ internal class ChartSeries(
         var bin = Double.NaN
         for (i in begin until end) {
             val b = bars[i]
-            val nextBin = kotlin.math.floor((starts[i] - left) / secondsPerBin)
+            val nextBin = kotlin.math.floor((startAt(i) - left) / secondsPerBin)
             val prior = output.lastOrNull()?.candle
             if (nextBin == bin && prior != null && prior.session != null && adjacent(prior, b) &&
                 prior.phase == b.phase && prior.quality == b.quality && prior.volumeComplete == b.volumeComplete &&
@@ -123,6 +137,7 @@ internal class ChartSeries(
 
     companion object {
         const val PERIOD = 9
+        private const val EMA_WEIGHT = 2.0 / (PERIOD + 1)
     }
 }
 

@@ -1,6 +1,10 @@
 //! Independent synthetic counterparty. Its pool points to a disposable
 //! broker-only database. This module has no Parity execution storage access.
-use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+    time::Duration,
+};
 
 use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -29,6 +33,7 @@ pub struct SyntheticBroker {
     pool: PgPool,
     searchable: bool,
     control: Mutex<Control>,
+    mobile_ioc_prices: HashMap<Uuid, i64>,
 }
 
 #[derive(Default)]
@@ -43,7 +48,13 @@ impl SyntheticBroker {
             pool,
             searchable,
             control: Mutex::new(Control::default()),
+            mobile_ioc_prices: HashMap::new(),
         }
+    }
+
+    pub fn with_mobile_ioc_prices(mut self, prices: HashMap<Uuid, i64>) -> Self {
+        self.mobile_ioc_prices = prices;
+        self
     }
 
     pub async fn initialize(conn: &mut PgConnection) -> Result<()> {
@@ -145,7 +156,17 @@ impl SyntheticBroker {
                         let mut waiting = next(&reports, request.sent_at)?;
                         waiting.status = Status::AwaitingTrigger;
                         reports.push(waiting);
-                    } else if let Some((quantity, price)) = script.immediate_fill {
+                    } else if let Some((quantity, price)) = script.immediate_fill.or_else(|| {
+                        (terms.instruction.validity == Validity::Ioc).then_some(())?;
+                        let reference = *self.mobile_ioc_prices.get(&request.listing)?;
+                        if terms.limit.is_some_and(|limit| match side {
+                            Side::Buy => reference > limit,
+                            Side::Sell => reference < limit,
+                        }) {
+                            return None;
+                        }
+                        Some((terms.total, reference))
+                    }) {
                         push_fill(
                             &mut reports,
                             side,

@@ -42,7 +42,6 @@ import kotlin.math.sin
 internal const val TAG = "ParityElite"
 internal val FIRST: Instant = Instant.parse("2025-01-01T00:00:00Z")
 internal const val PAGE = 128
-internal const val TEST_MS = 5000
 internal val COLORS = PlotColors(0xff2c4053.toInt(), 0xffa9bdd0.toInt(), 0xff9debc5.toInt(),
     0xffffa9af.toInt(), 0xff85b7fa.toInt(), 0x339debc5)
 internal val OPTIONS = PlotOptions(ChartStyle.Candle, volume = true, sma = true, ema = true, reference = false)
@@ -91,10 +90,20 @@ class EliteActivity : ComponentActivity() {
         if (selectedMode != null) window.attributes = window.attributes.apply { preferredDisplayModeId = selectedMode.modeId }
         val rows = intent.getIntExtra("rows", 1000).also { require(it in 1000..100_000) }
         val rate = intent.getIntExtra("rate", 0).also { require(it in listOf(0, 10, 100, 1000)) }
+        val duration = intent.getIntExtra("duration", 5000).also { require(it in 5000..60_000) }
         val scenario = intent.getStringExtra("work") ?: "mixed"
         require(scenario in listOf("static", "crosshair", "mixed"))
         val trading = intent.getStringExtra("engine") == "tradingview"
         val source = List(rows + PAGE, ::historyBar)
+        val tradingMarkers = if (!trading && intent.getBooleanExtra("order_markers", false)) {
+            val at = source.lastIndex - 30
+            val candle = source[at]
+            listOf(
+                PlotMarker(candle.close - 10, "Limit ${candle.close - 10}", null, false),
+                PlotMarker(candle.close + 15, "Stop trigger ${candle.close + 15}", null, true),
+                PlotMarker(candle.open, "Buy fill", candle.from.chartSeconds() + 30.0, false),
+            )
+        } else emptyList()
         val density = resources.displayMetrics.density
         var history: List<ChartBar> = source.subList(PAGE, source.size)
         var baseline = ChartSeries(history, emptyList())
@@ -122,7 +131,7 @@ class EliteActivity : ComponentActivity() {
                 val stats = Debug.getRuntimeStats()
                 val start = System.nanoTime()
                 windowStart = start
-                windowEnd = start + (TEST_MS + 250L) * 1_000_000L
+                windowEnd = start + (duration + 250L) * 1_000_000L
                 var offers = 0
                 var coalesced = 0
                 var publications = 0
@@ -135,9 +144,9 @@ class EliteActivity : ComponentActivity() {
                     override fun doFrame(vsync: Long) {
                         if (isDestroyed) return
                         val elapsed = ((vsync - start) / 1e6).coerceAtLeast(0.0)
-                        if (elapsed >= TEST_MS && offers == rate * TEST_MS / 1000) {
+                        if (elapsed >= duration && offers == rate * duration / 1000) {
                             measuring = false
-                            val target = rate * TEST_MS / 1000
+                            val target = rate * duration / 1000
                             Log.i(TAG, "END,$offers,$target,$coalesced,$publications,${last.close},${history.size},$sampled")
                             val after = Debug.getRuntimeStats()
                             for (key in listOf("art.gc.bytes-allocated", "art.gc.gc-count", "art.gc.gc-time",
@@ -158,7 +167,7 @@ class EliteActivity : ComponentActivity() {
                             return
                         }
                         val begin = System.nanoTime()
-                        val target = (elapsed.coerceAtMost(TEST_MS.toDouble()) * rate / 1000.0).toInt()
+                        val target = (elapsed.coerceAtMost(duration.toDouble()) * rate / 1000.0).toInt()
                         val updateCount = target - offers
                         if (updateCount > 0) {
                             // Each offered edit amends the same active candle. The renderer receives its newest state.
@@ -169,7 +178,7 @@ class EliteActivity : ComponentActivity() {
                             offers = target
                             coalesced += updateCount - 1
                         }
-                        val page = scenario == "mixed" && elapsed >= TEST_MS / 2 && !pageInserted
+                        val page = scenario == "mixed" && elapsed >= duration / 2 && !pageInserted
                         if (page) {
                             history = source
                             baseline = ChartSeries(history, emptyList())
@@ -216,7 +225,7 @@ class EliteActivity : ComponentActivity() {
                     else Canvas(surface) {
                         val current = input ?: return@Canvas
                         drawIntoCanvas {
-                            painter.draw(it.nativeCanvas, size.width.toInt(), size.height.toInt(), current, selection.value)
+                            painter.draw(it.nativeCanvas, size.width.toInt(), size.height.toInt(), current, selection.value, tradingMarkers)
                             if (measuring && nextDraw.toInt() != drawId) {
                                 drawId = nextDraw.toInt()
                                 sampled++

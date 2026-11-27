@@ -1,6 +1,8 @@
 package dev.parity.mobile
 
 import android.os.Bundle
+import android.os.Debug
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -28,9 +30,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import java.math.BigDecimal
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import parity.gateway.v1.GatewayWire as Wire
 
 class MainActivity : ComponentActivity() {
@@ -40,6 +45,20 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         setContent { ParityTheme { ParityApp(model) } }
+        if (intent.getBooleanExtra("fixtureProfile", false)) lifecycleScope.launch {
+            var then = System.nanoTime()
+            var prior = Debug.getRuntimeStats()
+            while (true) {
+                delay(5000)
+                val now = System.nanoTime()
+                val current = Debug.getRuntimeStats()
+                fun delta(key: String) = (current[key]?.toLongOrNull() ?: 0) - (prior[key]?.toLongOrNull() ?: 0)
+                Log.i("ParityFixturePerf", "sample_ns=${now - then} art_bytes=${delta("art.gc.bytes-allocated")} " +
+                    "gc_count=${delta("art.gc.gc-count")} gc_ms=${delta("art.gc.gc-time")} display_hz=${window.decorView.display?.mode?.refreshRate}")
+                then = now
+                prior = current
+            }
+        }
     }
 
     override fun onStart() { super.onStart(); model.foreground(true) }
@@ -94,7 +113,7 @@ private fun ParityApp(model: AppModel) {
         },
         bottomBar = {
             NavigationBar(containerColor = Panel) {
-                listOf(Destination.Discover, Destination.Watchlists, Destination.Settings).forEach { tab ->
+                listOf(Destination.Discover, Destination.Watchlists, Destination.Orders, Destination.Settings).forEach { tab ->
                     NavigationBarItem(selected = selected == tab, onClick = { selected = tab; detail = null },
                         icon = { Text(when (tab) { Destination.Discover -> "⌕"; Destination.Watchlists -> "≡"; else -> "⚙" }) },
                         label = { Text(tab.name) }, modifier = Modifier.testTag("nav-${tab.name}"))
@@ -109,6 +128,7 @@ private fun ParityApp(model: AppModel) {
                 Destination.Discover -> Discover(model, query, { query = it }, kind, { kind = it }, venue, { venue = it },
                     segment, { segment = it }, ::open)
                 Destination.Watchlists -> Watchlists(model, ::open)
+                Destination.Orders -> OrdersScreen(model.trading)
                 Destination.Settings -> Settings(model, link, enabled)
                 Destination.Detail -> InstrumentDetail(model, { detail = null })
             }
@@ -286,7 +306,7 @@ private fun InstrumentDetail(model: AppModel, back: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall)
             TextButton({ model.toggle(item) }) { Text(if (pinned) "Remove from watchlist" else "Add to watchlist") }
         }
-        item { ChartPanel(model.chart) }
+        item { TradeControls(item, model.trading) { ChartPanel(model.chart, it) } }
         item {
             Text("Market depth", style = MaterialTheme.typography.titleMedium)
             val current = quote.quote?.takeUnless { quote.stale || !it.bestFresh }
@@ -306,17 +326,23 @@ private fun InstrumentDetail(model: AppModel, back: () -> Unit) {
             if (item.expiry != null) Field("Expiry", item.expiry)
             if (item.strike != null) Field("${item.right.orEmpty().replaceFirstChar(Char::uppercase)} strike", item.strike)
             if (item.multiplier != null) Field("Lot / multiplier", "${item.lot} / ${item.multiplier}")
-            Field("Execution", if (item.referenceOnly) "Reference only" else "Disabled in this fixture")
+            val trading by model.trading.values.collectAsStateWithLifecycle()
+            Field("Execution", when {
+                item.referenceOnly -> "Reference only"
+                trading.available -> "Synthetic only / subject to listing eligibility"
+                else -> "Disabled in this fixture"
+            })
         }
     }
 }
 
 @Composable
 private fun Settings(model: AppModel, link: ConnectionState, enabled: Boolean) {
+    val trading by model.trading.values.collectAsStateWithLifecycle()
     Section("Settings", "Local synthetic session")
     Field("Market feed", link.status)
     Field("Historical service", "Local synthetic candle fixture")
-    Field("Execution", "Disabled")
+    Field("Execution", if (trading.available) "Isolated synthetic fixture" else "Disabled")
     if (enabled) {
         TextButton(model::refresh) { Text("Reconnect and refresh") }
         TextButton(model::logout) { Text("End session and clear watchlists") }

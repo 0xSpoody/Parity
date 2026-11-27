@@ -30,9 +30,18 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--case", type=int, action="append", choices=range(len(MATRIX)))
-    parser.add_argument("--refresh", type=int, default=0, choices=(0, 60, 90, 120))
+    parser.add_argument("--engine", choices=("parity", "tradingview"))
+    parser.add_argument("--refresh", type=int, default=0, help="request a supported display mode; zero keeps the platform default")
+    parser.add_argument("--duration", type=int, default=5000, help="measured workload duration in milliseconds")
+    parser.add_argument("--order-markers", action="store_true", help="draw three fixed synthetic trading markers with Parity")
     parser.add_argument("--trace", action="store_true", help="capture scheduler and FrameTimeline evidence for a separate attribution run")
     args = parser.parse_args()
+    if args.refresh < 0:
+        parser.error("refresh must be zero or a positive rate")
+    if args.order_markers and args.engine != "parity":
+        parser.error("order marker attribution uses the Parity renderer")
+    if not 5000 <= args.duration <= 60000 or args.trace and args.duration != 5000:
+        parser.error("duration must be 5000 to 60000 ms; scheduler tracing uses the 5000 ms capture")
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
 
@@ -90,7 +99,7 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
     summary = {}
     for position, case in enumerate(matrix):
         size, rate, work = MATRIX[case]
-        engines = ["parity", "tradingview"]
+        engines = [args.engine] if args.engine else ["parity", "tradingview"]
         if position % 2:
             engines.reverse()
         for engine in engines:
@@ -99,7 +108,9 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
             folder.mkdir(exist_ok=True)
             if (folder / "result.json").is_file():
                 complete = json.loads((folder / "result.json").read_text(encoding="utf-8"))
-                if complete.get("verified"):
+                if (complete.get("verified") and complete.get("duration_ms", 5000) == args.duration
+                        and complete.get("requested_hz") == args.refresh
+                        and complete.get("order_markers", False) == args.order_markers):
                     summary[name] = complete
                     continue
             # These process-scoped controls do not clear application data or logs on the phone.
@@ -108,7 +119,8 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
             tracing = begin_trace(remote_trace) if args.trace else None
             launched = shell("am", "start", "-W", "-S", "-n", ACTIVITY, "--es", "engine", engine,
                              "--ei", "rows", str(size), "--ei", "rate", str(rate), "--es", "work", work,
-                             "--ei", "refresh", str(args.refresh))
+                             "--ei", "refresh", str(args.refresh), "--ei", "duration", str(args.duration),
+                             "--ez", "order_markers", str(args.order_markers).lower())
             save(folder / "launch.txt", launched)
             pid = shell("pidof", APP).strip()
             save(folder / "pid.txt", pid)
@@ -116,7 +128,7 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
                 save(folder / "result.json", json.dumps({"verified": False, "failure": "no app PID"}, indent=2))
                 summary[name] = {"verified": False, "failure": "no app PID"}
                 continue
-            deadline = monotonic() + (70 if size == 100000 else 30)
+            deadline = monotonic() + args.duration / 1000 + (65 if size == 100000 else 25)
             lastlog = ""
             display_mid = None
             while monotonic() < deadline:
@@ -164,7 +176,8 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
                 data.setdefault(row[0], []).append(row[1:])
             fs = [list(map(int, row)) for row in data.get("FRAME", [])]
             result = dict(verified="DONE,1" in lastlog and not data.get("ERROR"), engine=engine,
-                          retained=size, rate=rate, work=work, requested_hz=args.refresh,
+                          retained=size, rate=rate, work=work, requested_hz=args.refresh, duration_ms=args.duration,
+                          order_markers=args.order_markers,
                           actual_app_mode_hz=float(data["START"][-1][4]) if data.get("START") and data["START"][-1][4] != "null" else None,
                           frames=summarize([row[1]/1e6 for row in fs if row[1] >= 0]),
                           gpu=summarize([row[2]/1e6 for row in fs if row[2] >= 0]),

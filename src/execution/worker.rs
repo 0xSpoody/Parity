@@ -49,7 +49,7 @@ struct Armed {
 
 pub struct Engine<B> {
     pub store: ExecutionStore,
-    broker: B,
+    pub(super) broker: B,
     operator: Principal,
     intake: Semaphore,
     send: Mutex<()>,

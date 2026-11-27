@@ -88,8 +88,8 @@ internal class TradingViewTrial(context: Context) {
     private fun histogram(bar: ChartBar) = HistogramData(time(bar), ticks(requireNotNull(bar.volume).longValueExact()),
         (if (bar.close >= bar.open) COLORS.up else COLORS.down).toIntColor())
 
-    private fun average(series: ChartSeries, i: Int, values: DoubleArray) =
-        if (values[i].isFinite()) LineData(time(series.bars[i]), (series.base + values[i]).toFloat())
+    private fun average(series: ChartSeries, i: Int, value: Double) =
+        if (value.isFinite()) LineData(time(series.bars[i]), (series.base + value).toFloat())
         else WhitespaceData(time(series.bars[i]))
 
     private fun whole(series: ChartSeries) {
@@ -99,13 +99,13 @@ internal class TradingViewTrial(context: Context) {
         setTailAverages(series)
         candles.setData(series.bars.map(::bar))
         volume.setData(series.bars.map(::histogram))
-        sma.setData(series.bars.indices.map { average(series, it, series.zoneIndependentSma) })
-        ema.setData(series.bars.indices.map { average(series, it, series.zoneIndependentEma) })
+        sma.setData(series.bars.indices.map { average(series, it, series.smaAt(it)) })
+        ema.setData(series.bars.indices.map { average(series, it, series.emaAt(it)) })
     }
 
     private fun setTailAverages(series: ChartSeries) {
-        tailSma = series.zoneIndependentSma.last().takeIf(Double::isFinite)?.let { (series.base + it).toFloat() }
-        tailEma = series.zoneIndependentEma.last().takeIf(Double::isFinite)?.let { (series.base + it).toFloat() }
+        tailSma = series.smaAt(series.bars.lastIndex).takeIf(Double::isFinite)?.let { (series.base + it).toFloat() }
+        tailEma = series.emaAt(series.bars.lastIndex).takeIf(Double::isFinite)?.let { (series.base + it).toFloat() }
     }
 
     private fun range(right: Double, span: Double) {
@@ -123,8 +123,8 @@ internal class TradingViewTrial(context: Context) {
             setTailAverages(series)
             candles.update(bar(last))
             volume.update(histogram(last))
-            sma.update(average(series, index, series.zoneIndependentSma))
-            ema.update(average(series, index, series.zoneIndependentEma))
+            sma.update(average(series, index, series.smaAt(index)))
+            ema.update(average(series, index, series.emaAt(index)))
         }
         if (move) range(right, span)
         if (cross != null && cross - floor in series.bars.indices) {

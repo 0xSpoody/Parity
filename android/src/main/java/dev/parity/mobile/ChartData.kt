@@ -132,11 +132,13 @@ internal class ChartSession(private val api:FixtureApi?,private val scope:Corout
     private var refreshRequested=false
     private var archiveUpdates=0
     private val buffered=ArrayList<ChartChange>(64)
+    private val display = DisplayPublication { state.value=state.value.copy(overlay=archive.overlay()) }
 
     fun open(key:ListingKey?,frame:ChartTimeframe=ChartTimeframe.initial) {
         if(this.key==key && state.value.frame==frame) return
         requestGeneration++
         job?.cancel(); job=null
+        display.cancel()
         refreshRequested=false
         archiveUpdates=0
         this.key=key; cursor=null; archive=ChartArchive(); buffered.clear()
@@ -151,6 +153,7 @@ internal class ChartSession(private val api:FixtureApi?,private val scope:Corout
 
     fun pause() {
         requestGeneration++
+        display.cancel()
         refreshRequested=false
         job?.cancel()
         job=null
@@ -159,6 +162,7 @@ internal class ChartSession(private val api:FixtureApi?,private val scope:Corout
 
     fun snapshot(selectors:Set<Select>, changes:List<ChartChange>) {
         if(state.value.identity?.selector !in selectors)return
+        display.cancel()
         archive.resetLive(); buffered.clear()
         state.value=state.value.copy(stale=false,overlay=emptyList())
         if(state.value.identity!=null) read(false)
@@ -166,6 +170,7 @@ internal class ChartSession(private val api:FixtureApi?,private val scope:Corout
     }
 
     fun accept(changes:List<ChartChange>){
+        var changed = false
         for(change in changes) {
             if(change.identity.selector.key!=key||change.identity.selector.timeframe!=state.value.frame.code)continue
             if(state.value.identity==null) {
@@ -177,11 +182,12 @@ internal class ChartSession(private val api:FixtureApi?,private val scope:Corout
             if(change.reset)stale()
             change.edition?.let {
                 archive.update(it)
+                changed = true
                 if (it.bar?.phase != 1) archiveUpdates++
             }
             if(change.gap!=null) state.value=state.value.copy(gaps=(state.value.gaps+change.gap).distinct().takeLast(24),stale=true)
         }
-        if(changes.isNotEmpty())state.value=state.value.copy(overlay=archive.overlay())
+        if(changed) display.request()
         if (archiveUpdates >= 20) {
             archiveUpdates=0
             read(false)

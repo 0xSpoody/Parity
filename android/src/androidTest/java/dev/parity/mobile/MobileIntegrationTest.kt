@@ -1,6 +1,7 @@
 package dev.parity.mobile
 
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.graphics.Rect
 import android.view.InputDevice
@@ -59,6 +60,13 @@ class MobileIntegrationTest {
             waitFor("Live fixture")
             setText("currency-option")
             click("SYN-CURRENCY-OPTION")
+            waitFor("Chart")
+            val screen = instrumentation.targetContext.resources.displayMetrics
+            val x = (screen.widthPixels * .36).toInt()
+            val bottom = (screen.heightPixels * .80).toInt()
+            val top = (screen.heightPixels * .48).toInt()
+            val swipe = automation.executeShellCommand("input swipe $x $bottom $x $top 420")
+            ParcelFileDescriptor.AutoCloseInputStream(swipe).use { it.readBytes() }
             waitFor("Financial chart")
             click("5m")
             waitFor("5m")

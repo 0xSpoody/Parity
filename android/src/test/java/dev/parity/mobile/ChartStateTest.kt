@@ -51,9 +51,9 @@ class ChartStateTest {
     @Test fun indicatorsWarmUpAfterAnActualGap() {
         val bars = (0L..10L).filter { it != 9L }.map { bar(it, 100 + it) }
         val series = ChartSeries(bars, emptyList())
-        assertEquals(4.0, series.zoneIndependentSma[8], 0.0)
-        assertEquals(4.0, series.zoneIndependentEma[8], 0.0)
-        assertTrue(series.zoneIndependentSma.last().isNaN())
+        assertEquals(4.0, series.smaAt(8), 0.0)
+        assertEquals(4.0, series.emaAt(8), 0.0)
+        assertTrue(series.smaAt(series.bars.lastIndex).isNaN())
         assertEquals(9, series.lower(start.plusSeconds(600).chartSeconds()))
     }
 
@@ -64,11 +64,45 @@ class ChartStateTest {
         val overlay = listOf(ChartEdition(revised.from, 2u, null, revised))
         val updated = ChartSeries(rows, overlay, baseline)
         val full = ChartSeries(rows, overlay)
-        assertArrayEquals(full.zoneIndependentSma, updated.zoneIndependentSma, 0.0)
-        assertArrayEquals(full.zoneIndependentEma, updated.zoneIndependentEma, 0.0)
+        for (i in full.bars.indices) {
+            assertEquals(full.smaAt(i), updated.smaAt(i), 0.0)
+            assertEquals(full.emaAt(i), updated.emaAt(i), 0.0)
+        }
         val anchor = 0.36
         val timeBefore = 50_000.0 - (1 - anchor) * 4_000
         val nextRight = zoomRight(50_000.0, 4_000.0, 2_000.0, anchor, 0.0)
         assertEquals(timeBefore, nextRight - (1 - anchor) * 2_000, 1e-9)
+    }
+
+    @Test fun sharedHundredThousandBarHistoryMatchesFullReconstruction() {
+        val rows = (0L until 100_000L).map { bar(it, 100 + it % 19) }
+        val history = rows.drop(128)
+        val baseline = ChartSeries(history, emptyList())
+        val revised = history[history.lastIndex - 15].let { it.copy(close = 85, low = 85) }
+        val dropped = history[history.lastIndex - 4]
+        val live = bar(100_000, 112)
+        val overlay = listOf(ChartEdition(revised.from, 2u, null, revised),
+            ChartEdition(dropped.from, 3u, null, null), ChartEdition(live.from, 1u, null, live))
+        fun compare(actual: ChartSeries, expected: ChartSeries) {
+            assertEquals(expected.bars, actual.bars)
+            for (i in expected.bars.indices) {
+                assertEquals(expected.startAt(i), actual.startAt(i), 0.0)
+                assertEquals(expected.smaAt(i), actual.smaAt(i), 0.0)
+                assertEquals(expected.emaAt(i), actual.emaAt(i), 0.0)
+            }
+        }
+        compare(ChartSeries(history, overlay, baseline), ChartSeries(history, overlay))
+        compare(ChartSeries(rows, overlay, ChartSeries(rows, emptyList())), ChartSeries(rows, overlay))
+        assertEquals(history.last(), baseline.bars.last())
+    }
+
+    @Test fun orderInputKeepsExactScaleAndRejectsInvalidTicksAndLots() {
+        assertEquals("2.005", exact("2.005", 3, BigInteger.valueOf(5), false))
+        assertNull(exact("2.003", 3, BigInteger.valueOf(5), false))
+        assertNull(exact("0.6", 1, BigInteger.valueOf(5), false))
+        assertNull(exact("1e3", 0, BigInteger.ONE, false))
+        assertNull(exact("9223372036854775808", 0, BigInteger.ONE, false))
+        assertEquals("-1.25", exact("-1.25", 2, BigInteger.valueOf(25), true))
+        assertNull(exact("-1.25", 2, BigInteger.valueOf(25), false))
     }
 }

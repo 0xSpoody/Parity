@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -52,17 +53,19 @@ private class ChartView(context: android.content.Context) : View(context) {
     private val plot = Plot()
     private var input: PlotFrame? = null
     private var selection: Double? = null
-    fun update(frame: PlotFrame, selected: Double?) {
-        if (input == frame && selection == selected) return
+    private var trading: List<PlotMarker> = emptyList()
+    fun update(frame: PlotFrame, selected: Double?, markers: List<PlotMarker>) {
+        if (input == frame && selection == selected && trading == markers) return
         input = frame
         selection = selected
+        trading = markers
         postInvalidateOnAnimation()
     }
-    override fun onDraw(canvas: Canvas) { input?.let { plot.draw(canvas, width, height, it, selection) } }
+    override fun onDraw(canvas: Canvas) { input?.let { plot.draw(canvas, width, height, it, selection, trading) } }
 }
 
 @Composable
-internal fun ChartPanel(controller: ChartSession) {
+internal fun ChartPanel(controller: ChartSession, trading: List<TradeMarker> = emptyList()) {
     val state by controller.values.collectAsStateWithLifecycle()
     val identity = state.identity
     val history = remember(state.history) { ChartSeries(state.history, emptyList()) }
@@ -79,7 +82,7 @@ internal fun ChartPanel(controller: ChartSession) {
     val defaultViewport = Viewport(zoom = when (state.frame.code) { 13 -> 24.0; 14, 15 -> 8.0; else -> 68.0 })
     var position by remember(identity) { mutableStateOf(defaultViewport) }
     val selection = remember(identity) { mutableStateOf<Double?>(null) }
-    var fling by remember(identity) { mutableStateOf(0.0) }
+    var fling by remember(identity) { mutableDoubleStateOf(0.0) }
     var plotSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
 
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface) {
@@ -122,9 +125,10 @@ internal fun ChartPanel(controller: ChartSession) {
                         colors.error.toArgb(), colors.tertiary.toArgb(), colors.primary.copy(alpha = .20f).toArgb()),
                     options, position, density)
                 val latest by androidx.compose.runtime.rememberUpdatedState(current)
+                val markers = remember(trading, identity.priceScale) { trading.mapNotNull { it.plot(identity.priceScale) } }
 
                 fun bound(end: Double, zoom: Double, input: PlotFrame): Double {
-                    val left = input.series.starts.first() + input.frame.seconds * zoom * 0.08
+                    val left = input.series.startAt(0) + input.frame.seconds * zoom * 0.08
                     val right = input.series.bars.last().until.chartSeconds() + input.frame.seconds * 5
                     return end.coerceIn(left.coerceAtMost(right), right)
                 }
@@ -132,20 +136,23 @@ internal fun ChartPanel(controller: ChartSession) {
                 LaunchedEffect(fling, identity) {
                     if (abs(fling) < 1.0) return@LaunchedEffect
                     var speed = fling
-                    var prev = withFrameNanos { it }
-                    repeat(52) {
+                    val started = withFrameNanos { it }
+                    var prev = started
+                    while (true) {
                         val now = withFrameNanos { it }
-                        val dt = ((now - prev) / 1e9).coerceAtMost(.030)
+                        if (now - started >= 900_000_000L || now - prev > 180_000_000L) break
+                        val dt = (now - prev) / 1e9
+                        val decay = exp(-6 * dt)
                         val f = latest
-                        val right = bound(f.right() - speed * dt, position.zoom, f)
+                        val right = bound(f.right() - speed * (1 - decay) / 6, position.zoom, f)
                         if (right == position.end || abs(speed) < f.frame.seconds) return@LaunchedEffect
                         position = position.copy(end = right)
-                        speed *= exp(-6 * dt)
+                        speed *= decay
                         prev = now
                     }
                 }
                 LaunchedEffect(position.end, position.zoom, state.more) {
-                    if (state.more && position.end?.let { it - current.span() < series.starts.first() + current.span() * .15 } == true) {
+                    if (state.more && position.end?.let { it - current.span() < series.startAt(0) + current.span() * .15 } == true) {
                         controller.older()
                     }
                 }
@@ -206,9 +213,9 @@ internal fun ChartPanel(controller: ChartSession) {
                         }
                     }
                 val plot = remember { Plot() }
-                if (native) AndroidView(factory = ::ChartView, modifier = area, update = { it.update(current, selection.value) })
+                if (native) AndroidView(factory = ::ChartView, modifier = area, update = { it.update(current, selection.value, markers) })
                 else ComposeCanvas(area) {
-                    drawIntoCanvas { plot.draw(it.nativeCanvas, size.width.toInt(), size.height.toInt(), current, selection.value) }
+                    drawIntoCanvas { plot.draw(it.nativeCanvas, size.width.toInt(), size.height.toInt(), current, selection.value, markers) }
                 }
                 ChartLegend(plot, current, plotSize, selection, identity.quantityScale)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

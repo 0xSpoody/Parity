@@ -50,3 +50,14 @@ The subsequent synthetic scope includes market, limit and stop orders, separate 
 | Native chart capacity | Release measurements use an accelerated 60 Hz Windows-hosted emulator. Repeated deadline misses, the retained frame sample cap, physical input/presentation, sampling overhead, power and thermal qualification remain open. Compose Canvas remains provisional. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
 | Mobile historical continuity | The synthetic fixture validates two chart series, one UTC calendar and in-memory Android caching. The durable append queue is volatile before the TimescaleDB receipt. A full disposable database restart creates a new fixture generation. Production source rights, field authorization, recovery and original Phase 3 gates remain open. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
 | Orders and execution reports | Order entry and modification, durable event replay and mobile broker reports remain Assignment 3. The original Phase 4 acceptance, connectivity and operational recovery gates remain open. [Assignment 1](PHASE_5_ASSIGNMENT_1.md) |
+
+### Assignment 3 synthetic execution and high refresh
+
+| Open item | Remaining qualification |
+| --- | --- |
+| Fixture account and process boundaries | Mobile uses two disposable account scopes, a pinned TLS fixture endpoint, short-lived leases, the database authorization boundary and an independent synthetic broker ledger. Production authentication, secret rotation, distributed sessions, retention and source entitlements have separate gates. |
+| Offline and classified execution | An accepted request can survive lost client receipts and a blocked network path. Ordered subscriber recovery is bounded. Confirm demonstrated recovery cases in the assignment report and preserve the earlier Phase 4 capacity, off-host recovery and broker uncertainty gates. |
+| Rendering performance | The Samsung chart allocation reduction and five-second FrameTimeline evidence apply to specific workloads. The physical watchlist trace includes dropped frames and the integrated navigation and chart samples include deadline misses. Frame completion tails, historical page preparation, continuous app-wide thermal and battery behavior, 90/144/165 Hz hardware, and lower-end-device behavior remain qualification items. |
+| Mobile exposure and market boundaries | Release fixture APKs exercise synthetic observations. No real broker connectivity or real trading entitlement was added. Phase 2E distribution limits and all Phase 3 and Phase 4 production gates remain in force. |
+
+[Assignment 3 evidence](PHASE_5_ASSIGNMENT_3.md)

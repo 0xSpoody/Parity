@@ -179,3 +179,13 @@ The original initialization brief, product boundaries, long-term directive and A
 | Renderer and watchlist qualification | Original probe evidence and the matched complete-chart emulator runs are retained. Physical 60/90/120 Hz, power, thermal and touch qualification remain open. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
 | Stale data, recovery and permissions | Fixture history and live paths are scoped to two synthetic listings with a separate source authority. The synthetic fixture receipt does not cover uncommitted queue contents. Backend release gates and customer recovery requirements remain open. [Assignment 2](PHASE_5_ASSIGNMENT_2.md) |
 | Phase 3 and 4 dependencies | History/pagination, client-facing execution and real broker qualification remain separate. No earlier acceptance or release gate was revised. [Historical closeout](PHASE_3_FINAL.md) ? [Execution closeout](PHASE_4_FINAL.md) |
+
+## Phase 5 Assignment 3 evidence
+
+| Original capability | Implementation and evidence | Remaining verification |
+| --- | --- | --- |
+| Reviewed chart direction and bounded incremental geometry | Owner authorized continued Compose Canvas. Local checkpoint `09193f0`, exact 100K reconstruction oracle and matched traced/untraced release results. | The 8.33 ms app-frame tail remains open, along with other devices, prolonged load and power qualification. |
+| Synthetic execution, command identity and account isolation | Versioned mobile TLS fixture, independent broker ledger, fixture account grants, ticket capability matrix, existing reducer and outbox, process-safe Android command identity. | Real partner permissions, durable cross-device authentication, admission sizing, Linux throughput and restore fencing remain Phase 4 gates. |
+| Trade management, funds and chart integration | Native action dialogs, exact fill and account-source presentations, visible order-price line, and physical release recovery after network loss and process restart. A separate pinned HTTPS test recovers a discarded acceptance receipt with one dispatch. | Account-report fields can be unavailable. Position-entry price requires an authoritative observation. Premium UI refinement, physical screen accessibility and production capacity remain open. |
+
+[Assignment 3 results and checkpoint](PHASE_5_ASSIGNMENT_3.md)

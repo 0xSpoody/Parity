@@ -13,6 +13,12 @@ import java.util.Locale
 internal data class PlotColors(val grid: Int, val text: Int, val up: Int, val down: Int, val average: Int, val area: Int)
 internal data class PlotOptions(val style: ChartStyle, val volume: Boolean, val sma: Boolean, val ema: Boolean, val reference: Boolean)
 internal data class Viewport(val end: Double? = null, val zoom: Double = 68.0, val offset: Double = 0.0)
+internal data class TradeMarker(val price: BigDecimal, val label: String, val at: Instant? = null, val subdued: Boolean = false) {
+    fun plot(scale: Int): PlotMarker? = runCatching {
+        PlotMarker(price.movePointRight(scale).longValueExact(), "$label ${price.toPlainString()}", at?.chartSeconds(), subdued)
+    }.getOrNull()
+}
+internal data class PlotMarker(val price: Long, val label: String, val time: Double?, val subdued: Boolean)
 internal data class PlotFrame(
     val series: ChartSeries, val gaps: List<ChartGap>, val frame: ChartTimeframe, val zone: String,
     val scale: Int, val colors: PlotColors, val options: PlotOptions, val viewport: Viewport,
@@ -98,7 +104,7 @@ internal class Plot {
         marker = decimal(p.series.bars.last().close, p.scale)
     }
 
-    fun draw(c: Canvas, w: Int, h: Int, p: PlotFrame, selected: Double? = null) {
+    fun draw(c: Canvas, w: Int, h: Int, p: PlotFrame, selected: Double? = null, trading: List<PlotMarker> = emptyList()) {
         if (p.series.bars.isEmpty() || w < 10 || h < 20) return
         prepare(p, w, h)
         if (c.isHardwareAccelerated) {
@@ -117,7 +123,29 @@ internal class Plot {
         } else {
             drawBase(c, p)
         }
+        if (trading.isNotEmpty()) drawTrading(c, p, trading)
         selected?.let { time -> selected(time)?.let { drawCrosshair(c, p, it.candle) } }
+    }
+
+    private fun drawTrading(c: Canvas, p: PlotFrame, markers: List<PlotMarker>) {
+        paint.textSize = 10f * p.density
+        paint.strokeWidth = p.density
+        paint.style = Paint.Style.FILL
+        for (i in markers.indices) {
+            val marker = markers[i]
+            val ordinate = y(elapsed(marker.price, p.series.base))
+            if (ordinate < 8f || ordinate > bottomEdge - 8f) continue
+            paint.color = if (marker.subdued) p.colors.average else p.colors.up
+            val stamp = marker.time
+            if (stamp == null) {
+                c.drawLine(0f, ordinate, rightEdge, ordinate, paint)
+                c.drawText(marker.label, 5f * p.density, ordinate - 3f * p.density, paint)
+            } else {
+                val abscissa = x(stamp)
+                if (abscissa < 0 || abscissa > rightEdge) continue
+                c.drawCircle(abscissa, ordinate, 3f * p.density, paint)
+            }
+        }
     }
 
     private fun drawBase(c: Canvas, p: PlotFrame) {
@@ -169,8 +197,8 @@ internal class Plot {
                 c.drawRect(x - width, minOf(open, close), x + width, maxOf(open, close, minOf(open, close) + d), paint)
             }
         }
-        if (p.options.sma) indicator(c, p, p.series.zoneIndependentSma, p.colors.average)
-        if (p.options.ema) indicator(c, p, p.series.zoneIndependentEma, p.colors.down)
+        if (p.options.sma) indicator(c, p, false, p.colors.average)
+        if (p.options.ema) indicator(c, p, true, p.colors.down)
         if (p.options.reference) {
             paint.color = p.colors.text
             val reference = y(elapsed(p.series.bars.last().open, p.series.base))
@@ -234,14 +262,15 @@ internal class Plot {
         paint.style = Paint.Style.FILL
     }
 
-    private fun indicator(c: Canvas, p: PlotFrame, values: DoubleArray, color: Int) {
+    private fun indicator(c: Canvas, p: PlotFrame, ema: Boolean, color: Int) {
         var connected = false
         line.reset()
         for (i in first until last) {
-            if (!values[i].isFinite()) { connected = false; continue }
+            val value = if (ema) p.series.emaAt(i) else p.series.smaAt(i)
+            if (!value.isFinite()) { connected = false; continue }
             val b = p.series.bars[i]
             val x = x((b.from.chartSeconds() + b.until.chartSeconds()) * .5)
-            val y = y(values[i])
+            val y = y(value)
             if (connected && adjacent(p.series.bars[i - 1], b)) line.lineTo(x, y) else line.moveTo(x, y)
             connected = true
         }

@@ -13,7 +13,9 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import parity.gateway.v1.GatewayWire
@@ -57,7 +59,7 @@ data class Asset(
 
 data class SearchFilter(val query: String = "", val kind: String? = null, val venue: String? = null, val segment: String? = null)
 data class CatalogPage(val assets: List<Asset>, val cursor: String?, val partial: Boolean, val generation: UUID)
-data class MarketScope(val generation: UUID, val provider: UUID, val dataset: UUID, val stream: Int)
+data class MarketScope(val generation: UUID, val provider: UUID, val dataset: UUID, val stream: Int, val execution: Boolean = false)
 
 private fun JSONObject.optional(key: String): String? = if (isNull(key)) null else getString(key)
 
@@ -75,10 +77,11 @@ class FixtureError(val code: Int, val kind: String) : Exception(kind)
 class FixtureApi(private val client: OkHttpClient) {
     suspend fun health(): MarketScope {
         val body = get("health")
-        check(body.getBoolean("synthetic") && body.getString("execution") == "disabled") { "unsupported fixture" }
+        val execution = body.getString("execution")
+        check(body.getBoolean("synthetic") && execution in setOf("disabled", "fixture")) { "unsupported fixture" }
         if (body.getString("catalog") != "current") throw FixtureError(503, "stale_catalog")
         return MarketScope(UUID.fromString(body.getString("generation")), UUID.fromString(body.getString("source")),
-            UUID.fromString(body.getString("dataset")), body.getInt("stream"))
+            UUID.fromString(body.getString("dataset")), body.getInt("stream"), execution == "fixture")
     }
 
     suspend fun search(filter: SearchFilter, cursor: String?): CatalogPage {
@@ -97,13 +100,23 @@ class FixtureApi(private val client: OkHttpClient) {
         return row to UUID.fromString(body.getString("generation"))
     }
 
-    internal suspend fun get(path: String, query: Map<String, String?> = emptyMap(), maxBytes: Long = 65_536): JSONObject = suspendCancellableCoroutine { continuation ->
+    internal suspend fun get(path: String, query: Map<String, String?> = emptyMap(), maxBytes: Long = 65_536): JSONObject =
+        transfer(path, query, maxBytes, null, null) as JSONObject
+
+    internal suspend fun execution(operation: JSONObject, session: String?): Any =
+        transfer("execution", emptyMap(), 65_536, operation, session)
+
+    private suspend fun transfer(path: String, query: Map<String, String?>, maxBytes: Long, operation: JSONObject?, session: String?): Any =
+        suspendCancellableCoroutine { continuation ->
         val endpoint = "$CATALOG_URL/$path".toHttpUrl().newBuilder().apply {
             query.forEach { (key, value) -> if (value != null) addQueryParameter(key, value) }
         }.build()
         val id = UUID.randomUUID().toString()
-        val call = client.newCall(Request.Builder().url(endpoint).header("Authorization", FIXTURE_AUTH)
-            .header("X-Request-ID", id).build())
+        val request = Request.Builder().url(endpoint).header("Authorization", FIXTURE_AUTH).header("X-Request-ID", id)
+        if (operation != null) request.post(JSONObject().put("version", 1).put("request_id", id)
+            .put("request", operation).toString().toRequestBody("application/json".toMediaType()))
+        if (session != null) request.header("X-Fixture-Session", session)
+        val call = client.newCall(request.build())
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: java.io.IOException) { continuation.resumeWithException(e) }
@@ -114,8 +127,8 @@ class FixtureApi(private val client: OkHttpClient) {
                         require(!source.request(maxBytes + 1)) { "fixture reply exceeds bound" }
                         val reply = JSONObject(source.readUtf8())
                         require(reply.getInt("version") == 1 && reply.getString("request_id") == id)
-                        val data = reply.getJSONObject("data")
-                        if (!response.isSuccessful) throw FixtureError(response.code, data.getString("error"))
+                        val data = reply.get("data")
+                        if (!response.isSuccessful) throw FixtureError(response.code, (data as JSONObject).getString("error"))
                         data
                     }
                     result.fold(continuation::resume, continuation::resumeWithException)
