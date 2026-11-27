@@ -9,7 +9,9 @@
     [switch] $InvestmentBenchmark,
     [switch] $InvestmentBackupCheck,
     [switch] $MarketsBenchmark,
-    [ValidateSet(0,10000,100000,250000)] [int] $RuntimeDatabaseRows = 0
+    [ValidateSet(0,10000,100000,250000)] [int] $RuntimeDatabaseRows = 0,
+    [switch] $Execution,
+    [switch] $ExecutionBenchmark
 )
 $ErrorActionPreference = 'Stop'
 $selected = @($BenchmarkRows,$ReferenceBenchmarkRows,$InvestmentBenchmark,$MarketsBenchmark,$RuntimeDatabaseRows | Where-Object { $_ })
@@ -18,6 +20,8 @@ if (($ReferenceMatrix -or $ReferenceProfile) -and -not $ReferenceBenchmarkRows) 
 if ($ReferenceProfile -and $ReferenceMatrix) { throw 'Run statement profiling and the concurrency matrix separately' }
 if ($ReferenceBackupCheck -and (-not $ReferenceMatrix -or $ReferenceBenchmarkRows -ne 10000)) { throw 'The reference restore check uses the 10,000-contract matrix' }
 if ($InvestmentBackupCheck -and -not $InvestmentBenchmark) { throw 'The investment restore check uses the mixed benchmark database' }
+if (($Execution -or $ExecutionBenchmark) -and $selected.Count) { throw 'Use a separate execution fixture' }
+if ($Execution -and $ExecutionBenchmark) { throw 'Select execution verification or its release workload' }
 
 function Invoke-Checked([string] $Executable, [string[]] $Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -64,7 +68,7 @@ foreach ($binary in @($initdb,$pgCtl,$pgReady,$psql)) {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing PostgreSQL binary $binary" }
 }
 $db = @{}
-foreach ($label in @('primary','fresh','ingest','reference','investment','markets','runtime')) {
+foreach ($label in @('primary','fresh','ingest','reference','investment','markets','runtime','execution','broker')) {
     $db[$label] = 'parity_test_' + [Guid]::NewGuid().ToString('N')
 }
 $dbVariables = @{
@@ -75,6 +79,8 @@ $dbVariables = @{
     investment='PARITY_INVESTMENT_TEST_DATABASE_URL'
     markets='PARITY_MARKETS_TEST_DATABASE_URL'
     runtime='PARITY_RUNTIME_TEST_DATABASE_URL'
+    execution='PARITY_EXECUTION_TEST_DATABASE_URL'
+    broker='PARITY_SYNTHETIC_BROKER_TEST_DATABASE_URL'
 }
 $settings = @{
     PGPASSWORD=$password
@@ -82,6 +88,11 @@ $settings = @{
     PARITY_REFERENCE_BENCHMARK_ROWS=[string]$ReferenceBenchmarkRows
     PARITY_REFERENCE_PROFILE=$(if ($ReferenceProfile) { '1' } else { $null })
     PARITY_RUNTIME_DATABASE_ROWS=[string]$RuntimeDatabaseRows
+    PARITY_EXECUTION_BENCHMARK=$(if ($ExecutionBenchmark) { '1' } else { $null })
+    PARITY_EXECUTION_TEST_PGCTL=$(if ($Execution) { $pgCtl } else { $null })
+    PARITY_EXECUTION_TEST_PGDATA=$(if ($Execution) { $data } else { $null })
+    PARITY_EXECUTION_TEST_WRITER_PASSWORD=$(if ($Execution -or $ExecutionBenchmark) { [Guid]::NewGuid().ToString('N') })
+    PARITY_EXECUTION_TEST_BROKER_PASSWORD=$(if ($Execution -or $ExecutionBenchmark) { [Guid]::NewGuid().ToString('N') })
 }
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 try {
@@ -115,7 +126,7 @@ try {
     } until ($ready -or [DateTime]::UtcNow -ge $deadline)
     $startup.Dispose()
     if (-not $ready) { Get-Content -LiteralPath $launch.RedirectStandardError; throw 'PostgreSQL test server failed to start' }
-    $databases = if ($BenchmarkRows) { @('ingest') } elseif ($ReferenceBenchmarkRows) { @('reference') } elseif ($InvestmentBenchmark) { @('investment') } elseif ($MarketsBenchmark) { @('markets') } elseif ($RuntimeDatabaseRows) { @('runtime') } else { @($db.Keys) }
+    $databases = if ($Execution -or $ExecutionBenchmark) { @('execution','broker') } elseif ($BenchmarkRows) { @('ingest') } elseif ($ReferenceBenchmarkRows) { @('reference') } elseif ($InvestmentBenchmark) { @('investment') } elseif ($MarketsBenchmark) { @('markets') } elseif ($RuntimeDatabaseRows) { @('runtime') } else { @($db.Keys | Where-Object { $_ -notin @('execution','broker') }) }
     foreach ($label in $databases) {
         $settings[$dbVariables[$label]] = "postgresql://${user}:${password}@127.0.0.1:${port}/$($db[$label])"
     }
@@ -130,12 +141,19 @@ try {
         Invoke-Checked $psql ($databaseArgs + @('-d',$database,'-f',(Join-Path $repo 'bootstrap/roles.sql')))
     }
     Invoke-Checked $psql ($databaseArgs + @('-d','postgres','-f',(Join-Path $repo 'tests/sql/runtime_roles.sql')))
+    if ($Execution -or $ExecutionBenchmark) {
+        Invoke-Checked $psql ($databaseArgs + @('-d',$db.execution,'-f',(Join-Path $repo 'tests/sql/execution_roles.sql')))
+        Invoke-Checked $psql ($databaseArgs + @('-d','postgres','-c',"GRANT CONNECT ON DATABASE $($db.broker) TO parity_test_broker"))
+    }
     if ($ReferenceProfile) {
         Invoke-Checked $psql ($databaseArgs + @('-d',$db.reference,'-c','CREATE SCHEMA parity_perf; CREATE EXTENSION pg_stat_statements SCHEMA parity_perf; CREATE EXTENSION pg_buffercache SCHEMA parity_perf'))
     }
     $cargoArgs = @('test','--locked')
     if ($Offline) { $cargoArgs += '--offline' }
-    if ($BenchmarkRows) {
+    if ($Execution -or $ExecutionBenchmark) {
+        if ($ExecutionBenchmark) { $cargoArgs += '--release' }
+        Invoke-Checked 'cargo' ($cargoArgs + @('--lib','execution::worker::tests::integrated','--','--ignored','--exact','--nocapture'))
+    } elseif ($BenchmarkRows) {
         Invoke-Checked 'cargo' ($cargoArgs + @('--release','--test','ingestion','--','--ignored','--nocapture','synthetic_benchmark'))
     } elseif ($ReferenceBenchmarkRows) {
         $workload = if ($ReferenceMatrix) { 'reference_matrix' } else { 'reference_benchmark' }

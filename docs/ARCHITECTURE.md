@@ -41,6 +41,12 @@ Assume at-least-once delivery. A dispatcher may crash after publish and before m
 
 No event delivery path or ledger is needed by Phase 1A. Revisit design and storage when the first durable execution or financial write is specified. See [decision records](decisions/0001-foundation-boundaries.md) for other revisit criteria.
 
+## Synthetic execution boundary
+
+The first synthetic execution slice uses a separate plain PostgreSQL schema and migration history alongside the authoritative catalog. A restricted role reads canonical identity and temporal facts under the immutable runtime catalog and a version fence. Local intent, the order transition and the outbox commit together. The command worker records one immutable armed attempt with its canonical request digest before asking the independently persisted synthetic broker to act. No transaction spans a broker call. Account, command and evidence scopes fence projection updates. Broker reports apply through their verified contiguous frontier. An inherited arm, lost response or insufficient evidence requires read-only reconciliation and can keep the account held for escalation.
+
+The outbox delivers local business facts through an ordered, lease-fenced replay boundary. It carries no authority to repeat a broker mutation. Report ingestion and reconciliation remain available when an account is disabled for execution. No command, storage or recovery path connects to history or market data. The synthetic isolation fixture runs without a history database. A shared production catalog/transactional-server topology still needs representative isolation and recovery evidence. [Implementation and evidence](PHASE_4_SYNTHETIC_EXECUTION.md) · [ADR 0008](decisions/0008-synthetic-execution-boundaries.md)
+
 ## Listed derivative reference data
 
 The scoped derivative publisher resolves registered products and underlyings before reusing the existing contract, listing and publication paths. Unit registries and delivery terms are canonical reference facts. Public listing verification and source access controls remain adapter responsibilities. [Phase 1F implementation](PHASE_1F.md)
