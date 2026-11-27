@@ -79,10 +79,13 @@ impl Terms {
             && self.currency == other.currency
             && self.money_scale == other.money_scale
             && self.quantity_scale == other.quantity_scale
-            && exact(self.multiplier, 18)
-                .ok()
-                .zip(exact(other.multiplier, 18).ok())
-                .map_or(self.multiplier == other.multiplier, |(a, b)| a == b)
+            && {
+                let scale = self.multiplier.scale.max(other.multiplier.scale);
+                exact(self.multiplier, scale)
+                    .ok()
+                    .zip(exact(other.multiplier, scale).ok())
+                    .is_some_and(|(a, b)| a == b)
+            }
     }
 
     pub(crate) fn value(self, quantity: i128, price: Decimal) -> Result<i128> {
@@ -201,6 +204,12 @@ pub enum Fact {
         for_units: u32,
         dates: CorporateDates,
     },
+    IdentityNotice {
+        key: PositionKey,
+        prior_identifier: String,
+        replacement_identifier: String,
+        dates: CorporateDates,
+    },
     Variation {
         key: PositionKey,
         terms: Terms,
@@ -232,6 +241,7 @@ impl Fact {
             | Self::Variation { key, .. }
             | Self::CloseContract { key, .. }
             | Self::Income { key, .. }
+            | Self::IdentityNotice { key, .. }
             | Self::Bonus { key, .. } => Some(*key),
             Self::Unsupported { key, .. } => *key,
             _ => None,
@@ -386,6 +396,30 @@ impl Position {
         self.charges_known.then_some(self.realized_net)
     }
 
+    fn clone_for(&self, fact: &Fact) -> Self {
+        let extends = match fact {
+            Fact::Opening { .. } | Fact::TransferIn { .. } => true,
+            Fact::Trade { quantity, .. } => self.units.signum() == quantity.coefficient.signum(),
+            _ => false,
+        };
+        if !extends || self.lots.len() == MAX_LOTS {
+            return self.clone();
+        }
+        let mut lots = VecDeque::with_capacity(self.lots.len() + 1);
+        lots.extend(self.lots.iter().cloned());
+        Self {
+            terms: self.terms,
+            units: self.units,
+            gross_basis: self.gross_basis,
+            open_charges: self.open_charges,
+            realized_gross: self.realized_gross,
+            realized_net: self.realized_net,
+            charges_known: self.charges_known,
+            unsettled: self.unsettled,
+            lots,
+        }
+    }
+
     fn acquire(&mut self, lot: Lot) -> Result<()> {
         if self.lots.len() >= MAX_LOTS {
             return Err(Fault::RepairLimit);
@@ -443,18 +477,40 @@ impl Position {
         self.gross_basis = sub(self.gross_basis, basis.0)?;
         self.open_charges = sub(self.open_charges, basis.1)?;
         if weighted.is_some() && self.units != 0 {
-            let mut remaining_units = absolute(self.units)?;
-            let (mut gross, mut charges) = (self.gross_basis, self.open_charges);
-            for lot in &mut self.lots {
-                let units = absolute(lot.units)?;
-                lot.gross = portion(gross, units, remaining_units)?;
-                lot.charges = portion(charges, units, remaining_units)?;
-                gross = sub(gross, lot.gross)?;
-                charges = sub(charges, lot.charges)?;
-                remaining_units -= units;
-            }
+            self.rebase_weighted_lots()?;
         }
         Ok(basis)
+    }
+
+    fn rebase_weighted_lots(&mut self) -> Result<()> {
+        let count = self.lots.len() as i128;
+        if count == 0 {
+            return Err(Fault::Corrupt);
+        }
+        let (mut gross, mut charges) = (self.gross_basis, self.open_charges);
+        // Equal quantities with no remainder produce the same exact share in
+        // every iteration of the general rule, including on short positions.
+        if self.units % count == 0 && gross % count == 0 && charges % count == 0 {
+            let units = self.units / count;
+            if self.lots.iter().all(|lot| lot.units == units) {
+                let (gross, charges) = (gross / count, charges / count);
+                for lot in &mut self.lots {
+                    lot.gross = gross;
+                    lot.charges = charges;
+                }
+                return Ok(());
+            }
+        }
+        let mut remaining_units = absolute(self.units)?;
+        for lot in &mut self.lots {
+            let units = absolute(lot.units)?;
+            lot.gross = portion(gross, units, remaining_units)?;
+            lot.charges = portion(charges, units, remaining_units)?;
+            gross = sub(gross, lot.gross)?;
+            charges = sub(charges, lot.charges)?;
+            remaining_units -= units;
+        }
+        Ok(())
     }
 }
 
@@ -543,7 +599,11 @@ impl Accounting {
         event.validate()?;
         let fact = event.action.fact().ok_or(Fault::Invalid)?;
         let key = fact.key();
-        let mut position = key.and_then(|key| self.positions.get(&key).cloned());
+        let mut position = key.and_then(|key| {
+            self.positions
+                .get(&key)
+                .map(|position| position.clone_for(fact))
+        });
         let mut cash = BTreeMap::new();
         for currency in fact.currencies() {
             if let Some(prior) = self.cash.get(&currency) {
@@ -768,6 +828,21 @@ impl Accounting {
                     additional.checked_add(*for_units).ok_or(Fault::Overflow)?,
                     *for_units,
                 )?;
+            }
+            Fact::IdentityNotice {
+                prior_identifier,
+                replacement_identifier,
+                ..
+            } => {
+                if prior_identifier == replacement_identifier
+                    || [prior_identifier, replacement_identifier]
+                        .iter()
+                        .any(|value| {
+                            value.trim().is_empty() || value.len() > 200 || value.contains('\0')
+                        })
+                {
+                    return Err(Fault::Invalid);
+                }
             }
             Fact::Variation {
                 terms,
@@ -1069,4 +1144,78 @@ pub fn movement_history<'a>(
         }
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod profile {
+    use std::{hint::black_box, time::Instant};
+
+    use super::*;
+
+    #[test]
+    #[ignore = "isolated release timing of weighted-average disposal components"]
+    fn weighted_disposal_components() {
+        const SAMPLES: usize = 20_000;
+        let at = DateTime::UNIX_EPOCH;
+        let terms = Terms {
+            asset: Asset::Equity,
+            specification: Uuid::from_u128(1),
+            currency: Uuid::from_u128(2),
+            money_scale: 2,
+            quantity_scale: 2,
+            multiplier: Decimal::new(1, 0),
+        };
+        for count in [1, 10, 100, 1000] {
+            let mut position = Position::empty(terms);
+            for i in 0..count {
+                position
+                    .acquire(Lot {
+                        event: Uuid::from_u128(10 + i),
+                        acquired_at: at,
+                        units: 100,
+                        gross: 9900,
+                        charges: 1,
+                    })
+                    .unwrap();
+            }
+            let mut stages = [
+                Vec::with_capacity(SAMPLES),
+                Vec::with_capacity(SAMPLES),
+                Vec::with_capacity(SAMPLES),
+            ];
+            for _ in 0..SAMPLES {
+                let tick = Instant::now();
+                let mut fifo = black_box(position.clone());
+                stages[0].push(tick.elapsed().as_nanos());
+                let mut weighted = position.clone();
+                let tick = Instant::now();
+                assert_eq!(
+                    black_box(fifo.release(100, Policy::FifoV1)).unwrap(),
+                    (9900, 1)
+                );
+                stages[1].push(tick.elapsed().as_nanos());
+                let tick = Instant::now();
+                assert_eq!(
+                    black_box(weighted.release(100, Policy::WeightedAverageV1)).unwrap(),
+                    (9900, 1)
+                );
+                stages[2].push(tick.elapsed().as_nanos());
+                assert_eq!(fifo, weighted);
+            }
+            for (name, ns) in ["clone_position", "fifo_release", "weighted_release"]
+                .into_iter()
+                .zip(&mut stages)
+            {
+                ns.sort_unstable();
+                let p = |rank: usize| ns[(SAMPLES * rank).div_ceil(100) - 1];
+                println!(
+                    "PORTFOLIO_PROFILE lots={count} stage={name} n={SAMPLES} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                    p(50),
+                    p(95),
+                    p(99),
+                    p(100)
+                );
+            }
+        }
+    }
 }

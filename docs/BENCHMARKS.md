@@ -83,3 +83,7 @@ The GitHub workflow completed the matched smoke, million-observation comparison,
 The lifecycle harness measures rowstore and columnstore within the same integrated schema. It preserves warm bounded chart execution, end-to-end Rust latency, complete restore digests, and matched batch drain and source-permission timings as separate evidence. The Windows co-location probe runs the TLS gateway and integrated history as independent processes. The private Linux smoke workflow needs a verified no-cost runner allocation before dispatch. [Lifecycle workload and results](PHASE_3_LIFECYCLE.md)
 
 The closeout adds an exact one-million-trade Windows diagnostic, queue and journal stage timing, a TLS/WebSocket same-feed test, a small historical derivative-chain oracle and raw-amendment reconstruction. Keep scope and failed attempts when using the numbers. [Final benchmarks and acceptance status](PHASE_3_FINAL.md)
+
+## Phase 6 Assignment 1 portfolio accounting
+
+Release fixtures evaluate 100, 1,000 and 10,000 positions, selective valuation and equivalent full recalculation, one to 1,000 books sharing an instrument, exact acquisition-lot releases and bounded journal replay. A paired 100-lot weighted workload measures the effect of the exact rebasing shortcut. The Windows PostgreSQL 18.7 fixture separates client-observed authorization and lock wait from isolated server plan timing. It retains both the original empty-position trial and the seeded follow-up. [Results and commands](PHASE_6_ASSIGNMENT_1.md#performance-and-release-status)

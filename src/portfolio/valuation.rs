@@ -25,6 +25,7 @@ pub struct Mark {
     pub instrument: Uuid,
     pub listing: Option<Uuid>,
     pub currency: Uuid,
+    pub specification: Uuid,
     pub source: Source,
     pub observation: ObservationId,
     pub revision: u32,
@@ -73,6 +74,7 @@ impl Mark {
             instrument: series.instrument,
             listing: series.listing,
             currency,
+            specification: series.specification,
             source: series.source,
             observation,
             revision: 0,
@@ -96,6 +98,30 @@ pub struct FxMark {
     pub recorded_at: DateTime<Utc>,
     pub fresh_until: DateTime<Utc>,
     pub rate: Decimal,
+}
+
+/// Difference between two sourced rates applied to the same local amount.
+/// The caller pins both observations to the selected as-known reporting horizon.
+pub fn currency_translation(
+    amount: Decimal,
+    reporting_scale: u8,
+    prior: FxMark,
+    current: FxMark,
+) -> Result<Decimal> {
+    if (prior.from, prior.to, prior.source) != (current.from, current.to, current.source)
+        || prior.from == prior.to
+        || prior.from.is_nil()
+        || prior.to.is_nil()
+        || prior.effective_at > current.effective_at
+        || prior.recorded_at > current.recorded_at
+        || prior.rate.coefficient <= 0
+        || current.rate.coefficient <= 0
+    {
+        return Err(Fault::Invalid);
+    }
+    let old = product(&[amount, prior.rate], reporting_scale)?;
+    let new = product(&[amount, current.rate], reporting_scale)?;
+    Ok(Decimal::new(sub(new, old)?, reporting_scale))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,9 +156,17 @@ fn observable(
 
 pub fn value_position(key: PositionKey, position: &Position, mark: Mark) -> Result<Valuation> {
     let terms = position.terms;
-    if (key.instrument, key.listing, terms.currency)
-        != (mark.instrument, mark.listing, mark.currency)
-        || (mark.price.coefficient < 0 && terms.asset != Asset::Future)
+    if (
+        key.instrument,
+        key.listing,
+        terms.currency,
+        terms.specification,
+    ) != (
+        mark.instrument,
+        mark.listing,
+        mark.currency,
+        mark.specification,
+    ) || (mark.price.coefficient < 0 && terms.asset != Asset::Future)
     {
         return Err(Fault::Scope);
     }
@@ -274,7 +308,9 @@ impl ValuationBook {
         if prior.is_some_and(|old| old.position.terms.currency != terms.currency) {
             return Err(Fault::Conflict);
         }
-        let mark = prior.and_then(|old| old.mark);
+        let mark = prior
+            .and_then(|old| old.mark)
+            .filter(|mark| mark.specification == terms.specification);
         let cached = if position.units == 0 {
             Some(Valuation {
                 value: position.unsettled,
@@ -523,9 +559,28 @@ pub struct BrokerFinding {
     pub provider: Uuid,
     pub observed_at: DateTime<Utc>,
     pub key: PositionKey,
+    #[serde(default)]
+    pub kind: FindingKind,
     pub accounting: Option<Decimal>,
     pub broker: Option<Decimal>,
     pub resolution: Reconciliation,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    #[default]
+    Position,
+    Holding,
+}
+
+impl FindingKind {
+    pub(crate) fn code(self) -> i16 {
+        match self {
+            Self::Position => 0,
+            Self::Holding => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -544,22 +599,59 @@ pub fn reconcile_position(
     position: Option<&Position>,
     report: &crate::execution::AccountReport,
 ) -> Result<BrokerFinding> {
+    reconcile_quantity(account, key, position, report, FindingKind::Position)
+}
+
+pub fn reconcile_holding(
+    account: crate::execution::Account,
+    key: PositionKey,
+    position: Option<&Position>,
+    report: &crate::execution::AccountReport,
+) -> Result<BrokerFinding> {
+    reconcile_quantity(account, key, position, report, FindingKind::Holding)
+}
+
+fn reconcile_quantity(
+    account: crate::execution::Account,
+    key: PositionKey,
+    position: Option<&Position>,
+    report: &crate::execution::AccountReport,
+    kind: FindingKind,
+) -> Result<BrokerFinding> {
     if account != report.account {
         return Err(Fault::Scope);
     }
-    let mut rows = report.positions.iter().filter(|row| {
-        Some(row.listing) == key.listing && PositionKey::book(row.product) == key.book
-    });
+    if key.listing.is_none()
+        || (kind == FindingKind::Holding
+            && key.book != PositionKey::book(crate::execution::Product::Delivery))
+    {
+        return Err(Fault::Invalid);
+    }
+    let positions = report
+        .positions
+        .iter()
+        .filter(|row| {
+            Some(row.listing) == key.listing && PositionKey::book(row.product) == key.book
+        })
+        .map(|row| (row.currency, row.quantity));
+    let holdings = report
+        .holdings
+        .iter()
+        .filter(|row| Some(row.listing) == key.listing)
+        .map(|row| (row.currency, row.quantity));
+    let mut rows = positions
+        .filter(|_| kind == FindingKind::Position)
+        .chain(holdings.filter(|_| kind == FindingKind::Holding));
     let first = rows.next();
-    let broker = first.map(|row| row.quantity);
+    let broker = first.map(|(_, quantity)| quantity);
     let derived = position.map(|row| Decimal::new(row.units, row.terms.quantity_scale));
     let resolution = if rows.next().is_some() {
         Reconciliation::Ambiguous
     } else {
         match (position, first) {
-            (Some(ours), Some(theirs))
-                if ours.terms.currency == theirs.currency
-                    && exact(theirs.quantity, ours.terms.quantity_scale)
+            (Some(ours), Some((currency, quantity)))
+                if ours.terms.currency == currency
+                    && exact(quantity, ours.terms.quantity_scale)
                         .is_ok_and(|units| units == ours.units) =>
             {
                 Reconciliation::Matched
@@ -574,6 +666,7 @@ pub fn reconcile_position(
         provider: report.provider,
         observed_at: report.observed_at,
         key,
+        kind,
         accounting: derived,
         broker,
         resolution,

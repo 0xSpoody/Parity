@@ -10,10 +10,10 @@ use sqlx::{
 use uuid::Uuid;
 
 use super::{
-    Accounting, AccountingEffect, Action, Asset, BrokerFinding, Cash, Event, Fact, Fault, Policy,
-    Position, PositionKey, Provenance, Terms,
+    Accounting, AccountingEffect, Action, Asset, BrokerFinding, Cash, Event, Fact, Fault,
+    FindingKind, Policy, Position, PositionKey, Provenance, Terms,
     amount::{exact, from_sql},
-    movement_history, reconcile_position, reconstruct,
+    movement_history, reconcile_holding, reconcile_position, reconstruct,
 };
 use crate::{
     execution::{Account, AccountReport, ExecutionAsset, Principal, Product, Report, Side},
@@ -237,8 +237,15 @@ impl PortfolioStore {
         known: DateTime<Utc>,
     ) -> Result<Accounting> {
         let (mut tx, head) = self.lock(scope, actor, false).await?;
-        let result =
-            from_journal(&mut tx, scope.portfolio, head.policy()?, effective, known).await?;
+        let result = from_journal(
+            &mut tx,
+            scope.portfolio,
+            head.policy()?,
+            head.version,
+            effective,
+            known,
+        )
+        .await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -254,7 +261,7 @@ impl PortfolioStore {
     ) -> Result<Vec<AccountingEffect>> {
         ensure!((1..=512).contains(&limit), Fault::Invalid);
         let (mut tx, head) = self.lock(scope, actor, false).await?;
-        let entries = complete_journal(&mut tx, scope.portfolio).await?;
+        let entries = complete_journal(&mut tx, scope.portfolio, head.version).await?;
         let result = movement_history(
             head.policy()?,
             entries.iter().map(|row| (&row.event, row.recorded_at)),
@@ -273,6 +280,7 @@ impl PortfolioStore {
             &mut tx,
             scope.portfolio,
             head.policy()?,
+            head.version,
             head.next_recorded,
             head.next_recorded,
         )
@@ -293,6 +301,29 @@ impl PortfolioStore {
         actor: Principal,
         key: PositionKey,
         report: &AccountReport,
+    ) -> Result<BrokerFinding> {
+        self.reconcile_report(scope, actor, key, report, FindingKind::Position)
+            .await
+    }
+
+    pub async fn reconcile_holding(
+        &self,
+        scope: Scope,
+        actor: Principal,
+        key: PositionKey,
+        report: &AccountReport,
+    ) -> Result<BrokerFinding> {
+        self.reconcile_report(scope, actor, key, report, FindingKind::Holding)
+            .await
+    }
+
+    async fn reconcile_report(
+        &self,
+        scope: Scope,
+        actor: Principal,
+        key: PositionKey,
+        report: &AccountReport,
+        kind: FindingKind,
     ) -> Result<BrokerFinding> {
         let (mut tx, head) = self.lock(scope, actor, true).await?;
         let listing = key.listing.ok_or(Fault::Invalid)?;
@@ -315,12 +346,16 @@ impl PortfolioStore {
             &mut tx,
             scope.portfolio,
             head.policy()?,
+            head.version,
             report.observed_at,
             head.next_recorded,
         )
         .await?;
-        let finding =
-            reconcile_position(scope.account, key, accounting.positions.get(&key), report)?;
+        let position = accounting.positions.get(&key);
+        let finding = match kind {
+            FindingKind::Position => reconcile_position(scope.account, key, position, report)?,
+            FindingKind::Holding => reconcile_holding(scope.account, key, position, report)?,
+        };
         let raw = serde_json::to_vec(report)?;
         let contradictory: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM portfolio.reconciliation
@@ -337,12 +372,40 @@ impl PortfolioStore {
         .fetch_one(&mut *tx)
         .await?;
         ensure!(!contradictory, Fault::Conflict);
-        sqlx::query("INSERT INTO portfolio.reconciliation(book,provider,observed_at,instrument,listing,product,checkpoint,raw,finding)
-            VALUES($1,$2,$3,$4,$5,$6,$7,convert_from($8,'UTF8')::jsonb,$9) ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO portfolio.reconciliation(book,provider,observed_at,instrument,listing,product,checkpoint,raw,finding,finding_kind)
+            VALUES($1,$2,$3,$4,$5,$6,$7,convert_from($8,'UTF8')::jsonb,$9,$10) ON CONFLICT DO NOTHING")
             .bind(scope.portfolio).bind(report.provider).bind(report.observed_at).bind(key.instrument).bind(listing)
-            .bind(i16::from(key.book)).bind(head.version).bind(&raw).bind(Json(&finding)).execute(&mut *tx).await?;
+            .bind(i16::from(key.book)).bind(head.version).bind(&raw).bind(Json(&finding)).bind(kind.code()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(finding)
+    }
+
+    pub async fn findings(
+        &self,
+        scope: Scope,
+        actor: Principal,
+        key: PositionKey,
+        limit: u16,
+    ) -> Result<Vec<(i64, BrokerFinding)>> {
+        ensure!((1..=512).contains(&limit), Fault::Invalid);
+        let (mut tx, _) = self.lock(scope, actor, false).await?;
+        let rows = sqlx::query_as::<_, (i64, Json<BrokerFinding>)>(
+            "SELECT checkpoint,finding FROM portfolio.reconciliation
+            WHERE book=$1 AND listing=$2 AND instrument=$3 AND product=$4
+            ORDER BY observed_at DESC,checkpoint DESC,finding_kind,provider LIMIT $5",
+        )
+        .bind(scope.portfolio)
+        .bind(key.listing.ok_or(Fault::Invalid)?)
+        .bind(key.instrument)
+        .bind(i16::from(key.book))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(version, Json(finding))| (version, finding))
+            .collect())
     }
 }
 
@@ -413,10 +476,11 @@ async fn from_journal(
     db: &mut PgConnection,
     id: Uuid,
     policy: Policy,
+    expected: i64,
     effective: DateTime<Utc>,
     known: DateTime<Utc>,
 ) -> Result<Accounting> {
-    let entries = complete_journal(db, id).await?;
+    let entries = complete_journal(db, id, expected).await?;
     Ok(reconstruct(
         policy,
         entries.iter().map(|row| (&row.event, row.recorded_at)),
@@ -425,14 +489,19 @@ async fn from_journal(
     )?)
 }
 
-async fn complete_journal(db: &mut PgConnection, id: Uuid) -> Result<Vec<JournalEntry>> {
+async fn complete_journal(
+    db: &mut PgConnection,
+    id: Uuid,
+    expected: i64,
+) -> Result<Vec<JournalEntry>> {
     let entries = journal(db, id, 0, REPAIR_LIMIT + 1).await?;
     ensure!(entries.len() as i64 <= REPAIR_LIMIT, Fault::RepairLimit);
     ensure!(
-        entries
-            .iter()
-            .enumerate()
-            .all(|(i, row)| row.sequence == i as i64 + 1),
+        entries.len() as i64 == expected
+            && entries
+                .iter()
+                .enumerate()
+                .all(|(i, row)| row.sequence == i as i64 + 1),
         Fault::Corrupt
     );
     Ok(entries)
@@ -510,6 +579,7 @@ async fn append_locked(
             db,
             id,
             head.policy()?,
+            sequence,
             head.next_recorded,
             head.next_recorded,
         )
@@ -574,7 +644,16 @@ async fn append_locked(
             put_cash(db, id, currency, &cash).await?;
         }
     }
-    let (effective, ordinal, root) = head.watermark().map_or(order, |last| last.max(order));
+    // A revision keeps the root's ordering identity, which may sort after the
+    // revision ID. Fence every tie until a strictly greater business key arrives.
+    let watermark = if previous.is_some() {
+        (order.0, order.1, Uuid::from_u128(u128::MAX))
+    } else {
+        order
+    };
+    let (effective, ordinal, root) = head
+        .watermark()
+        .map_or(watermark, |last| last.max(watermark));
     sqlx::query("UPDATE portfolio.book SET version=$2,effective_at=$3,effective_order=$4,effective_root=$5,recorded_at=$6,unsupported=$7 WHERE id=$1")
         .bind(id).bind(sequence).bind(effective).bind(ordinal).bind(root).bind(head.next_recorded)
         .bind(i64::try_from(unsupported).map_err(|_| Fault::Overflow)?).execute(db).await?;
@@ -607,10 +686,43 @@ async fn validate_catalog(
             );
             ensure!(matches, Fault::Conflict);
             validate_currency(db, terms.currency, terms.money_scale).await?;
+            if kind == "fund_unit" {
+                let (vehicle,specification):(String,Uuid) = sqlx::query_as("SELECT p.vehicle,p.id FROM instrument.issued_security i
+                    JOIN instrument.scheme_profile p ON p.scheme_id=i.scheme_id WHERE i.instrument_id=$1
+                    AND p.effective_during @> $2::timestamptz AND
+                    (($3::uuid IS NULL AND upper_inf(p.recorded_during)) OR p.id=$3)")
+                    .bind(key.instrument).bind(effective)
+                    .bind((terms.asset==Asset::FundNav).then_some(terms.specification))
+                    .fetch_optional(&mut *db).await?.ok_or(Fault::MissingSettlement)?;
+                if terms.asset == Asset::FundNav {
+                    ensure!(
+                        vehicle == "mutual_fund"
+                            && key.listing.is_none()
+                            && specification == terms.specification
+                            && exact(terms.multiplier, 0)? == 1,
+                        Fault::Conflict
+                    );
+                    return Ok(());
+                }
+                ensure!(vehicle == "etf", Fault::Conflict);
+            }
+            if terms.asset == Asset::Bond {
+                let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM instrument.debt_terms
+                    WHERE id=$1 AND instrument_id=$2 AND effective_during @> $3::timestamptz AND face_value IS NOT NULL)")
+                    .bind(terms.specification).bind(key.instrument).bind(effective).fetch_one(&mut *db).await?;
+                ensure!(valid, Fault::MissingSettlement);
+                if let Some(listing) = key.listing {
+                    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM instrument.listing_terms WHERE listing_id=$1
+                        AND quote_currency_id=$2 AND quantity_scale=$3 AND effective_during @> $4::timestamptz AND upper_inf(recorded_during))")
+                        .bind(listing).bind(terms.currency).bind(i16::from(terms.quantity_scale)).bind(effective).fetch_one(&mut *db).await?;
+                    ensure!(valid, Fault::Conflict);
+                }
+                return Ok(());
+            }
             if matches!(terms.asset, Asset::Future | Asset::Option) {
                 ensure!(key.listing.is_some(), Fault::MissingSettlement);
-                let (multiplier, settlement): (BigDecimal, Option<Uuid>) = sqlx::query_as(
-                    "SELECT multiplier,settlement_currency_id FROM instrument.contract_specification
+                let (multiplier, settlement, lot, method): (BigDecimal, Option<Uuid>, BigDecimal, String) = sqlx::query_as(
+                    "SELECT multiplier,settlement_currency_id,lot_size,settlement_method FROM instrument.contract_specification
                      WHERE id=$1 AND contract_id=$2 AND effective_during @> $3::timestamptz",
                 ).bind(terms.specification).bind(key.instrument).bind(effective).fetch_optional(&mut *db).await?.ok_or(Fault::MissingSettlement)?;
                 let actual = from_sql(multiplier, terms.multiplier.scale)?;
@@ -618,8 +730,18 @@ async fn validate_catalog(
                     actual == terms.multiplier && settlement == Some(terms.currency),
                     Fault::Conflict
                 );
-                let size: i16 = sqlx::query_scalar(
-                    "SELECT quantity_scale FROM instrument.listing_terms WHERE listing_id=$1
+                if matches!(fact, Fact::CloseContract { .. }) {
+                    ensure!(method == "cash", Fault::MissingSettlement);
+                }
+                if let Fact::Trade { quantity, .. } = fact {
+                    let lot = from_sql(lot, terms.quantity_scale)?.coefficient;
+                    ensure!(
+                        lot > 0 && exact(*quantity, terms.quantity_scale)? % lot == 0,
+                        Fault::Conflict
+                    );
+                }
+                let (size, quote): (i16, Uuid) = sqlx::query_as(
+                    "SELECT quantity_scale,quote_currency_id FROM instrument.listing_terms WHERE listing_id=$1
                     AND effective_during @> $2::timestamptz AND upper_inf(recorded_during)",
                 )
                 .bind(key.listing)
@@ -627,6 +749,7 @@ async fn validate_catalog(
                 .fetch_optional(&mut *db)
                 .await?
                 .ok_or(Fault::MissingSettlement)?;
+                ensure!(quote == terms.currency, Fault::MissingSettlement);
                 ensure!(size == i16::from(terms.quantity_scale), Fault::Conflict);
             } else if let Some(listing) = key.listing {
                 let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM instrument.listing_terms
@@ -634,17 +757,9 @@ async fn validate_catalog(
                     .bind(terms.specification).bind(listing).bind(terms.currency).bind(i16::from(terms.quantity_scale))
                     .bind(effective).fetch_one(&mut *db).await?;
                 ensure!(valid, Fault::Conflict);
-                if terms.asset != Asset::Bond {
-                    ensure!(exact(terms.multiplier, 0)? == 1, Fault::Invalid);
-                }
+                ensure!(exact(terms.multiplier, 0)? == 1, Fault::Invalid);
             } else {
-                ensure!(
-                    matches!(terms.asset, Asset::FundNav | Asset::Bond),
-                    Fault::Unsupported
-                );
-                // Unlisted terms must be explicitly attested in the import event. The current
-                // contracts have no general historical NAV or bond denomination resolver.
-                ensure!(terms.specification == key.instrument, Fault::Unsupported);
+                return Err(Fault::Unsupported.into());
             }
         }
     }
@@ -735,6 +850,8 @@ async fn fill_event(db: &mut PgConnection, scope: Scope, order: Uuid, fill: Uuid
             && row.effective_at.timestamp_micros() == report.effective_at.timestamp_micros()
             && i128::from(evidence.quantity) == quantity.coefficient
             && i128::from(evidence.price) == price.coefficient
+            && binding.precision.check_quantity(evidence.quantity).is_ok()
+            && binding.precision.check_price(evidence.price).is_ok()
             && quantity.coefficient > 0,
         Fault::Corrupt
     );

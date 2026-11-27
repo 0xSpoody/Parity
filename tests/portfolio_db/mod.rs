@@ -234,6 +234,97 @@ async fn recorded_fill(
     (order, fill)
 }
 
+async fn verify_catalog_assets(
+    store: &PortfolioStore,
+    admin: &PgPool,
+    scope: Scope,
+    actor: Principal,
+    provider: Uuid,
+    currency: Uuid,
+) {
+    let (instrument,specification):(Uuid,Uuid)=sqlx::query_as("SELECT i.instrument_id,p.id FROM instrument.issued_security i
+        JOIN instrument.scheme_profile p ON p.scheme_id=i.scheme_id WHERE i.instrument_id=md5('exec-instrument-fund')::uuid")
+        .fetch_one(admin).await.unwrap();
+    let mut nav = trade(
+        800,
+        400,
+        PositionKey {
+            instrument,
+            listing: None,
+            book: 1,
+        },
+        Terms {
+            asset: Asset::FundNav,
+            specification,
+            currency,
+            money_scale: 2,
+            quantity_scale: 3,
+            multiplier: d("1"),
+        },
+        "1.125",
+        "20",
+        "0",
+    );
+    nav.provenance.source = provider;
+    let mut false_venue = nav.clone();
+    if let Action::Apply {
+        fact: Fact::Trade { key, .. },
+    } = &mut false_venue.action
+    {
+        key.listing = Some(
+            sqlx::query_scalar("SELECT md5('exec-listing-fund')::uuid")
+                .fetch_one(admin)
+                .await
+                .unwrap(),
+        );
+    }
+    expect(
+        store.append(scope, actor, &false_venue).await.unwrap_err(),
+        Fault::Conflict,
+    );
+    store.append(scope, actor, &nav).await.unwrap();
+    let (instrument,listing,specification):(Uuid,Uuid,Uuid)=sqlx::query_as("SELECT l.instrument_id,l.id,s.id FROM instrument.listing l
+        JOIN instrument.contract_specification s ON s.contract_id=l.instrument_id WHERE l.id=md5('execution-listing')::uuid")
+        .fetch_one(admin).await.unwrap();
+    let key = PositionKey {
+        instrument,
+        listing: Some(listing),
+        book: 4,
+    };
+    let terms = Terms {
+        asset: Asset::Future,
+        specification,
+        currency,
+        money_scale: 2,
+        quantity_scale: 0,
+        multiplier: d("25"),
+    };
+    let mut future = trade(801, 401, key, terms, "5", "100.00", "0");
+    future.provenance.source = provider;
+    let mut off_lot = trade(801, 401, key, terms, "4", "100.00", "0");
+    off_lot.provenance.source = provider;
+    expect(
+        store.append(scope, actor, &off_lot).await.unwrap_err(),
+        Fault::Conflict,
+    );
+    store.append(scope, actor, &future).await.unwrap();
+    let mut settlement = event(
+        802,
+        402,
+        Fact::Variation {
+            key,
+            terms,
+            settlement_price: d("101.00"),
+            observed_cash: d("125"),
+        },
+    );
+    settlement.provenance.source = provider;
+    store.append(scope, actor, &settlement).await.unwrap();
+    let (_, state) = store.snapshot(scope, actor).await.unwrap();
+    assert_eq!(state.positions[&key].realized_net, 12_500);
+    assert_eq!(state.cash[&currency].variation, 12_500);
+}
+
 fn cash_event(n: u128, at: i64, provider: Uuid, currency: Uuid, amount: &str) -> Event {
     let mut event = event(
         n,
@@ -265,7 +356,10 @@ async fn durable_portfolio() {
     let store = PortfolioStore::new(pool.clone());
     let (scope, other, actor, reader, provider, currency, key, terms) = setup(&admin).await;
     if std::env::var_os("PARITY_PORTFOLIO_BENCHMARK").is_some() {
-        measure(&store, scope, actor, provider, currency, key).await;
+        let mut initial = trade(70_000, 10, key, terms, "1", "5", "0");
+        initial.provenance.source = provider;
+        store.append(scope, actor, &initial).await.unwrap();
+        measure(&store, &admin, scope, actor, provider, currency, key).await;
         return;
     }
     let (order, fill) = recorded_fill(&admin, scope, key, terms, provider).await;
@@ -313,6 +407,35 @@ async fn durable_portfolio() {
             .unwrap_err(),
         Fault::Scope,
     );
+    let other_actor = Principal(id(44));
+    let mut initial = trade(300, 90, key, terms, "1", "10", "0");
+    initial.provenance.source = provider;
+    store.append(other, other_actor, &initial).await.unwrap();
+    let mut revised = trade(11, 310, key, terms, "1", "10", "0");
+    revised.provenance.source = provider;
+    if let Action::Apply { fact } = revised.action {
+        revised.action = Action::Replace {
+            previous: initial.id,
+            fact,
+        };
+    }
+    store.append(other, other_actor, &revised).await.unwrap();
+    let mut tied = trade(100, 310, key, terms, "1", "20", "0");
+    tied.provenance.source = provider;
+    store.append(other, other_actor, &tied).await.unwrap();
+    let mut later = trade(80, 320, key, terms, "-1", "25", "0");
+    later.provenance.source = provider;
+    store.append(other, other_actor, &later).await.unwrap();
+    let tied_projection = store.snapshot(other, other_actor).await.unwrap().1;
+    assert_eq!(tied_projection.positions[&key].realized_gross, 500);
+    assert_eq!(
+        store
+            .at(other, other_actor, time(350), Utc::now())
+            .await
+            .unwrap(),
+        tied_projection
+    );
+    verify_catalog_assets(&store, &admin, other, other_actor, provider, currency).await;
     let deposit = cash_event(650, 200, provider, currency, "100");
     expect(
         store.append(scope, reader, &deposit).await.unwrap_err(),
@@ -422,7 +545,11 @@ async fn durable_portfolio() {
         provider,
         observed_at: time(245),
         balances: vec![],
-        holdings: vec![],
+        holdings: vec![execution::ReportedHolding {
+            listing: key.listing.unwrap(),
+            currency,
+            quantity: d("5"),
+        }],
         positions: vec![execution::ReportedPosition {
             listing: key.listing.unwrap(),
             currency,
@@ -432,6 +559,22 @@ async fn durable_portfolio() {
     };
     let finding = store.reconcile(scope, actor, key, &report).await.unwrap();
     assert_eq!(finding.resolution, Reconciliation::Discrepancy);
+    let holding = store
+        .reconcile_holding(scope, actor, key, &report)
+        .await
+        .unwrap();
+    assert_eq!(
+        (holding.kind, holding.resolution),
+        (FindingKind::Holding, Reconciliation::Matched)
+    );
+    assert_eq!(
+        store.findings(scope, reader, key, 10).await.unwrap(),
+        vec![(7, finding.clone()), (7, holding)]
+    );
+    expect(
+        store.findings(other, actor, key, 10).await.unwrap_err(),
+        Fault::Scope,
+    );
     assert_eq!(
         store.reconcile(scope, actor, key, &report).await.unwrap(),
         finding
@@ -560,14 +703,64 @@ async fn durable_portfolio() {
         "PORTFOLIO_RECOVERY restart_and_recheck_ms={:.3} events=7 duplicate_effects=0",
         warm.elapsed().as_secs_f64() * 1000.0
     );
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "portfolio_db::restart_reader",
+        ])
+        .env("PARITY_PORTFOLIO_CHILD", "1")
+        .status()
+        .unwrap();
+    assert!(child.success());
     admin = PgPool::connect_with(options).await.unwrap();
     let migrated: (i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM public._sqlx_migrations WHERE success),
         (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),(SELECT count(*) FROM portfolio_migrations._sqlx_migrations WHERE success)")
         .fetch_one(&admin).await.unwrap();
-    assert_eq!(migrated, (14, 3, 1));
+    assert_eq!(migrated, (14, 3, 2));
+    sqlx::query("UPDATE portfolio.book SET version=8 WHERE id=$1")
+        .bind(scope.portfolio)
+        .execute(&admin)
+        .await
+        .unwrap();
+    expect(
+        restarted.repair(scope, actor).await.unwrap_err(),
+        Fault::Corrupt,
+    );
+    sqlx::query("UPDATE portfolio.book SET version=7 WHERE id=$1")
+        .bind(scope.portfolio)
+        .execute(&admin)
+        .await
+        .unwrap();
+    assert_eq!(restarted.snapshot(scope, actor).await.unwrap().0, 7);
     println!(
         "PASS durable portfolio, exact fill lineage, correction and reversal replay, reconciliation, scope and permissions"
     );
+}
+
+#[tokio::test]
+#[ignore = "invoked by the durable portfolio test after database restart"]
+async fn restart_reader() {
+    assert_eq!(std::env::var("PARITY_PORTFOLIO_CHILD").as_deref(), Ok("1"));
+    let options = PgConnectOptions::from_str(&std::env::var(TEST_URL).unwrap())
+        .unwrap()
+        .disable_statement_logging();
+    assert_eq!(options.get_host(), "127.0.0.1");
+    assert!(options.get_database().unwrap().starts_with("parity_test_"));
+    let scope = Scope {
+        portfolio: id(920),
+        account: Account {
+            tenant: id(194),
+            id: id(90),
+        },
+    };
+    let store = PortfolioStore::new(runtime(&options).await);
+    let (version, state) = store.snapshot(scope, Principal(id(42))).await.unwrap();
+    assert_eq!(version, 7);
+    assert_eq!(state.cash.values().next().unwrap().balance, -4825);
+    assert_eq!(state.positions.values().next().unwrap().units, 5);
+    println!("PASS fresh accounting process recovered exact committed checkpoint");
 }
 
 pub(super) fn summarize(label: &str, elapsed: Instant, mut ns: Vec<u128>) {
@@ -587,6 +780,7 @@ pub(super) fn summarize(label: &str, elapsed: Instant, mut ns: Vec<u128>) {
 
 async fn measure(
     store: &PortfolioStore,
+    admin: &PgPool,
     scope: Scope,
     actor: Principal,
     provider: Uuid,
@@ -602,7 +796,16 @@ async fn measure(
         let mut ns = Vec::new();
         for _ in 0..250 {
             let q = Instant::now();
-            cloned.position(scope, actor, key).await.unwrap();
+            assert_eq!(
+                cloned
+                    .position(scope, actor, key)
+                    .await
+                    .unwrap()
+                    .1
+                    .unwrap()
+                    .units,
+                1
+            );
             ns.push(q.elapsed().as_nanos());
         }
         summarize("bounded_sqlx_position_with_concurrent_writer", start, ns);
@@ -617,7 +820,7 @@ async fn measure(
     summarize("durable_cash_append_with_concurrent_reader", start, ns);
     reader.await.unwrap();
     let (version, before) = store.snapshot(scope, actor).await.unwrap();
-    assert_eq!((version, before.cash[&currency].balance), (500, 55000));
+    assert_eq!((version, before.cash[&currency].balance), (501, 54500));
     let start = Instant::now();
     let mut ns = Vec::new();
     for i in 0..15 {
@@ -644,9 +847,30 @@ async fn measure(
                 .unwrap()
                 .cash[&currency]
                 .balance,
-            55015
+            54515
         );
         ns.push(q.elapsed().as_nanos());
     }
     summarize("sqlx_as_known_515_events", start, ns);
+
+    let mut ns = Vec::with_capacity(100);
+    let start = Instant::now();
+    for _ in 0..100 {
+        let q = Instant::now();
+        let (version, state) = store.snapshot(scope, actor).await.unwrap();
+        assert_eq!(version, 516);
+        assert_eq!(state.positions[&key].units, 1);
+        ns.push(q.elapsed().as_nanos());
+    }
+    summarize("isolated_sqlx_one_position_snapshot", start, ns);
+    for _ in 0..100 {
+        let Json(plan): Json<serde_json::Value> = sqlx::query_scalar("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+            SELECT payload FROM portfolio.position WHERE book=$1 AND instrument=$2 AND listing_key=$3 AND product=$4")
+            .bind(scope.portfolio).bind(key.instrument).bind(key.listing).bind(i16::from(key.book)).fetch_one(admin).await.unwrap();
+        let sample = &plan[0];
+        println!(
+            "PORTFOLIO_SERVER planning_ms={} execution_ms={} scan={}",
+            sample["Planning Time"], sample["Execution Time"], sample["Plan"]["Node Type"]
+        );
+    }
 }

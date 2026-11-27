@@ -90,6 +90,25 @@ pub fn product(factors: &[Decimal], scale: u8) -> Result<i128> {
     }
 }
 
+pub(crate) fn ratio_product(
+    factors: &[Decimal; 2],
+    scale: u8,
+    numerator: i128,
+    denominator: i128,
+) -> Result<i128> {
+    if scale > 18 || denominator <= 0 || factors.iter().any(|value| value.scale > 18) {
+        return Err(Fault::Invalid);
+    }
+    let shift = i32::from(scale) - i32::from(factors[0].scale) - i32::from(factors[1].scale);
+    let n = BigInt::from(numerator) * factors[0].coefficient * factors[1].coefficient;
+    let factor = BigInt::from(10).pow(shift.unsigned_abs());
+    if shift >= 0 {
+        wide_rounded(n * factor, denominator.into())
+    } else {
+        wide_rounded(n, factor * denominator)
+    }
+}
+
 pub fn from_sql(value: BigDecimal, scale: u8) -> Result<Decimal> {
     let (coefficient, from) = value.into_bigint_and_scale();
     let coefficient = i128::try_from(coefficient).map_err(|_| Fault::Overflow)?;

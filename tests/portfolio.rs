@@ -82,6 +82,7 @@ fn mark(key: PositionKey, currency: u128, kind: MarkKind, price: &str, n: u64) -
         instrument: key.instrument,
         listing: key.listing,
         currency: id(currency),
+        specification: id(90),
         kind,
         price: d(price),
         source: Source {
@@ -294,6 +295,43 @@ fn transfer_bonus_split_income_correction_and_known_cutoff() {
         Err(Fault::MissingSettlement)
     );
     assert_eq!(book, before);
+    let rename = event(
+        16,
+        41,
+        Fact::IdentityNotice {
+            key: k,
+            prior_identifier: "OLD".into(),
+            replacement_identifier: "NEW".into(),
+            dates: CorporateDates::default(),
+        },
+    );
+    book.apply(&rename).unwrap();
+    assert_eq!(book, before);
+
+    let unsupported = event(
+        17,
+        42,
+        Fact::Unsupported {
+            key: Some(k),
+            classification: "rights_issue".into(),
+            details: "Entitlement allocation terms were unavailable".into(),
+            dates: Some(CorporateDates::default()),
+        },
+    );
+    book.apply(&unsupported).unwrap();
+    assert_eq!(book.unsupported_events, 1);
+    assert_eq!(book.positions, before.positions);
+    assert_eq!(book.cash, before.cash);
+    assert_eq!(
+        reconstruct(
+            Policy::FifoV1,
+            known.into_iter().chain([(&unsupported, time(43))]),
+            time(42),
+            time(43),
+        )
+        .unwrap(),
+        book
+    );
 }
 
 #[test]
@@ -537,5 +575,194 @@ fn randomized_cash_conservation_and_independent_fifo_reference() {
         )
         .unwrap();
         assert_eq!(book, replay, "seed {seed}");
+    }
+}
+
+#[test]
+fn fixed_coupon_requires_authoritative_period_and_rounds_once() {
+    let date = |m, d| chrono::NaiveDate::from_ymd_opt(2024, m, d).unwrap();
+    let period = CouponPeriod {
+        face_per_quote_unit: d("100"),
+        annual_rate: d("0.05"),
+        from: date(1, 1),
+        until: date(7, 1),
+        day_count: DayCount::Actual360,
+    };
+    assert_eq!(period.accrued_at(date(1, 31), 6).unwrap(), d("0.416667"));
+    assert_eq!(
+        CouponPeriod {
+            day_count: DayCount::Actual365Fixed,
+            ..period
+        }
+        .accrued_at(date(1, 31), 6)
+        .unwrap(),
+        d("0.410959")
+    );
+    assert_eq!(
+        CouponPeriod {
+            day_count: DayCount::ThirtyE360,
+            from: date(1, 31),
+            ..period
+        }
+        .accrued_at(date(2, 29), 6)
+        .unwrap(),
+        d("0.402778")
+    );
+    assert_eq!(period.accrued_at(date(8, 1), 2), Err(Fault::Invalid));
+    assert_eq!(
+        CouponPeriod {
+            annual_rate: d("-0.01"),
+            ..period
+        }
+        .accrued_at(date(1, 31), 2),
+        Err(Fault::Invalid)
+    );
+}
+
+#[test]
+fn historical_mark_and_currency_translation_preserve_scope() {
+    use parity_db::{
+        analytics::{Method, SeriesKey, SessionKind},
+        history::{StoredObservation, Trade},
+    };
+    let k = key(2);
+    let fixture = mark(k, 50, MarkKind::Trade, "10.25", 2);
+    let series = SeriesKey {
+        instrument: k.instrument,
+        listing: k.listing,
+        source: fixture.source,
+        method: Method::Trades,
+        calendar: id(700),
+        calendar_revision: 1,
+        session_kind: SessionKind::Regular,
+        specification: fixture.specification,
+        price_scale: 2,
+        quantity_scale: 2,
+    };
+    let sample = StoredObservation::Trade(Trade {
+        id: fixture.observation,
+        exchange: time(2),
+        provider: None,
+        received: time(3),
+        trading_date: time(2).date_naive(),
+        price: 1025,
+        quantity: 500,
+    });
+    assert_eq!(
+        Mark::from_historical_trade(series, fixture.currency, &sample, time(3), time(12)).unwrap(),
+        fixture
+    );
+    let fx = FxMark {
+        from: id(50),
+        to: id(51),
+        source: fixture.source,
+        observation: fixture.observation,
+        revision: 0,
+        effective_at: time(2),
+        recorded_at: time(3),
+        fresh_until: time(12),
+        rate: d("0.400"),
+    };
+    let current = FxMark {
+        rate: d("0.432"),
+        effective_at: time(5),
+        recorded_at: time(6),
+        ..fx
+    };
+    assert_eq!(
+        currency_translation(d("100.39"), 2, fx, current).unwrap(),
+        d("3.21")
+    );
+    assert_eq!(
+        currency_translation(d("100"), 2, current, fx),
+        Err(Fault::Invalid)
+    );
+}
+
+#[test]
+fn randomized_weighted_cents_match_independent_decimal_pool() {
+    use bigdecimal::{BigDecimal, RoundingMode};
+    fn allocate(total: i128, units: i128, held: i128) -> i128 {
+        let ratio = BigDecimal::from(total) * BigDecimal::from(units) / BigDecimal::from(held);
+        i128::try_from(
+            ratio
+                .with_scale_round(0, RoundingMode::HalfEven)
+                .into_bigint_and_scale()
+                .0,
+        )
+        .unwrap()
+    }
+    for seed in [9_u64, 713, 804_617] {
+        let (k, t) = (key(1), terms(Asset::Equity, 50, "1"));
+        let mut book = Accounting::new(Policy::WeightedAverageV1);
+        let (mut units, mut basis, mut fees, mut net, mut cash) = (0_i128, 0, 0, 0, 0);
+        let mut n = seed;
+        let mut events = Vec::new();
+        for i in 1..=300 {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let quantity = i128::from((n >> 28) % 60 + 1);
+            let price = i128::from((n >> 40) % 25 + 1);
+            let fee = i128::from((n >> 52) % 9);
+            let buy = units == 0 || n >> 63 == 0;
+            let amount = if buy { quantity } else { units.min(quantity) };
+            let value = amount * price;
+            if buy {
+                units += amount;
+                basis += value;
+                fees += fee;
+                cash -= value + fee;
+            } else {
+                let closed = allocate(basis, amount, units);
+                let charged = allocate(fees, amount, units);
+                units -= amount;
+                basis -= closed;
+                fees -= charged;
+                cash += value - fee;
+                net += value - closed - charged - fee;
+            }
+            let entry = event(
+                i as u128,
+                i,
+                Fact::Trade {
+                    key: k,
+                    terms: t,
+                    quantity: Decimal::new(if buy { amount } else { -amount }, 2),
+                    price: Decimal::new(price, 0),
+                    charges: Some(Decimal::new(fee, 2)),
+                },
+            );
+            book.apply(&entry).unwrap();
+            let p = &book.positions[&k];
+            assert_eq!(
+                (
+                    p.units,
+                    p.gross_basis,
+                    p.open_charges,
+                    p.realized_net,
+                    book.cash[&id(50)].balance
+                ),
+                (units, basis, fees, net, cash),
+                "weighted seed {seed}, event {i}"
+            );
+            assert_eq!(
+                (
+                    p.lots.iter().map(|lot| lot.gross).sum::<i128>(),
+                    p.lots.iter().map(|lot| lot.charges).sum::<i128>()
+                ),
+                (basis, fees)
+            );
+            assert_eq!(cash + basis + fees, net);
+            events.push(entry);
+        }
+        assert_eq!(
+            reconstruct(
+                Policy::WeightedAverageV1,
+                events.iter().map(|entry| (entry, time(1000))),
+                time(1000),
+                time(1000)
+            )
+            .unwrap(),
+            book
+        );
     }
 }

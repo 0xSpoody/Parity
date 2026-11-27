@@ -175,6 +175,14 @@ fn incremental_baseline() {
             }
         });
     }
+    weighted_pairs();
+    census("finish");
+}
+
+#[test]
+#[ignore = "run the matched weighted-average release workload independently"]
+fn weighted_pairs() {
+    let t = terms(Asset::Equity, 50, "1");
     let k = key(1);
     let mut state = Accounting::new(Policy::WeightedAverageV1);
     for i in 1..=100 {
@@ -188,5 +196,7 @@ fn incremental_baseline() {
         state.apply(&a).unwrap();
         state.apply(&b).unwrap();
     });
-    census("finish");
+    assert_eq!(state.positions[&k].units, 10_000);
+    assert_eq!(state.positions[&k].gross_basis, 990_000);
+    assert_eq!(state.positions[&k].realized_net, 499_800);
 }
