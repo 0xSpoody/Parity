@@ -14,6 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -95,42 +97,56 @@ private fun MarketColumns() {
 @Composable
 internal fun InstrumentRow(asset: Asset, model: AppModel, pinned: Boolean, open: () -> Unit, toggle: () -> Unit) {
     val p = LocalParityColors.current
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().drawBehind {
+        val stroke = 1.dp.toPx()
+        val baseline = size.height - stroke / 2f
+        drawLine(p.divider, Offset(0f, baseline), Offset(size.width, baseline), stroke)
+    }.padding(bottom = 1.dp).heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).heightIn(min = 64.dp).clickable(role = Role.Button, onClick = open)
             .padding(vertical = 8.dp).testTag("row-${asset.symbol}"),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val subtitle = remember(asset.name, asset.venue) { listOfNotNull(asset.venue, asset.name).joinToString(" · ") }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(Modifier.weight(3f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(asset.symbol, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(subtitle, style = MaterialTheme.typography.bodySmall,
                     color = p.quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            RowQuote(asset, model)
+            RowQuote(asset, model, Modifier.weight(2f))
         }
         Tool(if (pinned) Glyph.Check else Glyph.Add,
             if (pinned) "Remove ${asset.symbol} from watchlist" else "Add ${asset.symbol} to watchlist", toggle)
     }
-    Rule()
 }
 
 @Composable
-private fun RowQuote(asset: Asset, model: AppModel) {
+private fun RowQuote(asset: Asset, model: AppModel, modifier: Modifier) {
     val p = LocalParityColors.current
     val row = remember(asset.key) { model.row(asset.key) }
     val display by remember(row) { row.map(::rowPrice).distinctUntilChanged() }.collectAsStateWithLifecycle(initialValue = EmptyPrice)
     val price = remember(display.last, display.scale) { FinancialText.scaled(display.last, display.scale) }
     val change = remember(display.change) { display.change?.let { FinancialText.wide(it.high, it.low) } }
     val percent = remember(change, display.denominator) { FinancialText.percent(change, display.denominator) }
-    val (status, ink) = when {
-        !asset.live -> asset.status.replaceFirstChar(Char::uppercase) to p.quiet
-        display.stale -> (if (display.last == null) "Awaiting quote" else "Stale") to p.caution
-        display.last == null -> "No last price" to p.quiet
-        percent != null && change?.signum() == 1 -> "Up $percent" to p.positive
-        percent != null && change?.signum() == -1 -> "Down ${percent.removePrefix("-")}" to p.negative
-        percent != null -> "Flat $percent" to p.quiet
-        else -> (asset.currency ?: "Current") to p.quiet
+    val direction = if (percent != null) change?.signum() else null
+    val status = remember(asset.live, asset.status, asset.currency, display.stale, display.last == null, direction, percent) {
+        when {
+            !asset.live -> asset.status.replaceFirstChar(Char::uppercase)
+            display.stale -> if (display.last == null) "Awaiting quote" else "Stale"
+            display.last == null -> "No last price"
+            direction == 1 -> "Up $percent"
+            direction == -1 -> "Down ${percent.orEmpty().removePrefix("-")}"
+            direction == 0 -> "Flat $percent"
+            else -> asset.currency ?: "Current"
+        }
     }
-    Column(Modifier.widthIn(min = 84.dp, max = 148.dp), horizontalAlignment = Alignment.End) {
+    val ink = when {
+        !asset.live -> p.quiet
+        display.stale -> p.caution
+        display.last == null -> p.quiet
+        direction == 1 -> p.positive
+        direction == -1 -> p.negative
+        else -> p.quiet
+    }
+    Column(modifier, horizontalAlignment = Alignment.End) {
         DataValue(price)
         Text(status, style = MaterialTheme.typography.labelMedium, color = ink, textAlign = TextAlign.End)
     }

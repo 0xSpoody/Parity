@@ -17,11 +17,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--resume", choices=("orders", "watchlist", "chart", "evidence", "matched"))
+    parser.add_argument("--resume", choices=(
+        "orders", "fills", "watchlist", "prepare-watchlist", "appearance", "chart", "evidence", "matched", "matched-chart",
+        "adaptive", "capital", "carbon", "closeout",
+    ))
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--watchlist-name", default="Premium review")
     parser.add_argument("--legacy-navigation", action="store_true", help="use Assignment 3 labels for the matched control")
     args = parser.parse_args()
+    if args.resume == "adaptive" and not re.fullmatch(r"emulator-\d+", args.serial):
+        parser.error("adaptive configuration overrides require a disposable emulator")
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     remote_xml = "/data/local/tmp/parity-premium-ui.xml"
@@ -50,7 +55,16 @@ def main():
     def keys(node):
         return node.get("text", ""), node.get("content-desc", "")
 
-    def node(text, contains=False, seconds=18, skip_editable=False):
+    def button(rendered, item):
+        parents = {child: parent for parent in rendered.iter("node") for child in parent}
+        control = item
+        while control is not None:
+            if control.get("clickable") == "true" and control.get("enabled") == "true":
+                return control
+            control = parents.get(control)
+        return item
+
+    def node(text, contains=False, seconds=18, skip_editable=False, as_control=False):
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             doc = tree()
@@ -58,7 +72,7 @@ def main():
                 if skip_editable and item.get("class") == "android.widget.EditText":
                     continue
                 if any(text in k if contains else text == k for k in keys(item)):
-                    return item
+                    return button(doc, item) if as_control else item
         ET.ElementTree(doc).write(out / "last-ui.xml", encoding="utf-8")
         raise RuntimeError("Missing accessible control: " + text)
 
@@ -70,7 +84,29 @@ def main():
         shell("input", "tap", str((x1+x2)//2), str((y1+y2)//2))
 
     def click(text, **options):
-        tap(node(text, **options))
+        tap(node(text, as_control=True, **options))
+
+    def tab(text):
+        rendered = tree()
+        expanded = next((item for item in rendered.iter("node") if "Exit fullscreen" in keys(item)), None)
+        if expanded is not None:
+            tap(button(rendered, expanded))
+            rendered = tree()
+        matches = [item for item in rendered.iter("node") if text in keys(item)]
+        if not matches:
+            click(text)
+        else:
+            tap(button(rendered, max(matches, key=lambda item: box(item)[3])))
+
+    def account_a():
+        for _ in range(3):
+            choice = maybe("Account A")
+            if choice is None or choice.get("selected") == "true":
+                return
+            tap(choice)
+            if maybe("Sign out") is not None:
+                return
+        node("Sign out")
 
     def maybe(text, contains=False):
         return next((n for n in tree().iter("node") if any(text in k if contains else text == k for k in keys(n))), None)
@@ -124,7 +160,7 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
 
     def chart_measure():
         chart = maybe("Financial chart")
-        if chart is None:
+        if chart is None or box(chart)[3] - box(chart)[1] < .18 * sh:
             drag(.46,.79,.46)
             chart = node("Financial chart")
         x1,y1,x2,y2 = box(chart)
@@ -139,7 +175,7 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         click("Latest")
         shot("06-chart-working-order")
 
-    def watchlist():
+    def watchlist(capture_performance=True):
         name = args.watchlist_name
         heading_pattern = rf"(\d+) listings in {re.escape(name)}"
         click("Watchlists")
@@ -158,6 +194,18 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         if count > 10:
             raise RuntimeError("Start the measured watchlist with at most ten listings")
         click("Market")
+        filters = {"Equity", "ETF and funds", "Index", "Futures", "Options"}
+
+        def reset_type_filter(rendered):
+            active = next((item for item in rendered.iter("node") if item.get("text") in filters), None)
+            if active is not None:
+                tap(active)
+                click("All Type")
+                node("Type")
+                return True
+            return False
+
+        reset_type_filter(tree())
         search = maybe("currency-option")
         if search is not None and search.get("class") == "android.widget.EditText":
             tap(search)
@@ -165,15 +213,17 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
             shell("input","keyevent","67")
             shell("input","keyevent","4")
         for _ in range(2):
-            drag(.44,.39,.82,320)
+            drag(.44,.48,.82,320)
         for _ in range(24):
             if count == 10:
                 break
-            present = next((n for n in tree().iter("node")
+            rendered = tree()
+            present = next((n for n in rendered.iter("node")
                             if n.get("content-desc", "").startswith("Add SYN-")
                             and box(n)[3] - box(n)[1] >= .035 * sh), None)
             if present is None:
-                drag(.44,.82,.39,330)
+                if not reset_type_filter(rendered):
+                    drag(.44,.82,.48,330)
             else:
                 target = present.get("content-desc").replace("Add ", "Remove ", 1).replace(" to watchlist", " from watchlist")
                 location = box(present)
@@ -184,7 +234,8 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         click("Watchlists")
         node(f"10 listings in {name}")
         shot("12-watchlist")
-        watchlist_measure()
+        if capture_performance:
+            watchlist_measure()
 
     def watchlist_measure():
         x = int(.454*sw)
@@ -197,9 +248,10 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         market = "Discover" if args.legacy_navigation else "Market"
         trade = "Orders" if args.legacy_navigation else "Trade"
         for title in (market, "Watchlists", trade, "Settings", "Watchlists"):
-            candidates = [n for n in tree().iter("node") if title in keys(n)]
+            rendered = tree()
+            candidates = [n for n in rendered.iter("node") if title in keys(n)]
             selected = max(candidates, key=lambda x:box(x)[3])
-            left,top,right,bottom = box(selected)
+            left,top,right,bottom = box(button(rendered, selected))
             steps.append(f"input tap {(left+right)//2} {(top+bottom)//2}; sleep 0.5")
         measure("navigation",steps*2)
         if args.trace:
@@ -233,9 +285,8 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         selected_listing("SYN-CURRENCY-OPTION")
         node("Chart")
         shot("03-instrument")
-        chart_measure()
         if maybe("Full chart") is None:
-            drag(.09,.36,.76)
+            drag(.09,.78,.46)
         click("Full chart")
         node("Financial chart")
         shot("07-full-chart")
@@ -246,7 +297,16 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
             drag(.08,.80,.37)
         node("Market depth")
         shot("16-market-depth")
-        click("Capital")
+        capital_evidence()
+        print("PASS final-release chart, market depth and Capital listing selection")
+
+    def capital_evidence():
+        tab("Capital")
+        node("Broker observations by account and listing")
+        account_a()
+        if maybe("Choose listing") is not None:
+            click("Choose listing")
+            selected_listing("SYN-CURRENCY-OPTION")
         node("Available funds")
         shot("11-capital")
         click("Change listing")
@@ -257,8 +317,91 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
                 break
             drag(.45,.79,.38)
         node("Holdings")
+        node("25")
         shot("17-holdings")
-        print("PASS final-release chart, market depth and Capital listing selection")
+
+    def adaptive():
+        previous_scale = shell("settings","get","system","font_scale").strip()
+        previous_rotation = shell("wm","user-rotation").strip().split()
+        try:
+            shell("settings","put","system","font_scale","2.0")
+            shell("am","start","-W","-S","-n",ACTIVITY)
+            node("Live fixture")
+            node("Global search")
+            for tab in ("Market","Watchlists","Trade","Capital"):
+                node(tab)
+            shot("18-market-200-percent")
+            click("Watchlists")
+            node("New watchlist")
+            shell("settings","put","system","font_scale","1.0")
+            shell("am","start","-W","-S","-n",ACTIVITY)
+            node("Live fixture")
+            selected_listing("SYN-CURRENCY-OPTION")
+            node("Chart")
+            click("Full chart")
+            node("Financial chart")
+            shell("wm","user-rotation","lock","1")
+            until = time.monotonic() + 12
+            while time.monotonic() < until:
+                if tree().get("rotation") in ("1","3"):
+                    break
+            else:
+                raise RuntimeError("Emulator did not enter landscape")
+            node("Financial chart")
+            node("Exit fullscreen")
+            shot("19-landscape-full-chart")
+            click("Exit fullscreen")
+            node("Back to listings")
+            shot("20-landscape-workspace")
+            print("PASS 200% font-scale navigation and landscape chart context")
+        finally:
+            if previous_scale == "null":
+                shell("settings","delete","system","font_scale")
+            else:
+                shell("settings","put","system","font_scale",previous_scale)
+            shell("wm","user-rotation",*previous_rotation)
+
+    def closeout():
+        tab("Trade")
+        account_a()
+        click("Open")
+        node("Exchange accepted", contains=True)
+        shot("21-orders")
+        click("Sell 0.5 / Limit")
+        click("Cancel order")
+        node("Submit cancellation")
+        shot("22-cancellation-preview")
+        click("Submit cancellation")
+        click("Other")
+        node("Cancelled", contains=True)
+        shot("23-cancelled")
+        mapping = adb("reverse","--list").decode(errors="replace")
+        if not re.search(r"\btcp:8790 tcp:8790\b", mapping):
+            raise RuntimeError("Fixture reverse mapping was not present")
+        adb("reverse","tcp:8790","tcp:1")
+        try:
+            shell("am","start","-W","-S","-n",ACTIVITY)
+            node("Refreshing snapshot", seconds=25)
+            shot("24-reconnecting")
+        finally:
+            adb("reverse","tcp:8790","tcp:8790")
+        node("Live fixture", seconds=25)
+        shot("25-live-recovered")
+        print("PASS native cancellation review and market reconnect")
+
+    def filled_order():
+        tab("Trade")
+        node("Synthetic execution")
+        account_a()
+        click("Completed")
+        node("Fully filled", contains=True)
+        click("Buy 1.0 / Limit")
+        node("0.5 at 2.000")
+        fills = [item for item in tree().iter("node") if "0.5 at 2.000" in keys(item)]
+        if len(fills) != 2:
+            raise RuntimeError("Expected both exact broker fills in the order detail")
+        shot("10-exact-fills")
+        click("Close")
 
     for service in ("display","thermalservice","battery"):
         record(service + "-start.txt",shell("dumpsys",service))
@@ -268,8 +411,27 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
             appearance()
             print("PASS watchlist, navigation and light theme")
             return
+        if args.resume == "prepare-watchlist":
+            record("launch.txt",shell("am","start","-W","-S","-n",ACTIVITY))
+            node("Live fixture")
+            watchlist(capture_performance=False)
+            print("PASS ten-listing watchlist preparation")
+            return
+        if args.resume == "appearance":
+            appearance()
+            print("PASS native Carbon and Porcelain screens")
+            return
+        if args.resume == "carbon":
+            click("Settings")
+            click("Dark")
+            tab("Market")
+            return
         if args.resume == "evidence":
             evidence()
+            return
+        if args.resume == "capital":
+            capital_evidence()
+            print("PASS Capital listing selection and exact holding")
             return
         if args.resume == "matched":
             record("launch.txt",shell("am","start","-W","-S","-n",ACTIVITY,"--ez","fixtureProfile","true"))
@@ -277,8 +439,32 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
             click("Watchlists")
             click(args.watchlist_name)
             node(f"10 listings in {args.watchlist_name}")
+            shot("12-watchlist")
             watchlist_measure()
             print("PASS matched ten-listing scroll and workspace sequence")
+            return
+        if args.resume == "matched-chart":
+            record("launch.txt",shell("am","start","-W","-S","-n",ACTIVITY,"--ez","fixtureProfile","true"))
+            node("Live fixture")
+            tab("Orders" if args.legacy_navigation else "Trade")
+            account_a()
+            node("Exchange accepted", contains=True)
+            tab("Discover" if args.legacy_navigation else "Market")
+            selected_listing("SYN-CURRENCY-OPTION")
+            node("Chart")
+            shot("03-instrument")
+            chart_measure()
+            print("PASS matched trading chart with the same working synthetic order")
+            return
+        if args.resume == "adaptive":
+            adaptive()
+            return
+        if args.resume == "closeout":
+            closeout()
+            return
+        if args.resume == "fills":
+            filled_order()
+            print("PASS exact native fills and Capital")
             return
         if args.resume != "orders" and args.resume != "chart":
             record("launch.txt",shell("am","start","-W","-S","-n",ACTIVITY,"--ez","fixtureProfile","true"))
@@ -340,13 +526,8 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         shot("09-amendment")
         click("Submit amendment")
         node("Partially filled",contains=True)
-        click("Completed")
-        node("Fully filled",contains=True)
-        click("Buy 1.0 / Limit")
-        node("0.5 at 2.000")
-        shot("10-exact-fills")
-        click("Close")
-        click("Capital")
+        filled_order()
+        tab("Capital")
         node("Available funds")
         shot("11-capital")
         watchlist()

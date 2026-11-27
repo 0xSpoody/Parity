@@ -58,12 +58,10 @@ class MobileIntegrationTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             waitFor("Live fixture")
             setText("currency-option")
-            click("SYN-CURRENCY-OPTION")
-            waitFor("Chart")
+            navigate("SYN-CURRENCY-OPTION", "Chart")
             click("5m")
             waitFor("Financial chart")
-            click("Full chart")
-            waitFor("Exit fullscreen")
+            navigate("Full chart", "Exit fullscreen")
             waitFor("Financial chart")
             click("Exit fullscreen")
             waitFor("Back to listings")
@@ -93,8 +91,7 @@ class MobileIntegrationTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             waitFor("Live fixture")
             setText("currency-option")
-            click("SYN-CURRENCY-OPTION")
-            waitFor("Chart")
+            navigate("SYN-CURRENCY-OPTION", "Chart")
             scenario.moveToState(Lifecycle.State.CREATED)
             scenario.moveToState(Lifecycle.State.RESUMED)
             waitFor("Live fixture")
@@ -153,6 +150,16 @@ class MobileIntegrationTest {
         node.text?.toString() == text || node.contentDescription?.toString() == text
     }
 
+    private fun navigate(control: String, destination: String) {
+        repeat(3) {
+            val target = waitFor(control)
+            val button = generateSequence(target) { it.parent }.firstOrNull { it.isClickable } ?: target
+            tap(control, button)
+            if (findVisible(3_500) { it.text?.toString() == destination || it.contentDescription?.toString() == destination } != null) return
+        }
+        waitFor(destination)
+    }
+
     private fun waitSelected(text: String): AccessibilityNodeInfo = find("selected $text") { node ->
         node.text?.toString() == text && generateSequence(node) { it.parent }.take(4).any { it.isSelected }
     }
@@ -164,7 +171,23 @@ class MobileIntegrationTest {
     }
 
     private fun click(text: String) {
-        val bounds = Rect().also { waitFor(text).getBoundsInScreen(it) }
+        val action = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK.id
+        repeat(3) {
+            val node = waitFor(text)
+            val control = generateSequence(node) { it.parent }.firstOrNull { it.isClickable }
+            if (control?.performAction(action) == true) return
+            if (control == null) {
+                tap(text, node)
+                return
+            }
+            SystemClock.sleep(100)
+        }
+        val node = waitFor(text)
+        tap(text, generateSequence(node) { it.parent }.firstOrNull { it.isClickable } ?: node)
+    }
+
+    private fun tap(text: String, node: AccessibilityNodeInfo) {
+        val bounds = Rect().also(node::getBoundsInScreen)
         val now = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val input = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, bounds.exactCenterX(), bounds.exactCenterY(), 0)
@@ -174,17 +197,20 @@ class MobileIntegrationTest {
         }
     }
 
-    private fun find(label: String, predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
+    private fun find(label: String, predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo =
+        findVisible(18_000, predicate) ?: error("Missing $label")
+
+    private fun findVisible(timeoutMs: Long, predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
         fun visit(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             if (predicate(node) && node.isVisibleToUser) return node
             for (n in 0 until node.childCount) node.getChild(n)?.let { child -> visit(child)?.let { return it } }
             return null
         }
-        val end = SystemClock.elapsedRealtime() + 18_000
+        val end = SystemClock.elapsedRealtime() + timeoutMs
         while (SystemClock.elapsedRealtime() < end) {
             automation.rootInActiveWindow?.let { root -> visit(root)?.let { return it } }
             SystemClock.sleep(100)
         }
-        error("Missing $label")
+        return null
     }
 }

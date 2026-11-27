@@ -207,10 +207,11 @@ internal fun CapitalScreen(model: AppModel, key: ListingKey?, select: () -> Unit
             Rule()
         }
         item {
-            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(listing?.symbol ?: "Listing", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                ActionLabel(if (listing == null) "Choose listing" else "Change listing", select, stroke = true)
+                if (listing == null) ActionLabel("Choose listing", select, stroke = true)
+                else Tool(Glyph.Search, "Change listing", select)
             }
         }
         when {

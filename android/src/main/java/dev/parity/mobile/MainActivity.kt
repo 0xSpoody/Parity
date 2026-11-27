@@ -23,8 +23,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -260,6 +263,7 @@ private fun ConnectionMark(model: AppModel, modifier: Modifier = Modifier) {
 @Composable
 private fun WorkspaceBar(selected: Workspace, navigate: (Workspace) -> Unit) {
     val p = LocalParityColors.current
+    val largeText = LocalDensity.current.fontScale >= 1.8f
     Column(Modifier.background(p.surface)) {
         Rule()
         Row(Modifier.fillMaxWidth().selectableGroup()) {
@@ -271,7 +275,12 @@ private fun WorkspaceBar(selected: Workspace, navigate: (Workspace) -> Unit) {
                     Box(Modifier.fillMaxWidth().height(2.dp).background(if (active) p.ink else p.surface))
                     Spacer(Modifier.height(2.dp))
                     Mark(page.glyph, if (active) p.ink else p.quiet, Modifier.size(19.dp))
-                    Text(page.title, color = if (active) p.ink else p.quiet, style = MaterialTheme.typography.labelMedium, maxLines = 2)
+                    if (largeText && page == Workspace.Watchlists) {
+                        Text("Lists", Modifier.clearAndSetSemantics { contentDescription = page.title },
+                            color = if (active) p.ink else p.quiet, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    } else {
+                        Text(page.title, color = if (active) p.ink else p.quiet, style = MaterialTheme.typography.labelMedium, maxLines = 2)
+                    }
                 }
             }
         }
