@@ -19,7 +19,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--resume", choices=(
         "orders", "fills", "watchlist", "prepare-watchlist", "appearance", "chart", "evidence", "matched", "matched-chart",
-        "adaptive", "capital", "carbon", "closeout",
+        "adaptive", "capital", "carbon", "closeout", "isolation",
     ))
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--watchlist-name", default="Premium review")
@@ -65,16 +65,17 @@ def main():
         return item
 
     def node(text, contains=False, seconds=18, skip_editable=False, as_control=False):
+        labels = (text,) if isinstance(text, str) else text
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             doc = tree()
             for item in doc.iter("node"):
                 if skip_editable and item.get("class") == "android.widget.EditText":
                     continue
-                if any(text in k if contains else text == k for k in keys(item)):
+                if any(label in k if contains else label == k for k in keys(item) for label in labels):
                     return button(doc, item) if as_control else item
         ET.ElementTree(doc).write(out / "last-ui.xml", encoding="utf-8")
-        raise RuntimeError("Missing accessible control: " + text)
+        raise RuntimeError("Missing accessible control: " + " or ".join(labels))
 
     def box(item):
         return tuple(map(int, re.findall(r"\d+", item.get("bounds", ""))))
@@ -301,12 +302,15 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
         print("PASS final-release chart, market depth and Capital listing selection")
 
     def capital_evidence():
-        tab("Capital")
+        expanded = maybe("Exit fullscreen")
+        if expanded is not None:
+            tap(expanded)
+        click("Global search")
+        click("Open Capital")
         node("Broker observations by account and listing")
         account_a()
-        if maybe("Choose listing") is not None:
-            click("Choose listing")
-            selected_listing("SYN-CURRENCY-OPTION")
+        click(("Choose listing", "Change listing"))
+        selected_listing("SYN-CURRENCY-OPTION")
         node("Available funds")
         shot("11-capital")
         click("Change listing")
@@ -464,7 +468,24 @@ data_sources {{ config {{ name: "linux.ftrace" ftrace_config {{
             return
         if args.resume == "fills":
             filled_order()
-            print("PASS exact native fills and Capital")
+            print("PASS two exact native fills and completed execution state")
+            return
+        if args.resume == "isolation":
+            tab("Trade")
+            node("Synthetic execution")
+            account_a()
+            click("Completed")
+            node("Fully filled", contains=True)
+            click("Account B")
+            node("Sign out")
+            click("Completed")
+            node("No orders")
+            shot("26-empty-second-account")
+            click("Account A")
+            node("Sign out")
+            click("Completed")
+            node("Fully filled", contains=True)
+            print("PASS account switching isolates order history")
             return
         if args.resume != "orders" and args.resume != "chart":
             record("launch.txt",shell("am","start","-W","-S","-n",ACTIVITY,"--ez","fixtureProfile","true"))
