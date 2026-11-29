@@ -11,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
@@ -236,6 +237,7 @@ private fun PortfolioHoldings(book: PortfolioSnapshot, trading: TradingSession, 
         if (sortByValue) filtered.sortedWith(compareByDescending<PortfolioRow> { it.fields.portfolioNumber("value") }.thenBy { it.stable })
         else filtered
     }
+    val logos = BatchLogos(remember(visible) { visible.map { it.key.instrument } }, trading::logos)
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -248,7 +250,11 @@ private fun PortfolioHoldings(book: PortfolioSnapshot, trading: TradingSession, 
         }
         items(visible, key = { it.stable }) { row ->
             val fields = row.fields
-            Text(fields.text("symbol") ?: row.key.instrument.toString().take(8), style = MaterialTheme.typography.titleMedium)
+            val name = fields.text("symbol") ?: row.key.instrument.toString().take(8)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                InstrumentLogo(fields.text("symbol").orEmpty(), logos[row.key.instrument])
+                Text(name, style = MaterialTheme.typography.titleMedium)
+            }
             StateLabel(label(fields.getString("asset")))
             for ((title, key) in listOf("Quantity" to "quantity", "Market price or NAV" to "price", "Acquisition basis" to "basis",
                 "Economic value" to "value", "Gross realized P&L" to "realized", "Gross unrealized P&L" to "unrealized")) {

@@ -70,6 +70,7 @@ internal fun OrdersScreen(trading: TradingSession) {
             else -> state.orders.filterNot(TradeOrder::terminal)
         }
     }
+    val logos = BatchLogos(remember(orders) { orders.map { it.key.instrument } }, trading::logos)
     LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
         if (filter == "Commands") {
             if (state.commands.isEmpty()) item { Notice("No commands", "Submitted commands will appear here.") }
@@ -88,7 +89,9 @@ internal fun OrdersScreen(trading: TradingSession) {
                 if (state.online) "This account has no orders in this view." else "Reconnect to load the authorized order list.") }
             items(orders, key = TradeOrder::id, contentType = { "order" }) { order ->
                 Column(Modifier.fillMaxWidth().heightIn(min = 64.dp).clickable(role = Role.Button) { chosen = order.id }
-                    .testTag("trade-order").padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { OrderSummary(order) }
+                    .testTag("trade-order").padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OrderSummary(order, logos[order.key.instrument])
+                }
                 Rule()
             }
         }
@@ -98,9 +101,12 @@ internal fun OrdersScreen(trading: TradingSession) {
 }
 
 @Composable
-private fun OrderSummary(order: TradeOrder) {
+private fun OrderSummary(order: TradeOrder, logos: LogoRefs? = null) {
     val p = LocalParityColors.current
-    Text("${label(order.side)} ${order.quantity.toPlainString()} / ${label(order.instruction.type)}", style = MaterialTheme.typography.titleMedium)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        InstrumentLogo(order.heading, logos)
+        Text("${label(order.side)} ${order.quantity.toPlainString()} / ${label(order.instruction.type)}", style = MaterialTheme.typography.titleMedium)
+    }
     val tint = when {
         order.uncertain || order.pending || order.status == "unreported" -> p.caution
         order.status == "rejected" -> p.negative
@@ -177,7 +183,7 @@ internal fun TradeControls(
             SectionName("Orders on this listing")
             for (order in working) {
                 Column(Modifier.fillMaxWidth().heightIn(min = Target).clickable(role = Role.Button) { selected = order.id }
-                    .padding(vertical = 8.dp)) { OrderSummary(order) }
+                    .padding(vertical = 8.dp)) { OrderSummary(order, asset.logos) }
                 Rule()
             }
         }

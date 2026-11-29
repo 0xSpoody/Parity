@@ -47,6 +47,7 @@ internal fun InstrumentScreen(
     val fullScroll = rememberLazyListState()
     Row(Modifier.fillMaxWidth().heightIn(min = Target), verticalAlignment = Alignment.CenterVertically) {
         Tool(Glyph.Back, if (fullscreen) "Exit fullscreen" else "Back to listings", if (fullscreen) expand else back)
+        InstrumentLogo(item.name, item.logos)
         Text(if (fullscreen) item.symbol else "Instrument", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (!fullscreen) {

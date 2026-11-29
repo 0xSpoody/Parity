@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.UUID
 
 class IdentityActivity : ComponentActivity() {
     private lateinit var vault: IdentityVault
@@ -196,6 +197,8 @@ private enum class IdentityStep(val title: String) {
     Home("Parity"), Security("Security and devices")
 }
 
+private data class IdentityFinancialRow(val instrument: UUID, val name: String, val text: String)
+
 @Composable
 private fun IdentityPage(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxSize().background(LocalParityColors.current.canvas).safeDrawingPadding().imePadding()
@@ -233,7 +236,7 @@ private fun IdentityFlow(
     var showWatchlists by remember { mutableStateOf(false) }
     var watchlists by remember { mutableStateOf(emptyList<JSONObject>()) }
     var watchlistName by remember { mutableStateOf("") }
-    var financialRows by remember { mutableStateOf(emptyList<String>()) }
+    var financialRows by remember { mutableStateOf(emptyList<IdentityFinancialRow>()) }
     var marketRows by remember { mutableStateOf(emptyList<Asset>()) }
     var selectedWatchlist by remember { mutableStateOf<String?>(null) }
     var watchlistItems by remember { mutableStateOf(emptyList<Asset>()) }
@@ -330,7 +333,7 @@ private fun IdentityFlow(
                 val result = financial.execution(body("operation" to "orders"), null) as JSONArray
                 financialRows = list(result).map { row ->
                     val order = TradeOrder.read(row)
-                    "${label(order.status)} · ${order.filled.toPlainString()} filled"
+                    IdentityFinancialRow(order.key.instrument, "", "${label(order.status)} · ${order.filled.toPlainString()} filled")
                 }
             }
             "Portfolio" -> {
@@ -340,7 +343,9 @@ private fun IdentityFlow(
                 financialRows = list(result.getJSONArray("rows")).map { row ->
                     val quantity = row.getJSONObject("quantity")
                     val amount = java.math.BigDecimal(java.math.BigInteger(quantity.getString("coefficient")), quantity.getInt("scale"))
-                    "${row.optString("symbol")} · ${amount.toPlainString()}"
+                    val symbol = row.optString("symbol")
+                    val instrument = UUID.fromString(row.getJSONObject("key").getString("instrument"))
+                    IdentityFinancialRow(instrument, symbol, "$symbol · ${amount.toPlainString()}")
                 }
             }
         }
@@ -447,7 +452,10 @@ private fun IdentityFlow(
                         }
                         selectedWatchlist?.let { target ->
                             watchlistItems.forEach { item ->
-                                Text(item.symbol)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    InstrumentLogo(item.name, item.logos)
+                                    Text(item.symbol)
+                                }
                                 ActionLabel("Remove ${item.symbol}", { run {
                                     watchlistItems = financial.watchlist(target, body("listing" to
                                         requireNotNull(item.key.listing).toString(), "add" to false))
@@ -466,7 +474,10 @@ private fun IdentityFlow(
                 }
                 ActionLabel("Load $workspace", { run { readWorkspace() } }, enabled = !busy)
                 marketRows.forEach { row ->
-                    Text(row.symbol)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        InstrumentLogo(row.name, row.logos)
+                        Text(row.symbol)
+                    }
                     val target = selectedWatchlist
                     val listing = row.key.listing
                     if (target != null && listing != null && watchlistItems.none { it.key == row.key }) {
@@ -475,7 +486,13 @@ private fun IdentityFlow(
                         } }, enabled = !busy)
                     }
                 }
-                financialRows.forEach { Text(it) }
+                val logos = BatchLogos(remember(financialRows) { financialRows.map { it.instrument } }, financial::logos)
+                financialRows.forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        InstrumentLogo(row.name, logos[row.instrument])
+                        Text(row.text)
+                    }
+                }
                 ActionLabel("Security and devices", { run { readSecurity() } }, enabled = !busy)
                 ActionLabel("Sign out", { run { try { session.call("logout") } finally { end() } } }, enabled = !busy)
             }

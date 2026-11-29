@@ -1,4 +1,5 @@
 pub mod analytics;
+pub mod assets;
 pub mod catalog;
 pub mod execution;
 pub mod gateway;

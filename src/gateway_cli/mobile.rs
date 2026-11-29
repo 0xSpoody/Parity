@@ -21,7 +21,7 @@ use axum::{
 };
 use chrono::Utc;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
-use parity_db::{gateway as g, identity, market_data as m, runtime as r};
+use parity_db::{assets, gateway as g, identity, market_data as m, runtime as r};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, migrate::Migrator, postgres::PgConnectOptions};
@@ -109,6 +109,8 @@ struct Asset {
     lot: Option<String>,
     multiplier: Option<String>,
     live: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logos: Option<assets::Logos>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -128,6 +130,7 @@ struct Mobile {
     hub: Arc<g::Hub>,
     authorization: Authorization,
     rows: Vec<Asset>,
+    logos: Option<Arc<assets::Store>>,
     charts: Option<chart::Api>,
     execution: Option<Arc<execution::Api>>,
     cursors: Mutex<HashMap<Uuid, Cursor>>,
@@ -279,6 +282,7 @@ async fn catalog_rows(
             lot: spec.map(|s| s.lot_size.to_string()),
             multiplier: spec.map(|s| s.multiplier.to_string()),
             live,
+            logos: None,
         });
     }
     // The generator's depth image targets slot zero, which must be a listing.
@@ -301,6 +305,11 @@ struct Detail {
     listing: Option<Uuid>,
 }
 
+#[derive(Deserialize)]
+struct LogoQuery {
+    ids: String,
+}
+
 fn answer(status: StatusCode, id: Uuid, data: serde_json::Value) -> Response {
     (
         status,
@@ -308,6 +317,55 @@ fn answer(status: StatusCode, id: Uuid, data: serde_json::Value) -> Response {
         Json(serde_json::json!({"version":1,"request_id":id,"data":data})),
     )
         .into_response()
+}
+
+async fn batch_logos(
+    State(app): State<Arc<Mobile>>,
+    headers: HeaderMap,
+    Query(query): Query<LogoQuery>,
+) -> Response {
+    let RequestScope { id, scope } = match app.request(&headers).await {
+        Ok(call) => call,
+        Err(error) => return *error,
+    };
+    let error = |code, kind| answer(code, id, serde_json::json!({"error":kind}));
+    if query.ids.len() > 64 * 37 {
+        return error(StatusCode::BAD_REQUEST, "logo_batch_bound");
+    }
+    let ids: std::result::Result<std::collections::HashSet<Uuid>, _> =
+        query.ids.split(',').map(str::parse).collect();
+    let Ok(ids) = ids else {
+        return error(StatusCode::BAD_REQUEST, "invalid_logo_ids");
+    };
+    if ids.len() > 64 {
+        return error(StatusCode::BAD_REQUEST, "logo_batch_bound");
+    }
+    if !app.current() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "stale_catalog");
+    }
+    let Ok(grants) = app.market(scope).await else {
+        return error(StatusCode::FORBIDDEN, "market_denied");
+    };
+    let logos: HashMap<_, _> = app
+        .logos
+        .as_ref()
+        .into_iter()
+        .flat_map(|store| {
+            ids.iter().filter_map(|&instrument| {
+                let logos = store.logos(instrument)?;
+                app.catalog.instrument(instrument)?;
+                if grants.as_ref().is_some_and(|allowed| {
+                    !app.catalog
+                        .instrument_listings(instrument)
+                        .any(|listing| allowed.binary_search(&listing.id).is_ok())
+                }) {
+                    return None;
+                }
+                Some((instrument, logos))
+            })
+        })
+        .collect();
+    answer(StatusCode::OK, id, serde_json::json!({"logos":logos}))
 }
 
 impl Mobile {
@@ -801,7 +859,21 @@ async fn run_host(
     let catalog = store
         .acquire_fresh(LIFE)
         .map_err(|_| anyhow::anyhow!("fixture catalog unavailable"))?;
-    let (rows, bindings) = catalog_rows(&mut db, &catalog).await?;
+    let (mut rows, bindings) = catalog_rows(&mut db, &catalog).await?;
+    let logos = std::env::var_os("PARITY_ASSET_ROOT").and_then(|root| {
+        match assets::Store::open(Path::new(&root)) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                eprintln!("MOBILE_LOGOS_UNAVAILABLE {error:#}");
+                None
+            }
+        }
+    });
+    if let Some(logos) = &logos {
+        for row in &mut rows {
+            row.logos = logos.logos(row.instrument).cloned();
+        }
+    }
     let execution = execution::prepare(&mut db, &rows, catalog.generation()).await?;
     let portfolio = execution.as_ref().map(|api| api.portfolio().clone());
     let session = m::synthetic::Session::with_bindings(
@@ -880,6 +952,7 @@ async fn run_host(
         hub: hub.clone(),
         authorization,
         rows,
+        logos: logos.clone(),
         charts: chart_api,
         execution: execution.clone(),
         cursors: Mutex::default(),
@@ -889,6 +962,7 @@ async fn run_host(
     });
     let mut router = Router::new()
         .route("/mobile/v1/search", get(search))
+        .route("/mobile/v1/logos", get(batch_logos))
         .route("/mobile/v1/instruments/{id}", get(detail))
         .route("/mobile/v1/health", get(health))
         .route("/mobile/v1/charts/{id}", get(chart::read))
@@ -908,7 +982,10 @@ async fn run_host(
                 .layer(DefaultBodyLimit::max(1024)),
         );
     }
-    let router = router.with_state(data.clone()).merge(identity_routes);
+    let mut router = router.with_state(data.clone()).merge(identity_routes);
+    if let Some(logos) = logos {
+        router = router.merge(logos.router());
+    }
     let web = TcpListener::bind(listen).await?;
     let ws = if server.is_some() {
         Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 8790)).await?)

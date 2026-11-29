@@ -59,6 +59,7 @@ data class Asset(
     val lot: String?,
     val multiplier: String?,
     val underlying: String?,
+    val logos: LogoRefs? = null,
 )
 
 data class SearchFilter(val query: String = "", val kind: String? = null, val venue: String? = null, val segment: String? = null)
@@ -73,6 +74,7 @@ private fun JSONObject.asset() = Asset(
     optional("segment"), optional("segment_id"), optional("currency"), optional("timezone"), getString("status"),
     getBoolean("reference_only"), getBoolean("live"), optional("tick"), optional("step"), optional("expiry"),
     optional("strike"), optional("right"), optional("lot"), optional("multiplier"), optional("underlying"),
+    optJSONObject("logos")?.let(LogoRefs::read),
 )
 
 class FixtureError(val code: Int, val kind: String) : Exception(kind)
@@ -106,6 +108,13 @@ class FixtureApi(
         val row = body.getJSONObject("row").asset()
         check(row.key == key) { "fixture returned a different listing" }
         return row to UUID.fromString(body.getString("generation"))
+    }
+
+    internal suspend fun logos(instruments: List<UUID>): Map<UUID, LogoRefs> {
+        if (instruments.isEmpty()) return emptyMap()
+        require(instruments.size <= 64)
+        val rows = get("logos", mapOf("ids" to instruments.joinToString(","))).getJSONObject("logos")
+        return instruments.mapNotNull { id -> rows.optJSONObject(id.toString())?.let { id to LogoRefs.read(it) } }.toMap()
     }
 
     internal suspend fun get(path: String, query: Map<String, String?> = emptyMap(), maxBytes: Long = 65_536): JSONObject =

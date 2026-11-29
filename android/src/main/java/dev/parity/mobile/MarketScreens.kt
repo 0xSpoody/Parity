@@ -49,6 +49,7 @@ internal fun MarketScreen(
         }
     }
     val listState = rememberLazyListState()
+    PrefetchLogos(result.assets)
     Heading("Market", "Synthetic instruments across venues")
     SearchInput(query, { if (it.length <= 100) setQuery(it) }, Modifier.testTag("search")) { focus.clearFocus() }
     LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -106,6 +107,7 @@ internal fun InstrumentRow(asset: Asset, model: AppModel, pinned: Boolean, open:
             .padding(vertical = 8.dp).testTag("row-${asset.symbol}"),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val subtitle = remember(asset.name, asset.venue) { listOfNotNull(asset.venue, asset.name).joinToString(" · ") }
+            InstrumentLogo(asset.name, asset.logos)
             Column(Modifier.weight(3f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(asset.symbol, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(subtitle, style = MaterialTheme.typography.bodySmall,
@@ -252,7 +254,10 @@ internal fun CommandPalette(
                 items(rows, key = { it.key.stable }) { asset ->
                     Column(Modifier.fillMaxWidth().heightIn(min = Target).clickable(role = Role.Button, onClick = { open(asset) })
                         .padding(vertical = 8.dp)) {
-                        Text(asset.symbol, style = MaterialTheme.typography.titleMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            InstrumentLogo(asset.name, asset.logos)
+                            Text(asset.symbol, style = MaterialTheme.typography.titleMedium)
+                        }
                         Text(listOfNotNull(asset.name, asset.venue).joinToString(" · "), color = p.quiet)
                     }
                     Rule()

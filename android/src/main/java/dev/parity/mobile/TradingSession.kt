@@ -135,6 +135,7 @@ internal data class TradingState(
 )
 
 internal class TradingSession(context: Context, private val api: FixtureApi?, private val scope: CoroutineScope) {
+    suspend fun logos(ids: List<UUID>): Map<UUID, LogoRefs> = api?.logos(ids).orEmpty()
     private val prefs = context.getSharedPreferences("synthetic_execution_v1", Context.MODE_PRIVATE)
     private val state = MutableStateFlow(TradingState())
     val values = state.asStateFlow()

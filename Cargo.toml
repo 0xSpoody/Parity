@@ -8,6 +8,7 @@ publish = false
 gateway-bench-allocations = []
 gateway-profile = []
 identity-hybrid-tls = ["rustls/aws_lc_rs"]
+asset-import = ["dep:blake3", "dep:image", "dep:resvg", "dep:roxmltree", "reqwest/stream", "tokio/process"]
 
 [[test]]
 name = "database"
@@ -19,6 +20,7 @@ argon2 = { version = "0.6", features = ["zeroize"] }
 arc-swap = "1.9.5"
 axum = { version = "=0.8.9", default-features = false, features = ["json", "query"] }
 bigdecimal = "0.4"
+blake3 = { version = "1.8", optional = true }
 bytes = "1"
 calamine = { version = "0.38", features = ["chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -29,11 +31,14 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 hex = "0.4"
 hyper = { version = "=1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["service", "tokio"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
 log = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 prost = "0.14.6"
 ring = "0.17"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+resvg = { version = "0.50", optional = true, default-features = false }
+roxmltree = { version = "0.21", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -41,7 +46,7 @@ sha2 = "0.10"
 subtle = "2"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio-rustls", "migrate", "bigdecimal", "uuid", "chrono", "json", "macros"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
@@ -78,3 +83,8 @@ path = "src/gateway_main.rs"
 [[bin]]
 name = "parity-history-slice"
 path = "src/history_main.rs"
+
+[[bin]]
+name = "parity-assets"
+path = "src/assets_main.rs"
+required-features = ["asset-import"]
