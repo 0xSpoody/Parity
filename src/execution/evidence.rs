@@ -207,7 +207,7 @@ async fn apply(
                 && r.status == Status::Triggered
                 && r.outcome.is_none()
                 && r.fill.is_none()
-                && b.valid_price(r.terms.instruction, price)
+                && b.valid_price(price)
                 && p.working.triggered(p.side, price),
         )?,
         None => {
@@ -317,7 +317,7 @@ async fn apply(
             !fill.id.is_nil()
                 && fill.quantity > 0
                 && fill.quantity % b.lot == 0
-                && b.valid_price(r.terms.instruction, fill.price)
+                && b.valid_price(fill.price)
                 && p.working.price_allowed(p.side, fill.price)
                 && (!stop || p.status.activated()),
         )?;

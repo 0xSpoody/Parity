@@ -16,12 +16,14 @@ pub(crate) struct Scope {
     pub crosswalk: Uuid,
     pub venue: Uuid,
     pub market_date: chrono::NaiveDate,
+    pub sync_controls: bool,
 }
 
 pub(crate) async fn scope(db: &mut PgConnection, request: &Request) -> Result<Scope> {
     sqlx::query_as(
         "SELECT d.id AS dataset, c.id AS crosswalk, s.venue_id AS venue,
-                ($8::timestamptz AT TIME ZONE cal.timezone_name)::date AS market_date
+                ($8::timestamptz AT TIME ZONE cal.timezone_name)::date AS market_date,
+                to_regclass('source.catalog_sync_policy') IS NOT NULL AS sync_controls
          FROM source.provider p JOIN source.dataset d ON d.provider_id=p.id AND d.code=$2
          JOIN reference.segment s ON s.id=$4
          JOIN reference.trading_calendar cal ON cal.id=s.calendar_id

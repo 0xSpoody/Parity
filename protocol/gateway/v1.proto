@@ -41,6 +41,8 @@ message Command {
   // Initial revision is 1. Each accepted replacement increments by one.
   uint64 revision = 2;
   repeated Selector selectors = 3;
+  // Required by hosts that can selectively withdraw a subscription.
+  bool selective_revocation = 4;
 }
 
 message Dictionary {
@@ -66,7 +68,8 @@ message Quote {
   Level bid = 2;
   Level ask = 3;
   optional sint64 volume = 4;
-  optional sint64 open_interest = 5;
+  reserved 5;
+  reserved "open_interest";
   uint32 freshness = 6;
   bool last_fresh = 7;
   bool best_fresh = 8;
@@ -77,6 +80,7 @@ message Quote {
   Stamp exchange = 13;
   Stamp provider = 14;
   Stamp received = 15;
+  Stamp last_trade_at = 16;
 }
 
 message Statistics {
@@ -85,7 +89,8 @@ message Statistics {
   optional sint64 low = 3;
   optional sint64 previous_close = 4;
   optional sint64 volume = 5;
-  optional sint64 open_interest = 6;
+  reserved 6;
+  reserved "open_interest";
   Wide change = 7;
   optional sint64 ratio_denominator = 8;
   bool fresh = 9;
@@ -116,8 +121,10 @@ message Candlestick {
   uint64 observations = 13;
   optional uint64 trades = 14;
   uint32 phase = 15;
+  // Bits 5–6: 0 unspecified, 1 provider image, 2 observed price, 3 partial provider image.
   uint32 quality = 16;
   uint64 revision = 17;
+  bytes history_revision = 18;
 }
 
 message Revision {
@@ -174,4 +181,8 @@ message Envelope {
   uint32 reason = 12;
   // Current-state recovery does not supply historical event coverage.
   bool history_complete = 13;
+  // INITIAL only. Requested selectors withheld without dictionary entries.
+  repeated Selector withheld = 14;
+  // UPDATES only. Remove these dictionary keys and cached state before applying records.
+  repeated uint32 withdrawals = 15;
 }

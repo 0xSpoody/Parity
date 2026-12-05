@@ -163,7 +163,7 @@ impl Review {
             Proof::IssuerRegistry { registry, value } => (sqlx::query_scalar::<_,Uuid>("SELECT issuer_id FROM instrument.issuer_identity WHERE registry_id=$1 AND value=$2").bind(registry).bind(value).fetch_optional(db).await?, true),
             Proof::Isin { value } => (sqlx::query_scalar("SELECT instrument_id FROM instrument.isin_identity WHERE isin=$1").bind(value).fetch_optional(db).await?, false),
             Proof::ExchangeId { namespace, listing, value, effective } => (sqlx::query_scalar("SELECT instrument_id FROM instrument.identifier_assignment WHERE namespace_id=$1 AND listing_id=$2 AND value=$3 AND effective_during @> $4::timestamptz AND upper_inf(recorded_during) AND standard NOT IN ('symbol','symbol_series','isin')").bind(namespace).bind(listing).bind(value).bind(effective).fetch_optional(db).await?, false),
-            Proof::CatalogEvidence { evidence } => (sqlx::query_scalar("SELECT id FROM instrument.instrument WHERE id=$1 AND evidence_id=$2 AND kind IN ('benchmark','currency_pair','commodity')").bind(self.target).bind(evidence).fetch_optional(db).await?, false),
+            Proof::CatalogEvidence { evidence } => (sqlx::query_scalar("SELECT id FROM instrument.instrument WHERE id=$1 AND evidence_id=$2 AND kind='benchmark'").bind(self.target).bind(evidence).fetch_optional(db).await?, false),
         };
         Ok((verified == Some(self.target)).then_some(if issuer {
             (None, verified)

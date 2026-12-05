@@ -264,8 +264,9 @@ impl<B: Broker> Engine<B> {
                     WHEN 'amend' THEN a.enabled AND g.may_amend
                     WHEN 'cancel' THEN a.cancellations_enabled AND g.may_cancel ELSE false END
                 AND (c.action='cancel' OR ((o.binding->>'session_end')::timestamptz>clock_timestamp()
-                AND (o.binding->>'catalog_version')::bigint=ops.catalog_version())))",
-        ).bind(a.tenant).bind(a.id).bind(work.generation).bind(work.fence)
+                AND (o.binding->>'catalog_version')::bigint=ops.catalog_version()
+                AND instrument.execution_mapping_current((o.binding->>'mapping')::uuid,o.listing,$5))))",
+        ).bind(a.tenant).bind(a.id).bind(work.generation).bind(work.fence).bind(self.store.route.provider.capability)
           .fetch_one(&self.store.pool).await?;
         if !eligible
             || !matches!(work.request.action, BrokerAction::Cancel { .. })
@@ -482,7 +483,6 @@ impl<B: Broker> Engine<B> {
                     listing: binding.listing,
                     currency: binding.currency,
                     quantity_scale: binding.precision.quantity_scale,
-                    signed_prices: binding.valid_price(p.working.instruction, 0),
                     action,
                     sent_at: at,
                 },

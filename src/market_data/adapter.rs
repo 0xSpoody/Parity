@@ -192,10 +192,8 @@ fn bind(
         }
         None => {
             use crate::runtime::Kind;
-            if !matches!(
-                resolved.target.instrument.kind,
-                Kind::Benchmark | Kind::Commodity | Kind::CurrencyPair
-            ) || request.market != MarketFilter::default()
+            if !matches!(resolved.target.instrument.kind, Kind::Benchmark)
+                || request.market != MarketFilter::default()
             {
                 return Err(Fault::Unsupported);
             }

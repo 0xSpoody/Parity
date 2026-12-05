@@ -13,8 +13,8 @@ use crate::{
     history::{Access, GrantUse, HistoryError, HistoryService},
     market_data::Decimal,
     portfolio::{
-        Accounting, Asset, CashKind, Event, Fact, FxMark, JournalEntry, Mark, Policy,
-        PortfolioStore, PositionKey, Scope, Valuation, ValuationBook,
+        Accounting, CashKind, Event, Fact, FxMark, JournalEntry, Mark, Policy, PortfolioStore,
+        PositionKey, Scope, Valuation, ValuationBook,
         amount::{exact, product, sub, sum},
         ledger::active_events,
         value_position,
@@ -109,7 +109,7 @@ pub struct ValuationPoint {
 pub struct AccountValuation {
     pub scope: Scope,
     pub accounting: Accounting,
-    /// Matched rows with intact local position value, P&L and notional.
+    /// Matched rows with intact local position value and P&L.
     pub positions: BTreeMap<PositionKey, (Mark, Valuation)>,
     pub conversion: BTreeMap<Uuid, FxMark>,
 }
@@ -584,9 +584,7 @@ fn snapshot(
     let mut issue = None;
     let mut currency_ids = HashSet::new();
     for (&key, position) in &state.positions {
-        if position.units == 0
-            && !(position.terms.asset == Asset::Future && position.unsettled != 0)
-        {
+        if position.units == 0 {
             continue;
         }
         currency_ids.insert(position.terms.currency);

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Instant};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::{FromRow, types::BigDecimal};
 use uuid::Uuid;
 
@@ -34,10 +34,6 @@ pub enum Kind {
     FundUnit,
     TrustUnit,
     Benchmark,
-    Future,
-    Option,
-    Commodity,
-    CurrencyPair,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,9 +43,6 @@ pub enum AssetClass {
     Fund,
     Trust,
     Benchmark,
-    Commodity,
-    Currency,
-    Derivative,
 }
 
 impl Kind {
@@ -60,24 +53,17 @@ impl Kind {
             "fund_unit" => Self::FundUnit,
             "trust_unit" => Self::TrustUnit,
             "benchmark" => Self::Benchmark,
-            "future" => Self::Future,
-            "option" => Self::Option,
-            "commodity" => Self::Commodity,
-            "currency_pair" => Self::CurrencyPair,
             _ => anyhow::bail!("unsupported canonical instrument kind"),
         })
     }
-    pub(super) fn asset_class(self) -> Option<AssetClass> {
-        Some(match self {
+    pub(super) fn asset_class(self) -> AssetClass {
+        match self {
             Self::Equity => AssetClass::Equity,
             Self::FixedIncome => AssetClass::FixedIncome,
             Self::FundUnit => AssetClass::Fund,
             Self::TrustUnit => AssetClass::Trust,
             Self::Benchmark => AssetClass::Benchmark,
-            Self::Commodity => AssetClass::Commodity,
-            Self::CurrencyPair => AssetClass::Currency,
-            Self::Future | Self::Option => return None,
-        })
+        }
     }
 }
 
@@ -107,12 +93,6 @@ impl ListingStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum OptionRight {
-    Call,
-    Put,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RuntimeInstrumentId {
     pub(super) generation: Uuid,
@@ -135,7 +115,6 @@ pub struct Instrument {
     pub scheme: Option<Arc<str>>,
     pub product: Option<Arc<str>>,
     pub category: Option<Arc<str>>,
-    pub(super) derivative: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -156,61 +135,6 @@ pub struct ListingTerms {
     pub price_scale: i16,
     pub quantity_scale: i16,
     pub settlement_convention_id: Option<Uuid>,
-}
-
-#[derive(Debug, FromRow)]
-pub struct Specification {
-    pub expiry: NaiveDate,
-    pub last_trade_at: Option<DateTime<Utc>>,
-    pub strike: Option<BigDecimal>,
-    pub exercise_style: Option<String>,
-    pub lot_size: BigDecimal,
-    pub multiplier: BigDecimal,
-    pub quantity_freeze: Option<BigDecimal>,
-    pub settlement_method: String,
-    pub settlement_currency_id: Option<Uuid>,
-}
-
-#[derive(Debug, FromRow)]
-pub struct Denomination {
-    pub currency_id: Uuid,
-    pub quotation_kind: String,
-    pub trading_unit: String,
-    pub trading_quantity: BigDecimal,
-    pub quotation_unit: String,
-    pub quotation_quantity: BigDecimal,
-    pub delivery_unit: Option<String>,
-    pub delivery_quantity: Option<BigDecimal>,
-    pub delivery_grade: Option<String>,
-    pub delivery_location: Option<String>,
-    pub quality_ref: Option<String>,
-    pub delivery_from: Option<NaiveDate>,
-    pub delivery_through: Option<NaiveDate>,
-    pub tender_from: Option<NaiveDate>,
-    pub tender_through: Option<NaiveDate>,
-    pub settlement_ref: Option<String>,
-    pub exercise_outcome: Option<String>,
-}
-
-#[derive(Debug)]
-pub struct Derivative {
-    pub right: Option<OptionRight>,
-    pub expired: bool,
-    pub specification_complete: bool,
-    pub specification: Option<Specification>,
-    pub denomination: Option<Box<Denomination>>,
-    pub(super) instrument: u32,
-    pub(super) listing: u32,
-    pub(super) underlying: u32,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct ChainFilter<'a> {
-    pub market: MarketFilter,
-    pub expiry: Option<NaiveDate>,
-    pub right: Option<OptionRight>,
-    pub kind: Option<Kind>,
-    pub strike: Option<&'a BigDecimal>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -312,8 +236,6 @@ pub struct Footprint {
     pub string_bytes: usize,
     pub lookup_index_bytes: usize,
     pub search_index_bytes: usize,
-    pub derivative_chain_bytes: usize,
-    pub derivative_record_bytes: usize,
     pub other_reference_bytes: usize,
 }
 
@@ -324,8 +246,6 @@ impl Footprint {
             + self.string_bytes
             + self.lookup_index_bytes
             + self.search_index_bytes
-            + self.derivative_chain_bytes
-            + self.derivative_record_bytes
             + self.other_reference_bytes
     }
 }

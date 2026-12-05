@@ -435,7 +435,6 @@ fn quote_statistics_fixture() -> (md::Engine, md::Subscription) {
         last: 102,
         indicative: false,
         volume: Some(12234),
-        interest: Some(0),
         stats: Some(md::SessionStats {
             open: Some(100),
             high: Some(108),
@@ -467,7 +466,6 @@ fn quote_statistics_fixture() -> (md::Engine, md::Subscription) {
     let raw = source.reader().quote(lease, Instant::now()).unwrap();
     let stat = MarketStats::from_quote(raw);
     assert_eq!(stat.change_ratio, Some((4, 98)));
-    assert_eq!(stat.interest, Some(0));
     let no_change = MarketStats {
         change: Some(0),
         ..stat

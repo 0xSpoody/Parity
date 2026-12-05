@@ -12,6 +12,7 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 mod investment_cli;
+mod sync_cli;
 #[derive(Parser)]
 #[command(
     about = "Validate or publish an offline equity reference artifact and verified issuer crosswalk"
@@ -148,10 +149,19 @@ impl Args {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    parity_db::catalog_acquisition::init_tracing();
     let mut arguments = std::env::args_os();
     let executable = arguments.next();
-    if arguments.next().is_some_and(|arg| arg == "investment") {
-        return investment_cli::run(executable.into_iter().chain(arguments)).await;
+    match arguments
+        .next()
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some("investment") => {
+            return investment_cli::run(executable.into_iter().chain(arguments)).await;
+        }
+        Some("sync") => return sync_cli::run(executable.into_iter().chain(arguments)).await,
+        _ => {}
     }
     match Args::parse().run().await {
         Ok((payload, rejected)) => {

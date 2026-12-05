@@ -307,7 +307,7 @@ pub(super) async fn verify(
     let protected = RetentionHold {
         id: Uuid::new_v4(),
         series: original.series,
-        kind: ObservationKind::OpenInterest,
+        kind: ObservationKind::CumulativeVolume,
         from: original.from,
         until: cutoff,
     };
@@ -1113,9 +1113,6 @@ async fn analytical(db: &mut PgConnection, epoch: &Epoch, output: &Path) -> Resu
            FROM history_slice.observation WHERE effective >= $1 AND effective < $2 AND kind='trade' GROUP BY stream"),
         ("raw_activity_ranking", "SELECT f.stream,count(*) n,sum(f.quantity) total FROM history_slice.observation f
            WHERE f.effective >= $1 AND f.effective < $2 AND f.kind='trade' GROUP BY f.stream ORDER BY total DESC,f.stream"),
-        ("open_interest", "SELECT f.stream,min((d.body->'payload'->>'value')::bigint),max((d.body->'payload'->>'value')::bigint)
-           FROM history_slice.observation f JOIN history_slice.observation_identity d USING(stream,identity,effective)
-           WHERE f.effective >= $1 AND f.effective < $2 AND f.kind='open_interest' GROUP BY f.stream"),
         ("raw_time_buckets", "SELECT time_bucket(INTERVAL '1 second',effective),stream,sum(quantity)
            FROM history_slice.observation WHERE effective >= $1 AND effective < $2 AND kind='trade'
            GROUP BY 1,2 ORDER BY 1,2"),

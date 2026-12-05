@@ -1,10 +1,17 @@
 pub mod analytics;
 pub mod assets;
+pub mod bse_audit;
 pub mod catalog;
+pub mod catalog_acquisition;
+pub mod catalog_actions;
+pub mod catalog_crosswalk;
+pub mod catalog_identity_review;
+pub mod catalog_ipo;
+pub mod catalog_report;
+pub mod catalog_sync;
 pub mod execution;
 pub mod gateway;
 pub mod history;
-pub mod identity;
 pub mod input;
 pub mod investment;
 pub mod market_data;
@@ -12,6 +19,8 @@ pub mod nse_audit;
 pub mod portfolio;
 pub mod reference;
 pub mod runtime;
+pub mod tejhq;
+pub mod upstox_catalog;
 
 mod database;
 mod reconcile;

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{Days, TimeZone, Utc};
+use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use sqlx::types::BigDecimal;
 use uuid::Uuid;
@@ -89,7 +89,8 @@ fn projection(count: usize) -> Projection {
             scope_kind: "segment".into(),
             target_kind: "listing".into(),
             standard: "symbol_series".into(),
-            code: "symbol".into(),
+            reviewed_purpose: None,
+            reviewed_capability: None,
         },
         NamespaceRow {
             id: TOKEN,
@@ -97,7 +98,8 @@ fn projection(count: usize) -> Projection {
             scope_kind: "segment".into(),
             target_kind: "listing".into(),
             standard: "generic".into(),
-            code: "fixture-token".into(),
+            reviewed_purpose: None,
+            reviewed_capability: None,
         },
         NamespaceRow {
             id: ISIN,
@@ -105,7 +107,8 @@ fn projection(count: usize) -> Projection {
             scope_kind: "global".into(),
             target_kind: "security".into(),
             standard: "isin".into(),
-            code: "isin".into(),
+            reviewed_purpose: None,
+            reviewed_capability: None,
         },
     ]);
     data.capabilities.push(CapabilityRow {
@@ -116,22 +119,21 @@ fn projection(count: usize) -> Projection {
         let instrument = uid(i as u128);
         let l = uid(1_100_000_000 + i as u128);
         let kind = match i {
-            1 => "commodity",
+            1 => "equity",
             2 => "benchmark",
-            3 => "currency_pair",
+            3 => "trust_unit",
             _ => match i % 20 {
                 0..=7 => "equity",
                 8..=10 => "fixed_income",
                 11..=13 => "fund_unit",
                 14 => "benchmark",
-                15 => "future",
-                _ => "option",
+                _ => "trust_unit",
             },
         };
         let name = match i {
-            1 => "Copper".into(),
+            1 => "Copper Industries".into(),
             2 => "Synthetic Liquidity Benchmark".into(),
-            3 => "Synthetic Currency Pair".into(),
+            3 => "Synthetic Property Trust".into(),
             _ => format!("Synthetic {kind} {i:06}"),
         };
         data.instruments.push(InstrumentRow {
@@ -141,13 +143,10 @@ fn projection(count: usize) -> Projection {
             issuer: matches!(kind, "equity" | "fixed_income" | "fund_unit")
                 .then(|| format!("Example Industries {}", i % 113)),
             scheme: (kind == "fund_unit").then(|| format!("Example Scheme {}", i % 311)),
-            product: matches!(kind, "future" | "option").then(|| "fixture-copper".into()),
+            product: (kind == "fixed_income").then(|| "fixture-corporate-bond".into()),
             category: (kind == "fund_unit").then(|| "growth".into()),
         });
-        if matches!(
-            kind,
-            "benchmark" | "currency_pair" | "commodity" | "fund_unit"
-        ) {
+        if matches!(kind, "benchmark" | "fund_unit") {
             continue;
         }
         data.listings.push(listing(instrument, l));
@@ -168,36 +167,109 @@ fn projection(count: usize) -> Projection {
             lower: None,
             upper: None,
         });
-        if matches!(kind, "future" | "option") {
-            let expiry =
-                clock(1).effective_at.date_naive() + Days::new(30 * (1 + (i / 20) % 24) as u64);
-            let option = kind == "option";
-            data.contracts.push(ContractRow {
-                instrument,
-                listing: l,
-                underlying: uid(1 + (i % 3) as u128),
-                right: option.then(|| if i % 2 == 0 { "call" } else { "put" }.into()),
-                expiry: Some(expiry),
-                last_trade_at: Some(expiry.and_hms_opt(10, 0, 0).unwrap().and_utc()),
-                strike: option.then(|| BigDecimal::from((i % 10000) as i64)),
-                exercise_style: option.then(|| "european".into()),
-                lot_size: Some(BigDecimal::from(10)),
-                multiplier: Some(BigDecimal::from(1)),
-                quantity_freeze: Some(BigDecimal::from(10000)),
-                settlement_method: Some("cash".into()),
-                settlement_currency: Some(CURRENCY),
-                expired: false,
-                expires_at: None,
-                requires_denomination: false,
-            });
-        }
     }
     data
 }
 
+#[test]
+fn broker_and_market_data_keys_use_independent_routes_and_venue_lines() {
+    let mut data = projection(1);
+    let instrument = data.instruments[0].id;
+    let first_listing = data.listings[0].id;
+    let second_listing = uid(70_002);
+    let second_venue = uid(70_003);
+    let second_segment = uid(70_004);
+    let broker = ProviderRoute {
+        provider: uid(70_005),
+        namespace: uid(70_006),
+        capability: uid(70_007),
+        purpose: ProviderPurpose::Execution,
+    };
+    data.listings.push(ListingRow {
+        venue: second_venue,
+        segment: second_segment,
+        ..listing(instrument, second_listing)
+    });
+    data.namespaces.push(NamespaceRow {
+        id: broker.namespace,
+        provider: broker.provider,
+        scope_kind: "segment".into(),
+        target_kind: "listing".into(),
+        standard: "generic".into(),
+        reviewed_purpose: None,
+        reviewed_capability: None,
+    });
+    data.capabilities.push(CapabilityRow {
+        id: broker.capability,
+        provider_id: broker.provider,
+    });
+    let token = "synthetic-shared-key";
+    data.aliases.extend([
+        alias(instrument, first_listing, TOKEN, token.into(), None),
+        AliasRow {
+            venue: Some(second_venue),
+            segment: Some(second_segment),
+            ..alias(instrument, second_listing, TOKEN, token.into(), None)
+        },
+        alias(
+            instrument,
+            first_listing,
+            broker.namespace,
+            token.into(),
+            None,
+        ),
+    ]);
+    data.availability.extend([
+        AvailabilityRow {
+            capability: CAPABILITY,
+            instrument,
+            listing: Some(second_listing),
+            status: "available".into(),
+            lower: None,
+            upper: None,
+        },
+        AvailabilityRow {
+            capability: broker.capability,
+            instrument,
+            listing: Some(first_listing),
+            status: "available".into(),
+            lower: None,
+            upper: None,
+        },
+    ]);
+    let catalog = Catalog::build(clock(1), data, &[ROUTE, broker], Limits::default()).unwrap();
+    for (route, scope, expected) in [
+        (ROUTE, Scope::Segment(SEGMENT), first_listing),
+        (ROUTE, Scope::Segment(second_segment), second_listing),
+        (broker, Scope::Segment(SEGMENT), first_listing),
+    ] {
+        assert!(
+            matches!(catalog.provider_identifier(route, scope, token, None),
+            Resolution::Found(target) if target.target.instrument.id == instrument
+                && target.target.listing.unwrap().id == expected)
+        );
+    }
+    assert!(matches!(
+        catalog.provider_identifier(broker, Scope::Segment(second_segment), token, None),
+        Resolution::NotFound
+    ));
+    assert!(matches!(
+        catalog.provider_identifier(
+            ProviderRoute {
+                purpose: ProviderPurpose::Execution,
+                ..ROUTE
+            },
+            Scope::Segment(SEGMENT),
+            token,
+            None
+        ),
+        Resolution::Unsupported
+    ));
+}
+
 pub(crate) fn kite_fixture(store: &CatalogStore, publication: i64, reassigned: bool) {
     let mut data = projection(24);
-    for (value, instrument) in [(257, 4), (514, 5), (771, 6), (1031, 7)] {
+    for (value, instrument) in [(257, 4), (513, 5), (772, 6), (1025, 7)] {
         let target = if reassigned && value == 257 {
             8
         } else {
@@ -215,11 +287,7 @@ pub(crate) fn kite_fixture(store: &CatalogStore, publication: i64, reassigned: b
             .iter_mut()
             .find(|l| l.instrument == uid(target))
             .unwrap();
-        let (scale, tick) = if value == 771 {
-            (7, "0.0025")
-        } else {
-            (2, "0.05")
-        };
+        let (scale, tick) = (2, "0.05");
         terms.price_scale = Some(scale);
         terms.tick = Some(tick.parse().unwrap());
     }
@@ -229,7 +297,8 @@ pub(crate) fn kite_fixture(store: &CatalogStore, publication: i64, reassigned: b
         scope_kind: "global".into(),
         target_kind: "instrument".into(),
         standard: "generic".into(),
-        code: "synthetic-index-token".into(),
+        reviewed_purpose: None,
+        reviewed_capability: None,
     });
     data.aliases.push(AliasRow {
         namespace: uid(1_000_000_009),
@@ -322,10 +391,23 @@ fn exact_id_scope_pages_and_resolution_stay_separate_from_discovery() {
             instrument: uid(12),
         },
     ]);
-    let expired = data.contracts[0].instrument;
-    data.contracts[0].expired = true;
-    data.contracts[1].requires_denomination = true;
-    let incomplete = data.contracts[1].listing;
+    let expired = uid(15);
+    let incomplete = uid(1_100_000_016);
+    data.listings
+        .iter_mut()
+        .find(|row| row.instrument == expired)
+        .unwrap()
+        .status = Some("expired".into());
+    let row = data
+        .listings
+        .iter_mut()
+        .find(|row| row.id == incomplete)
+        .unwrap();
+    row.currency = None;
+    row.tick = None;
+    row.step = None;
+    row.price_scale = None;
+    row.quantity_scale = None;
     data.classifications.push(ClassificationRow {
         instrument: uid(4),
         scheme: uid(999),
@@ -630,7 +712,6 @@ fn runtime_workload() {
     let projected_ms = generated.elapsed().as_secs_f64() * 1000.0;
     let listings = input.listings.len();
     let aliases = input.aliases.len();
-    let derivatives = input.contracts.len();
     let setup = Instant::now();
     let store = CatalogStore::new(Limits::default(), vec![ROUTE]);
     store
@@ -677,30 +758,11 @@ fn runtime_workload() {
             1 => "synthetic equity 0001",
             2 => "SYM0000",
             3 => "coper",
-            _ => "fixture-copper",
+            _ => "fixture-corporate-bond",
         };
         let page = pinned.search(request(query, 20)).unwrap();
         black_box(page.hits.first().map(|hit| hit.instrument.id));
         page.hits.len()
-    });
-    let expiry = pinned
-        .expiries(uid(1), ChainFilter::default(), 1)
-        .next()
-        .unwrap();
-    let filtered = ChainFilter {
-        expiry: Some(expiry),
-        right: Some(OptionRight::Call),
-        ..ChainFilter::default()
-    };
-    let chain_rows = pinned.chain(uid(1), filtered, 64).count();
-    assert!(chain_rows > 0);
-    let chain = measure(3000, |_| {
-        pinned
-            .chain(uid(1), filtered, 64)
-            .inspect(|pair| {
-                black_box(pair.0.id);
-            })
-            .count()
     });
     let start_barrier = Barrier::new(5);
     let switched = AtomicBool::new(false);
@@ -766,11 +828,11 @@ fn runtime_workload() {
     assert_eq!(store.current().unwrap().version().publication, 2);
     println!(
         "RUNTIME_BENCH {}",
-        json!({"instruments":n,"listings":listings,"identifiers":aliases,"derivatives":derivatives,
+        json!({"instruments":n,"listings":listings,"identifiers":aliases,
         "generate_ms":projected_ms,"build_ms":build_ms,"replacement_ms":replacement_ms,"swap_ns":swap_ns,
         "footprint":pinned.footprint(),"old_bytes":old_generation_bytes,"new_bytes":new_generation_bytes,
         "canonical_us":point,"dense_us":dense,"symbol_us":symbol,"provider_us":provider,
-        "search_us":search,"chain_us":chain,"chain_rows":chain_rows,"concurrent_us":concurrent,"concurrent_observations":observations})
+        "search_us":search,"concurrent_us":concurrent,"concurrent_observations":observations})
     );
 }
 
@@ -788,8 +850,8 @@ fn market_binding_rejects_ambiguous_and_expired_provider_keys() {
         "SYM000004".into(),
         Some("BE"),
     ));
-    let expired = &mut data.contracts[0];
-    expired.expired = true;
+    let expired = &mut data.listings[0];
+    expired.status = Some("expired".into());
     let token = data
         .aliases
         .iter()

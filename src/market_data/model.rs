@@ -125,7 +125,7 @@ impl Precision {
         self.check_quantity(x.at(self.quantity_scale)?)
     }
     pub(crate) fn check_price(self, x: i64) -> Result<i64> {
-        // Signed prices are possible for some listed products.
+        // Reference benchmark values and market prices share the same tick representation.
         if self.tick <= 0 || x % self.tick != 0 {
             Err(Fault::InvalidNumber)
         } else {
@@ -211,8 +211,6 @@ pub struct QuoteDetails {
     pub average: Option<Decimal>,
     pub total_bid_size: Option<i64>,
     pub total_ask_size: Option<i64>,
-    pub interest_high: Option<i64>,
-    pub interest_low: Option<i64>,
     pub last_trade_time: Option<DateTime<Utc>>,
 }
 
@@ -242,7 +240,6 @@ pub struct QuoteImage<'a> {
     /// Indicative prices use the binding scale independently of the executable tick.
     pub indicative: bool,
     pub volume: Option<i64>,
-    pub interest: Option<i64>,
     pub stats: Option<SessionStats>,
     pub details: Option<QuoteDetails>,
     pub depth: Option<(&'a [Level], &'a [Level])>,
@@ -296,7 +293,6 @@ pub enum Observation<'a> {
         bid: Option<Level>,
         ask: Option<Level>,
         volume: Option<i64>,
-        interest: Option<i64>,
     },
     DepthSnapshot {
         kind: DepthKind,
@@ -305,7 +301,6 @@ pub enum Observation<'a> {
     },
     DepthUpdate(&'a [Change]),
     CumulativeVolume(i64),
-    OpenInterest(i64),
     SessionStats(SessionStats),
     InstrumentStatus(TradingStatus),
     /// Trading date is sourced. Session number distinguishes sessions on a date.
@@ -368,7 +363,6 @@ pub struct Quote {
     pub ask: Option<Level>,
     pub best_fresh: bool,
     pub volume: Option<i64>,
-    pub open_interest: Option<i64>,
     pub statistics: SessionStats,
     pub status: Option<TradingStatus>,
     pub times: Option<Times>,
@@ -377,10 +371,42 @@ pub struct Quote {
     pub book_synchronized: bool,
 }
 
+/// A provider-published candle image. Images replace an earlier image for the
+/// same interval. The quantity is attributable to that interval alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarImage {
+    pub period: BarPeriod,
+    pub start: DateTime<Utc>,
+    pub trading_date: NaiveDate,
+    pub prices: crate::analytics::Ohlc,
+    pub volume: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BarPeriod {
+    Minute,
+    ThirtyMinutes,
+    Day,
+}
+
 /// A callback borrows the observation for the duration of application.
 /// Implementations should enqueue to a bounded sink and return false on loss.
 pub trait Consumer {
     fn consume(&mut self, binding: Binding, event: &Event<'_>, applied: Instant) -> bool;
+
+    fn bar_image(&mut self, _: Binding, _: BarImage, _: Times) -> bool {
+        true
+    }
+
+    fn recover_bar_image(&mut self, _: Binding, _: BarImage, _: Times) {}
+
+    fn advance_candles(&mut self, _: DateTime<Utc>, _: Instant) {}
+
+    fn needs_bar_images(&self, _: Binding) -> bool {
+        false
+    }
+
+    fn upstream_gap(&mut self) {}
 }
 
 pub struct NoConsumer;

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     market_data::{Decimal, Precision},
-    runtime::{AssetClass, CatalogStore, Kind, ProviderPurpose, ProviderRoute, Resolution, Scope},
+    runtime::{CatalogStore, Kind, ProviderPurpose, ProviderRoute, Resolution, Scope},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -73,7 +73,6 @@ pub enum Product {
     Delivery,
     Intraday,
     Financing,
-    Carry,
 }
 
 impl Product {
@@ -83,7 +82,6 @@ impl Product {
             Self::Delivery => "delivery",
             Self::Intraday => "intraday",
             Self::Financing => "financing",
-            Self::Carry => "carry",
         }
     }
 }
@@ -159,32 +157,6 @@ impl OrderRequest {
 pub enum ExecutionAsset {
     Equity,
     Etf,
-    Future,
-    Option,
-    CommodityFuture,
-    CommodityOption,
-    CurrencyFuture,
-    CurrencyOption,
-}
-
-impl ExecutionAsset {
-    fn from_catalog(kind: Kind, underlying: Option<AssetClass>) -> Option<Self> {
-        Some(match (kind, underlying) {
-            (Kind::Equity, _) => Self::Equity,
-            (Kind::FundUnit, _) => Self::Etf,
-            (Kind::Future, Some(AssetClass::Commodity)) => Self::CommodityFuture,
-            (Kind::Future, Some(AssetClass::Currency)) => Self::CurrencyFuture,
-            (Kind::Option, Some(AssetClass::Commodity)) => Self::CommodityOption,
-            (Kind::Option, Some(AssetClass::Currency)) => Self::CurrencyOption,
-            (Kind::Future, _) => Self::Future,
-            (Kind::Option, _) => Self::Option,
-            _ => return None,
-        })
-    }
-
-    pub(crate) fn cash(self) -> bool {
-        matches!(self, Self::Equity | Self::Etf)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -469,8 +441,6 @@ pub(crate) struct Binding {
     pub listing_terms: Uuid,
     pub mapping: Uuid,
     pub availability: Uuid,
-    pub specification: Option<Uuid>,
-    pub denomination: Option<Uuid>,
     pub session: Uuid,
     pub date: NaiveDate,
     pub session_end: DateTime<Utc>,
@@ -497,11 +467,8 @@ impl Binding {
         *self == refreshed
     }
 
-    pub(crate) fn valid_price(&self, instruction: Instruction, price: i64) -> bool {
-        price % self.precision.tick == 0
-            && (price > 0
-                || instruction.product != Product::Legacy
-                    && self.asset == Some(ExecutionAsset::CommodityFuture))
+    pub(crate) fn valid_price(&self, price: i64) -> bool {
+        price > 0 && price % self.precision.tick == 0
     }
 
     pub(crate) fn valid_terms(&self, terms: Terms) -> bool {
@@ -518,7 +485,7 @@ impl Binding {
             && [terms.limit, terms.trigger]
                 .into_iter()
                 .flatten()
-                .all(|p| self.valid_price(terms.instruction, p))
+                .all(|p| self.valid_price(p))
     }
 
     pub fn check(
@@ -605,9 +572,11 @@ impl Route {
         if target.kind == Kind::FundUnit && target.product.as_deref() != Some("etf") {
             return Err(Denial::Specification);
         }
-        let underlying = catalog.underlying(instrument).map(|u| u.asset_class);
-        let asset =
-            ExecutionAsset::from_catalog(target.kind, underlying).ok_or(Denial::Specification)?;
+        let asset = match target.kind {
+            Kind::Equity => ExecutionAsset::Equity,
+            Kind::FundUnit => ExecutionAsset::Etf,
+            _ => return Err(Denial::Specification),
+        };
         let readiness = catalog.readiness(listing.id).ok_or(Denial::Specification)?;
         if readiness.expired || !readiness.specification_complete {
             return Err(Denial::Specification);
@@ -638,31 +607,6 @@ impl Route {
             decimal(&terms.quantity_step)?,
         )
         .map_err(|_| Denial::Specification)?;
-        let (lot, maximum, multiplier) = if let Some(derivative) = catalog.contract(instrument) {
-            let spec = derivative
-                .specification
-                .as_ref()
-                .ok_or(Denial::Specification)?;
-            let quantity = |value| {
-                precision
-                    .quantity(decimal(value)?)
-                    .map_err(|_| Denial::Specification)
-            };
-            (
-                quantity(&spec.lot_size)?,
-                spec.quantity_freeze
-                    .as_ref()
-                    .map(quantity)
-                    .transpose()?
-                    .unwrap_or(i64::MAX),
-                decimal(&spec.multiplier)?,
-            )
-        } else {
-            (precision.step, i64::MAX, Decimal::new(1, 0))
-        };
-        if lot <= 0 || maximum < lot {
-            return Err(Denial::Specification);
-        }
         Ok(CatalogTerms {
             alias: mapping.value.to_owned(),
             publication: catalog.version().publication,
@@ -670,14 +614,11 @@ impl Route {
             segment: listing.segment_id,
             venue: listing.venue_id,
             precision,
-            lot,
-            maximum,
-            multiplier,
+            lot: precision.step,
+            maximum: i64::MAX,
+            multiplier: Decimal::new(1, 0),
             asset,
-            settlement_currency: catalog
-                .contract(instrument)
-                .and_then(|d| d.specification.as_ref())
-                .and_then(|s| s.settlement_currency_id),
+            settlement_currency: None,
             settlement_convention: terms.settlement_convention_id,
         })
     }

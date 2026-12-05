@@ -72,7 +72,7 @@ pub(super) async fn verify(
             },
         )?;
         let grant = g::Grant::isolated(keys, Duration::from_secs(30))?;
-        let key = Uuid::new_v4().simple().to_string();
+
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let tmp = tempfile::tempdir()?;
         let roots = vec![certificate.cert.der().clone()];
@@ -84,7 +84,7 @@ pub(super) async fn verify(
         )?;
         let local = g::transport::Server {
             hub: hub.clone(),
-            identity: Arc::new(g::transport::Identity::new(&key, grant)?),
+            grant,
             tls,
             limits: g::transport::SocketLimits::default(),
             metrics: Arc::new(g::transport::SocketMetrics::instrumented()),
@@ -99,14 +99,9 @@ pub(super) async fn verify(
         let mut clients = JoinSet::new();
         let dispatches = Arc::new(Mutex::new(vec![None; EVENTS as usize]));
         for client in 0..CLIENTS {
-            let mut dial = g::transport::Dial::connect(
-                addr,
-                "localhost",
-                &key,
-                tls.clone(),
-                Duration::from_secs(3),
-            )
-            .await?;
+            let mut dial =
+                g::transport::Dial::connect(addr, "localhost", tls.clone(), Duration::from_secs(3))
+                    .await?;
             let mut reference = g::client::Reference::default();
             g::client::subscribe(&mut dial, &mut reference, keys, Duration::from_secs(3)).await?;
             let dispatches = Arc::clone(&dispatches);

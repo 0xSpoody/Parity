@@ -60,6 +60,8 @@ pub struct Command {
     pub revision: u64,
     #[prost(message, repeated, tag = "3")]
     pub selectors: Vec<Selector>,
+    #[prost(bool, tag = "4")]
+    pub selective_revocation: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -104,8 +106,6 @@ pub struct Quote {
     pub ask: Option<Level>,
     #[prost(sint64, optional, tag = "4")]
     pub volume: Option<i64>,
-    #[prost(sint64, optional, tag = "5")]
-    pub open_interest: Option<i64>,
     #[prost(uint32, tag = "6")]
     pub freshness: u32,
     #[prost(bool, tag = "7")]
@@ -126,6 +126,8 @@ pub struct Quote {
     pub provider: Option<Stamp>,
     #[prost(message, optional, tag = "15")]
     pub received: Option<Stamp>,
+    #[prost(message, optional, tag = "16")]
+    pub last_trade_at: Option<Stamp>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -140,8 +142,6 @@ pub struct Statistics {
     pub previous_close: Option<i64>,
     #[prost(sint64, optional, tag = "5")]
     pub volume: Option<i64>,
-    #[prost(sint64, optional, tag = "6")]
-    pub open_interest: Option<i64>,
     #[prost(message, optional, tag = "7")]
     pub change: Option<Wide>,
     #[prost(sint64, optional, tag = "8")]
@@ -166,6 +166,8 @@ pub struct Book {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Candlestick {
+    #[prost(bytes = "bytes", tag = "18")]
+    pub history_revision: Bytes,
     #[prost(message, optional, tag = "1")]
     pub start: Option<Stamp>,
     #[prost(message, optional, tag = "2")]
@@ -300,4 +302,8 @@ pub struct Envelope {
     pub reason: u32,
     #[prost(bool, tag = "13")]
     pub history_complete: bool,
+    #[prost(message, repeated, tag = "14")]
+    pub withheld: Vec<Selector>,
+    #[prost(uint32, repeated, tag = "15")]
+    pub withdrawals: Vec<u32>,
 }

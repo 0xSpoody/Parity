@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use chrono::{DateTime, Days, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, Days, Months, TimeDelta, Utc};
 use parity_db::{analytics as a, gateway as g, history as h, market_data as m};
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
@@ -169,22 +169,12 @@ pub(super) async fn read(
     Path(id): Path<Uuid>,
     Query(req): Query<Request>,
 ) -> Response {
-    let super::RequestScope {
-        id: request_id,
-        scope,
-    } = match state.request(&headers).await {
-        Ok(call) => call,
+    let request_id = match super::request_id(&headers) {
+        Ok(id) => id,
         Err(error) => return *error,
     };
     let answer = |status, data| super::answer(status, request_id, data);
     let error = |status, kind| answer(status, serde_json::json!({"error":kind}));
-    if !state
-        .market(scope)
-        .await
-        .is_ok_and(|listings| listings.is_none_or(|ids| ids.binary_search(&req.listing).is_ok()))
-    {
-        return error(StatusCode::FORBIDDEN, "history_denied");
-    }
     if !state.current() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "stale_catalog");
     }
@@ -208,27 +198,21 @@ pub(super) async fn read(
         return error(StatusCode::BAD_REQUEST, "invalid_timeframe");
     }
     let epoch = &stream.epoch;
-    let account_access;
-    let access = if let Some(scope) = scope {
-        let Ok(scoped) = h::Access::new(
-            scope.account.id,
-            "mobile-charts".into(),
-            vec![epoch.series].into(),
-            vec![QueryDerived, Display].into(),
-        ) else {
-            return error(StatusCode::FORBIDDEN, "history_denied");
-        };
-        account_access = scoped;
-        &account_access
+    let access = &api.access;
+    let window = TimeDelta::days(31);
+    let recent_from = epoch.from.max(epoch.until - window);
+    let (from, until) = if frame == a::Timeframe::Monthly {
+        // Start at the complete archived month. Every history read stays within its window cap.
+        (epoch.from, epoch.until.min(epoch.from + window))
     } else {
-        &*api.access
+        (recent_from, epoch.until)
     };
     let request = h::ReadRequest {
         version: 1,
         series: epoch.series,
         shape: h::Shape::Editions(frame),
-        from: epoch.from,
-        until: epoch.until,
+        from,
+        until,
         limit: req.limit.unwrap_or(120).clamp(1, 160),
     };
     let reader = match api.reader.try_read() {
@@ -244,6 +228,8 @@ pub(super) async fn read(
                     access,
                     h::ReadRequest {
                         shape: h::Shape::QualityGaps,
+                        from: recent_from,
+                        until: epoch.until,
                         limit: 24,
                         ..request
                     },
@@ -262,20 +248,6 @@ pub(super) async fn read(
     .await;
     match result {
         Ok((page, gaps)) => {
-            if let Some(scope) = scope {
-                let current = state
-                    .request(&headers)
-                    .await
-                    .ok()
-                    .and_then(|call| call.scope);
-                if current != Some(scope)
-                    || !state.market(Some(scope)).await.is_ok_and(|listings| {
-                        listings.is_some_and(|ids| ids.binary_search(&req.listing).is_ok())
-                    })
-                {
-                    return error(StatusCode::FORBIDDEN, "history_denied");
-                }
-            }
             let rows: Vec<_> = page
                 .items
                 .into_iter()
@@ -370,10 +342,12 @@ pub(super) async fn prepare(
     let today = now.date_naive();
     let first = today - Days::new(28);
     let last = today + Days::new(1);
+    // Include a complete prior month even when the rolling window starts mid-month.
+    let calendar_first = (today.with_day(1).unwrap() - Months::new(1)).min(first - Days::new(1));
     let midnight = |day: chrono::NaiveDate| day.and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let sessions: Vec<_> = (0..30)
+    let sessions: Vec<_> = (0..=u64::try_from((last - calendar_first).num_days())?)
         .map(|i| {
-            let date = first + Days::new(i);
+            let date = calendar_first + Days::new(i);
             a::Session {
                 id: i as u32 + 1,
                 volume_session: i as u32 + 1,
@@ -388,7 +362,7 @@ pub(super) async fn prepare(
         Uuid::from_u128(0x70617269747963616c),
         1,
         "Etc/UTC",
-        first,
+        calendar_first,
         last,
         &sessions,
     )?);
@@ -428,7 +402,7 @@ pub(super) async fn prepare(
             series: config.identity(),
             catalog_generation: binding.catalog_generation,
             catalog_version: binding.catalog_version,
-            from: midnight(first),
+            from: midnight(calendar_first),
             until: midnight(last + Days::new(1)),
             backfill: None,
         };
@@ -463,10 +437,12 @@ pub(super) async fn prepare(
     }
     let minute = DateTime::from_timestamp((now.timestamp() / 60 - 1) * 60, 0).unwrap();
     let recent = minute - TimeDelta::minutes(WINDOW as i64);
-    let mut seeds: Vec<_> = (1..28)
-        .map(|i| midnight(first + Days::new(i)) + TimeDelta::hours(4))
-        .filter(|at| *at < recent)
-        .collect();
+    let mut seeds = vec![midnight(calendar_first) + TimeDelta::hours(4)];
+    seeds.extend(
+        (1..28)
+            .map(|i| midnight(first + Days::new(i)) + TimeDelta::hours(4))
+            .filter(|at| *at < recent),
+    );
     seeds.extend((0..WINDOW).map(|i| recent + TimeDelta::minutes(i as i64)));
     let mut batches = vec![Vec::new(); streams.len()];
     let mut positions = vec![0; streams.len()];

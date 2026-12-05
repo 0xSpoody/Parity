@@ -121,15 +121,22 @@ impl ExecutionStore {
             listing_terms: Uuid,
             mapping: Uuid,
             availability: Uuid,
-            specification: Option<Uuid>,
-            denomination: Option<Uuid>,
             session: Uuid,
             date: NaiveDate,
             session_end: DateTime<Utc>,
+            eligible: bool,
         }
         let evidence: Vec<Evidence> = sqlx::query_as(
-            "SELECT t.id listing_terms, m.id mapping, a.id availability, sp.id specification,
-                    dn.id denomination, s.id session,d.trading_date date,upper(s.session_during) session_end
+            "SELECT t.id listing_terms, m.id mapping, a.id availability,
+                    s.id session,d.trading_date date,upper(s.session_during) session_end,
+                    (NOT instrument.identity_quarantined(l.instrument_id) AND NOT instrument.listing_identity_superseded(l.id)
+                    AND NOT instrument.security_identity_superseded(l.instrument_id)
+                    AND instrument.execution_mapping_current(m.id,l.id,$6)
+                    AND (EXISTS (SELECT FROM instrument.equity_detail eq WHERE eq.instrument_id=l.instrument_id
+                         AND eq.paid_status='fully_paid')
+                    OR EXISTS (SELECT FROM instrument.issued_security u JOIN instrument.scheme_profile p
+                        ON p.scheme_id=u.scheme_id WHERE u.instrument_id=l.instrument_id AND p.vehicle='etf'
+                        AND upper_inf(p.recorded_during) AND p.effective_during @> transaction_timestamp()))) eligible
              FROM instrument.listing l
              JOIN reference.segment g ON g.id=l.segment_id
              JOIN reference.trading_day d ON d.calendar_id=g.calendar_id AND upper_inf(d.recorded_during)
@@ -143,11 +150,8 @@ impl ExecutionStore {
              JOIN instrument.provider_availability a ON a.listing_id=l.id AND a.capability_id=$6
                 AND a.status='available' AND upper_inf(a.recorded_during)
                 AND a.effective_during @> transaction_timestamp()
-             LEFT JOIN instrument.contract_specification sp ON sp.contract_id=l.instrument_id
-                AND upper_inf(sp.recorded_during) AND sp.effective_during @> transaction_timestamp()
-             LEFT JOIN instrument.listed_derivative_terms dn ON dn.contract_id=l.instrument_id
-                AND upper_inf(dn.recorded_during) AND dn.effective_during @> transaction_timestamp()
-             WHERE l.id=$1 AND l.instrument_id=$2 AND ops.catalog_version()=$7 LIMIT 2",
+             WHERE l.id=$1 AND l.instrument_id=$2
+               AND ops.catalog_version()=$7 LIMIT 2",
         ).bind(listing).bind(instrument).bind(self.route.provider.namespace).bind(scope)
           .bind(&terms.alias).bind(self.route.provider.capability).bind(terms.publication)
           .fetch_all(&mut *conn).await?;
@@ -160,6 +164,7 @@ impl ExecutionStore {
             }
             return Err(Denial::OutsideSession.into());
         };
+        ensure!(e.eligible, Denial::Specification);
         Ok(Binding {
             instrument,
             listing,
@@ -171,8 +176,6 @@ impl ExecutionStore {
             listing_terms: e.listing_terms,
             mapping: e.mapping,
             availability: e.availability,
-            specification: e.specification,
-            denomination: e.denomination,
             session: e.session,
             date: e.date,
             session_end: e.session_end,

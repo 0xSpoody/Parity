@@ -20,8 +20,6 @@ use serde_json::json;
 use sqlx::{Connection, PgConnection, postgres::PgConnectOptions, types::Json};
 use uuid::Uuid;
 
-#[path = "history_core/chain.rs"]
-mod chain;
 #[path = "history_core/lifecycle.rs"]
 mod lifecycle;
 #[path = "history_core/rebuild.rs"]
@@ -173,7 +171,6 @@ async fn isolated_history_core() -> Result<()> {
     service.ready().await?;
     rebuild::verify(&service, &cfg, &mut store).await?;
     same_feed::verify(&service, &cfg, Path::new(&evidence_path)).await?;
-    chain::verify(&service, &cfg, Path::new(&evidence_path)).await?;
     let start = DateTime::parse_from_rfc3339("2025-04-02T09:00:00Z")?.to_utc();
     let end = start + TimeDelta::seconds(32);
     let n = 3_000;
@@ -400,10 +397,6 @@ async fn isolated_history_core() -> Result<()> {
             Payload::CumulativeVolume { value: 7 },
         ),
         (
-            ObservationKind::OpenInterest,
-            Payload::OpenInterest { value: 0 },
-        ),
-        (
             ObservationKind::LastPrice,
             Payload::LastPrice { price: 100 },
         ),
@@ -417,7 +410,6 @@ async fn isolated_history_core() -> Result<()> {
                 }),
                 ask: None,
                 volume: None,
-                interest: Some(0),
             },
         ),
         (
@@ -443,7 +435,6 @@ async fn isolated_history_core() -> Result<()> {
         Payload::QuoteImage {
             last: 100,
             volume: Some(6),
-            interest: None,
             ..
         }
     ));

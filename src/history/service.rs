@@ -88,7 +88,7 @@ pub enum GrantUse {
 }
 
 impl GrantUse {
-    fn code(self) -> &'static str {
+    pub(super) fn code(self) -> &'static str {
         match self {
             Self::Receive => "receive",
             Self::Process => "process",

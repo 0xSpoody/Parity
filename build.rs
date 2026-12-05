@@ -4,8 +4,9 @@ fn main() {
         "asset-migrations",
         "execution-migrations",
         "history-migrations",
-        "identity-migrations",
+        "eod-migrations",
         "portfolio-migrations",
+        "scope-migrations",
     ] {
         println!("cargo:rerun-if-changed={directory}");
     }

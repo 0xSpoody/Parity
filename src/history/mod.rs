@@ -1,4 +1,6 @@
 //! Isolated synthetic history slice. Journal I/O and database calls stay off the market writer.
+pub mod eod;
+pub mod fund_nav;
 mod journal;
 mod lifecycle;
 mod rebuild;
@@ -39,6 +41,7 @@ fn frame_code(frame: Timeframe) -> i16 {
         Timeframe::Daily => -1,
         Timeframe::Weekly => -2,
         Timeframe::Monthly => -3,
+        Timeframe::Yearly => -4,
     }
 }
 
@@ -124,6 +127,9 @@ pub enum GapReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Frame {
+    // A verified journal can supply the original receipt digest for a legacy quote.
+    #[serde(skip)]
+    legacy_receipt: Option<Box<([u8; 32], [u8; 32])>>,
     pub trade: Option<Trade>,
     pub editions: Vec<HistoricalRevision>,
     pub close: Option<Close>,
@@ -156,6 +162,7 @@ pub struct Close {
 impl Frame {
     pub fn data(trade: Option<Trade>, editions: Vec<HistoricalRevision>) -> Self {
         Self {
+            legacy_receipt: None,
             trade,
             editions,
             close: None,
@@ -170,6 +177,7 @@ impl Frame {
 
     pub fn close(gap: Option<GapReason>) -> Self {
         Self {
+            legacy_receipt: None,
             trade: None,
             editions: Vec::new(),
             close: Some(Close { gap }),
@@ -184,6 +192,7 @@ impl Frame {
 
     pub fn observed(observation: ObservationRecord, editions: Vec<HistoricalRevision>) -> Self {
         Self {
+            legacy_receipt: None,
             trade: None,
             editions,
             close: None,

@@ -1,3 +1,4 @@
+use crate::portfolio::Asset;
 use chrono::TimeDelta;
 
 use super::*;

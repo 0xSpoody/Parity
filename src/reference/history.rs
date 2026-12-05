@@ -15,29 +15,55 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub async fn insert_new(
+    /// Amend a positive assertion at one effective instant while retaining later facts.
+    /// Call with one key under the catalogue publication lock.
+    pub async fn apply_bounded(
         &self,
         db: &mut PgConnection,
         effective_at: DateTime<Utc>,
-        rows: &impl Serialize,
+        row: &impl Serialize,
     ) -> Result<()> {
         let Self {
             table,
             payload,
+            matches,
             columns,
             values,
-            present,
             ..
         } = self;
         let names = columns.join(",");
+        let old = columns
+            .iter()
+            .map(|column| format!("h.{column}"))
+            .collect::<Vec<_>>()
+            .join(",");
         let new = values.join(",");
         let sql = format!(
-            "WITH input AS ({payload})
-             INSERT INTO instrument.{table} ({names},evidence_id,effective_during)
-             SELECT {new},p.evidence_id,tstzrange($2,NULL,'[)') FROM input p WHERE ({present})"
+            "WITH input AS ({payload}), current_fact AS MATERIALIZED (
+                 SELECT lower(h.effective_during) since, upper(h.effective_during) until,
+                    ROW({old}) IS NOT DISTINCT FROM ROW({new}) unchanged,
+                    h.evidence_id=p.evidence_id same_evidence
+                 FROM input p JOIN instrument.{table} h ON ({matches})
+                 WHERE upper_inf(h.recorded_during) AND h.effective_during @> $2::timestamptz
+             ), replaced AS (
+                 UPDATE instrument.{table} h
+                 SET recorded_during=tstzrange(lower(h.recorded_during),ops.publication_recorded_at(),'[)')
+                 FROM input p,current_fact f WHERE ({matches}) AND upper_inf(h.recorded_during)
+                   AND h.effective_during @> $2::timestamptz AND NOT (f.unchanged AND (f.since=$2 OR f.same_evidence))
+                 RETURNING h.*
+             ) INSERT INTO instrument.{table} ({names},evidence_id,effective_during)
+             SELECT {old},h.evidence_id,tstzrange(lower(h.effective_during),$2,'[)')
+             FROM replaced h WHERE lower(h.effective_during)<$2
+             UNION ALL
+             SELECT {new},p.evidence_id,tstzrange($2,coalesce(
+                (SELECT until FROM current_fact),
+                (SELECT min(lower(h.effective_during)) FROM instrument.{table} h
+                 WHERE ({matches}) AND upper_inf(h.recorded_during) AND lower(h.effective_during)>$2)
+             ),'[)') FROM input p WHERE NOT EXISTS (
+                 SELECT FROM current_fact f WHERE f.unchanged AND (f.since=$2 OR f.same_evidence))",
         );
         sqlx::query(&sql)
-            .bind(Json(rows))
+            .bind(Json(row))
             .bind(effective_at)
             .execute(db)
             .await?;
@@ -162,60 +188,4 @@ pub(super) const MEMBERSHIP: History = History {
     columns: &["benchmark_id", "member_id", "weight"],
     values: &["p.benchmark_id", "p.member_id", "p.weight"],
     present: "p.present",
-};
-
-pub(super) const SPECIFICATION: History = History {
-    table: "contract_specification",
-    payload: "SELECT * FROM jsonb_to_recordset($1) AS j(instrument_id uuid,kind text,
-              expiry_date date,last_trade_at timestamptz,strike numeric,exercise_style text,
-              lot_size numeric,multiplier numeric,quantity_freeze numeric,settlement_method text,
-              settlement_currency_id uuid,evidence_id uuid)",
-    matches: "h.contract_id=p.instrument_id",
-    columns: &[
-        "contract_id",
-        "kind",
-        "expiry_date",
-        "last_trade_at",
-        "strike",
-        "exercise_style",
-        "lot_size",
-        "multiplier",
-        "quantity_freeze",
-        "settlement_method",
-        "settlement_currency_id",
-    ],
-    values: &[
-        "p.instrument_id",
-        "p.kind",
-        "p.expiry_date",
-        "p.last_trade_at",
-        "p.strike",
-        "p.exercise_style",
-        "p.lot_size",
-        "p.multiplier",
-        "p.quantity_freeze",
-        "p.settlement_method",
-        "p.settlement_currency_id",
-    ],
-    present: "true",
-};
-
-pub(super) const TERMS: History = History {
-    table: "listing_terms",
-    payload: "SELECT * FROM jsonb_to_recordset($1) AS j(listing_id uuid,quote_currency_id uuid,
-              price_scale smallint,quantity_scale smallint,price_tick numeric,quantity_step numeric,evidence_id uuid)",
-    matches: "h.listing_id=p.listing_id",
-    columns: &["listing_id", "quote_currency_id", "price_scale", "quantity_scale", "price_tick", "quantity_step"],
-    values: &["p.listing_id", "p.quote_currency_id", "p.price_scale", "p.quantity_scale", "p.price_tick", "p.quantity_step"],
-    present: "true",
-};
-
-pub(super) const LIFECYCLE: History = History {
-    table: "lifecycle",
-    payload: "SELECT * FROM jsonb_to_recordset($1) AS j(instrument_id uuid,listing_id uuid,
-              status text,reason text,evidence_id uuid)",
-    matches: "h.instrument_id=p.instrument_id AND h.listing_key=p.listing_id",
-    columns: &["instrument_id", "listing_id", "status", "reason"],
-    values: &["p.instrument_id", "p.listing_id", "p.status", "p.reason"],
-    present: "true",
 };

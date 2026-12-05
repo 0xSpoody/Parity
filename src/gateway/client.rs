@@ -68,6 +68,7 @@ impl Reference {
             version: VERSION,
             revision: self.revision + 1,
             selectors,
+            selective_revocation: true,
         }
         .encode_to_vec()
         .into())
@@ -119,12 +120,20 @@ impl Reference {
                     frame.sequence == 0
                         && self.revision.checked_add(1) == Some(frame.revision)
                         && frame.records.len() <= MAX_SUBSCRIPTIONS * 2
-                        && frame.dictionary.len() == self.requested.len()
+                        && frame.dictionary.len() + frame.withheld.len() == self.requested.len()
+                        && frame.withdrawals.is_empty()
                         && frame.watermark >= self.watermark,
                     "snapshot shape or revision"
                 );
                 let mut dictionary = HashMap::with_capacity(frame.dictionary.len());
                 let mut selected = HashSet::new();
+                for missing in &frame.withheld {
+                    let key = Key::parse(missing)?;
+                    ensure!(
+                        self.requested.contains(&key) && selected.insert(key),
+                        "invalid withheld selector"
+                    );
+                }
                 for entry in &frame.dictionary {
                     let key = Key::parse(
                         entry
@@ -164,15 +173,34 @@ impl Reference {
                         && self.sequence.checked_add(1) == Some(frame.sequence)
                         && frame.dictionary.is_empty()
                         && frame.watermark >= self.watermark
-                        && (1..=128).contains(&frame.records.len()),
+                        && frame.withheld.is_empty()
+                        && frame.withdrawals.len() <= MAX_SUBSCRIPTIONS
+                        && frame.records.len() <= 128
+                        && (!frame.records.is_empty() || !frame.withdrawals.is_empty()),
                     "downstream continuity gap"
                 );
                 self.sequence = frame.sequence;
                 self.watermark = frame.watermark;
+                for key in frame.withdrawals {
+                    ensure!(
+                        self.dictionary.remove(&key).is_some(),
+                        "invalid withdrawn key"
+                    );
+                    self.quotes.remove(&key);
+                    self.statistics.remove(&key);
+                    self.depth.remove(&key);
+                    self.candles.remove(&key);
+                    self.trade_sequence.remove(&key);
+                    self.stale.remove(&key);
+                }
             }
             RESYNC => {
                 ensure!(
-                    frame.reason != 0 && frame.records.is_empty() && frame.dictionary.is_empty(),
+                    frame.reason != 0
+                        && frame.records.is_empty()
+                        && frame.dictionary.is_empty()
+                        && frame.withheld.is_empty()
+                        && frame.withdrawals.is_empty(),
                     "malformed resync"
                 );
                 self.invalidate();
@@ -182,7 +210,11 @@ impl Reference {
             }
             ERROR => {
                 ensure!(
-                    frame.reason != 0 && frame.records.is_empty() && frame.dictionary.is_empty(),
+                    frame.reason != 0
+                        && frame.records.is_empty()
+                        && frame.dictionary.is_empty()
+                        && frame.withheld.is_empty()
+                        && frame.withdrawals.is_empty(),
                     "malformed error"
                 );
                 return Ok(frame.kind);
@@ -211,9 +243,7 @@ impl Reference {
         let current = match (field, payload) {
             (Field::Quote, Data::Quote(q)) => {
                 ensure!(
-                    (1..=4).contains(&q.freshness)
-                        && q.volume.is_none_or(|n| n >= 0)
-                        && q.open_interest.is_none_or(|n| n >= 0),
+                    (1..=4).contains(&q.freshness) && q.volume.is_none_or(|n| n >= 0),
                     "quote validity"
                 );
                 if q.received.is_some() {

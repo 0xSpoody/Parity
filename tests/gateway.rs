@@ -62,7 +62,6 @@ fn quote(binding: m::Binding, value: i64) -> g::Update {
             ask: None,
             best_fresh: false,
             volume: Some(0),
-            open_interest: None,
             statistics: m::SessionStats::default(),
             status: None,
             times: None,
@@ -78,6 +77,7 @@ fn command(rev: u64, keys: &[g::Key]) -> wire::Command {
         version: g::VERSION,
         revision: rev,
         selectors: keys.iter().map(|k| k.selector()).collect(),
+        ..Default::default()
     }
 }
 
@@ -496,7 +496,7 @@ async fn ingress_overflow_invalidates_without_holding_feed_writer() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_wss_authentication_reconnect_and_graceful_shutdown() -> Result<()> {
+async fn loopback_wss_rejects_browser_origin_and_reconnects() -> Result<()> {
     let limit = Duration::from_secs(4);
     timeout(limit * 3, async {
         let b = scopes(Uuid::new_v4());
@@ -515,12 +515,11 @@ async fn verified_wss_authentication_reconnect_and_graceful_shutdown() -> Result
             key(b[1], g::Field::Quote),
         ];
         let grant = g::Grant::isolated(keys, LIFETIME)?;
-        let credential = Uuid::new_v4().simple().to_string();
-        let identity = g::transport::Identity::new(&credential, grant)?;
+
         let metrics = Arc::new(g::transport::SocketMetrics::default());
         let server = g::transport::Server {
             hub: h.clone(),
-            identity: Arc::new(identity),
+            grant,
             tls,
             metrics: metrics.clone(),
             limits: g::transport::SocketLimits {
@@ -534,20 +533,55 @@ async fn verified_wss_authentication_reconnect_and_graceful_shutdown() -> Result
         let (stop, stopping) = watch::channel(false);
         let serving = tokio::spawn(server.serve(socket, stopping));
         assert!(
-            g::transport::Dial::connect(addr, "localhost", &credential, wrong, limit)
+            g::transport::Dial::connect(addr, "localhost", wrong, limit)
                 .await
                 .is_err()
         );
-        assert!(
-            g::transport::Dial::connect(addr, "localhost", &"x".repeat(32), trust.clone(), limit)
-                .await
-                .is_err()
-        );
+        use tokio_tungstenite::{
+            Connector,
+            tungstenite::{self, client::IntoClientRequest},
+        };
+        for (name, value) in [
+            ("origin", "https://example.invalid"),
+            ("host", "example.invalid"),
+        ] {
+            let mut request =
+                format!("wss://localhost:{}/gateway/v1", addr.port()).into_client_request()?;
+            request.headers_mut().insert(
+                tungstenite::http::header::HeaderName::from_static(name),
+                tungstenite::http::HeaderValue::from_static(value),
+            );
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            let result = tokio_tungstenite::client_async_tls_with_config(
+                request,
+                tcp,
+                None,
+                Some(Connector::Rustls(trust.clone())),
+            )
+            .await;
+            assert!(matches!(result, Err(tungstenite::Error::Http(response))
+                if response.status() == tungstenite::http::StatusCode::FORBIDDEN));
+        }
+        {
+            use futures_util::{SinkExt, StreamExt};
+            use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+            let tcp=tokio::net::TcpStream::connect(addr).await?;
+            let (mut ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                format!("wss://localhost:{}/gateway/v1", addr.port()), tcp, None, Some(Connector::Rustls(trust.clone())),
+            ).await?;
+            ws.send(tungstenite::Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }))).await?;
+            let reply = loop {
+                match ws.next().await.transpose()? {
+                    Some(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_)) => continue,
+                    reply => break reply,
+                }
+            };
+            assert!(matches!(reply, Some(tungstenite::Message::Close(Some(frame))) if frame.code == CloseCode::Normal));
+        }
         let mut seen = Vec::new();
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             let mut dial =
-                g::transport::Dial::connect(addr, "localhost", &credential, trust.clone(), limit)
-                    .await?;
+                g::transport::Dial::connect(addr, "localhost", trust.clone(), limit).await?;
             let mut reference = g::client::Reference::default();
             g::client::subscribe(&mut dial, &mut reference, keys[..2].iter().copied(), limit)
                 .await?;
@@ -568,6 +602,8 @@ async fn verified_wss_authentication_reconnect_and_graceful_shutdown() -> Result
                 );
                 assert_eq!(reference.quotes[&5].last, Some(77));
                 dial.close().await;
+            } else if attempt == 1 {
+                drop(dial);
             } else {
                 stop.send(true)?;
                 let outcome = dial.receive().await?.unwrap();
@@ -584,10 +620,15 @@ async fn verified_wss_authentication_reconnect_and_graceful_shutdown() -> Result
             seen[0] != seen[1]
                 && h.metrics().active_subscriptions == 0
                 && h.metrics().live_sessions == 0
-                && metrics.report().opened == 2
-                && metrics.report().failed >= 2,
+                && metrics.report().opened == 4
+                && metrics.report().failed >= 3,
             "network verification"
         );
+        let report = metrics.report();
+        assert_eq!(report.failure_reasons["tls"], 1);
+        assert_eq!(report.failure_reasons["upgrade"], 2);
+        assert_eq!(report.failure_reasons["abrupt_peer_close"], 1);
+        assert_eq!(report.graceful, 3);
         Ok::<(), anyhow::Error>(())
     })
     .await??;
@@ -776,7 +817,6 @@ async fn abrupt_gateway_restart_requires_a_new_dictionary() -> Result<()> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())),
     )?;
     let trust = g::transport::trust(vec![cert.cert.der().clone()])?;
-    let credential = Uuid::new_v4().simple().to_string();
 
     let conn = async |generation: Uuid, price: i64| -> Result<_> {
         let bindings = scopes(generation);
@@ -788,7 +828,7 @@ async fn abrupt_gateway_restart_requires_a_new_dictionary() -> Result<()> {
         let address = listener.local_addr()?;
         let server = g::transport::Server {
             hub: h.clone(),
-            identity: Arc::new(g::transport::Identity::new(&credential, grant)?),
+            grant,
             tls: tls.clone(),
             limits: Default::default(),
             metrics: Default::default(),
@@ -796,8 +836,7 @@ async fn abrupt_gateway_restart_requires_a_new_dictionary() -> Result<()> {
         let (stop, running) = watch::channel(false);
         let server = tokio::spawn(server.serve(listener, running));
         let mut dial =
-            g::transport::Dial::connect(address, "localhost", &credential, trust.clone(), duration)
-                .await?;
+            g::transport::Dial::connect(address, "localhost", trust.clone(), duration).await?;
         let mut client = g::client::Reference::default();
         dial.send(client.command([want])?).await?;
         let first = timeout(duration, dial.receive()).await??.unwrap();

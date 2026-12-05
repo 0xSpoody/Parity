@@ -322,7 +322,7 @@ fn drawdown_recovery_and_walk_forward_tail_loss() {
 }
 
 #[test]
-fn fixed_income_and_derivative_terms() {
+fn fixed_income_terms() {
     let settlement = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
     let maturity = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
     let cash = [BondPayment {
@@ -359,57 +359,6 @@ fn fixed_income_and_derivative_terms() {
         .unwrap(),
         2.0,
     );
-    let payoff = ExpirySettlement {
-        specification: id(2),
-        settlement_evidence: id(3),
-        convention: CashPayoff::Put,
-        underlying: d(925),
-        reference: d(1000),
-        signed_units: Decimal::new(-2, 0),
-        multiplier: Decimal::new(25, 0),
-        currency: ReportingCurrency {
-            id: id(1),
-            scale: 2,
-        },
-    };
-    assert_eq!(payoff.payoff().unwrap(), d(-3750));
-    assert_eq!(
-        ExpirySettlement {
-            convention: CashPayoff::Call,
-            ..payoff
-        }
-        .payoff()
-        .unwrap(),
-        d(0)
-    );
-    let delta = Sensitivity {
-        contract: id(21),
-        specification: id(22),
-        underlying: id(23),
-        model: id(24),
-        evidence: id(25),
-        unit: id(26),
-        kind: SensitivityKind::Delta,
-        currency: id(1),
-        observed_at: at(1),
-        recorded_at: at(1),
-        valid_until: at(3),
-        per_quote_unit: 0.25,
-        signed_quantity: Decimal::new(-2, 0),
-        multiplier: Decimal::new(20, 0),
-    };
-    close(
-        *aggregate_sensitivities(&[delta], at(2), at(2))
-            .unwrap()
-            .values()
-            .next()
-            .unwrap(),
-        -10.0,
-    );
-    assert!(matches!(
-        aggregate_sensitivities(&[delta], at(4), at(4)),
-        Err(Issue::Stale)
-    ));
 }
 
 #[test]
@@ -518,10 +467,7 @@ fn attribution_and_scenario_reconcile() {
         classification: None,
         economic: 10_000,
         market: Some(10_000),
-        contract_notional: None,
-        premium: None,
         invested_basis: 8_000,
-        derivative_cash: 0,
     };
     let mut exposure = Exposure {
         currency: ReportingCurrency {
@@ -539,7 +485,6 @@ fn attribution_and_scenario_reconcile() {
         by_geography: BTreeMap::new(),
         by_counterparty: BTreeMap::new(),
         by_maturity: BTreeMap::new(),
-        by_expiry: BTreeMap::new(),
     };
     let applied = scenario(
         &exposure,
@@ -557,7 +502,6 @@ fn attribution_and_scenario_reconcile() {
     close(applied.economic_after_supported, 170.0);
     close(applied.market_change_supported, -30.0);
     assert_eq!(exposure.lines[0].economic, 10_000);
-    exposure.lines[0].class = ExposureClass::Option;
     exposure.lines[0].market = None;
     assert_eq!(
         scenario(

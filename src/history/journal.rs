@@ -115,7 +115,7 @@ impl Journal {
     pub fn read_batch(&mut self) -> Result<Vec<(i64, Frame)>> {
         let mut batch = Vec::new();
         while batch.len() < MAX_BATCH {
-            let Some(Record { position, frame }) = read::<Record<Frame>>(&mut self.file)? else {
+            let Some((Record { position, frame }, _)) = read_frame(&mut self.file)? else {
                 break;
             };
             ensure!(!self.sealed, "history journal contains records after close");
@@ -201,10 +201,45 @@ fn append_encoded(bytes: &mut Vec<u8>, body: &[u8]) -> Result<()> {
 }
 
 fn read<T: DeserializeOwned>(file: &mut impl Read) -> Result<Option<T>> {
-    Ok(read_sized(file)?.map(|(value, _)| value))
+    read_verified(file)?
+        .map(|body| serde_json::from_slice(&body).map_err(Into::into))
+        .transpose()
 }
 
-fn read_sized<T: DeserializeOwned>(file: &mut impl Read) -> Result<Option<(T, usize)>> {
+fn read_frame(file: &mut impl Read) -> Result<Option<(Record<Frame>, usize)>> {
+    let Some(body) = read_verified(file)? else {
+        return Ok(None);
+    };
+    // The original digest remains authoritative for acknowledgment recovery.
+    // The decoded frame projects the current financial fields for new writes.
+    if body
+        .windows(b"\"interest\":".len())
+        .any(|byte| byte == b"\"interest\":")
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyRecord<'a> {
+            position: i64,
+            #[serde(borrow)]
+            frame: &'a serde_json::value::RawValue,
+        }
+        let raw: LegacyRecord<'_> = serde_json::from_slice(&body)?;
+        let mut frame: Frame = serde_json::from_str(raw.frame.get())?;
+        let current = Sha256::digest(serde_json::to_vec(&frame)?).into();
+        let original = Sha256::digest(raw.frame.get().as_bytes()).into();
+        frame.legacy_receipt = Some(Box::new((current, original)));
+        return Ok(Some((
+            Record {
+                position: raw.position,
+                frame,
+            },
+            body.len(),
+        )));
+    }
+    Ok(Some((serde_json::from_slice(&body)?, body.len())))
+}
+
+fn read_verified(file: &mut impl Read) -> Result<Option<Vec<u8>>> {
     let mut size = [0; 4];
     if file.read(&mut size[..1])? == 0 {
         return Ok(None);
@@ -226,7 +261,7 @@ fn read_sized<T: DeserializeOwned>(file: &mut impl Read) -> Result<Option<(T, us
         Sha256::digest(&body)[..] == expected,
         "journal checksum mismatch"
     );
-    Ok(Some((serde_json::from_slice(&body)?, size)))
+    Ok(Some(body))
 }
 
 pub struct Capture {

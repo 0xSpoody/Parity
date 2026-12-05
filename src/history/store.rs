@@ -196,7 +196,11 @@ impl History {
             );
             frame.validate(epoch)?;
             let body = serde_json::to_string(frame)?;
-            let digest = hex::encode(Sha256::digest(body.as_bytes()));
+            let current = Sha256::digest(body.as_bytes()).into();
+            let digest = hex::encode(match frame.legacy_receipt.as_deref() {
+                Some((expected, original)) if *expected == current => *original,
+                _ => current,
+            });
             // PostgreSQL COPY text escapes the backslashes in JSON and in the bytea input.
             let exact = frame
                 .trade
@@ -434,10 +438,13 @@ async fn apply(
     writer.send(copy.as_bytes()).await?;
     writer.finish().await?;
     profile.copy_ns = lap(&mut timer);
+    // Legacy quotes retain their acknowledged digest and may carry the retired field in the stored body.
     let bad_retry = if !reuse_stage || first <= through {
         sqlx::query_scalar(
             "SELECT coalesce(bool_or(s.position <= $3 AND
-                (r.digest IS DISTINCT FROM s.digest OR r.body IS DISTINCT FROM s.body)), false)
+                (r.digest IS DISTINCT FROM s.digest OR
+                 (r.body IS DISTINCT FROM s.body AND
+                  (r.body #- '{observation,payload,interest}') IS DISTINCT FROM s.body))), false)
              FROM stage_history s LEFT JOIN history_slice.receipt r
              ON r.stream=$1 AND r.epoch=$2 AND r.position=s.position",
         )
@@ -496,14 +503,16 @@ async fn apply(
         // index only for keys that existed before this transaction.
         "EXISTS (SELECT 1 FROM records t
             LEFT JOIN added a ON a.identity=t.record->'id'
-            WHERE coalesce(a.body,(SELECT i.body FROM history_slice.observation_identity i
+            WHERE coalesce(a.body,(SELECT CASE WHEN t.kind IN ('quote_image','quote_snapshot')
+                THEN i.body #- '{payload,interest}' ELSE i.body END FROM history_slice.observation_identity i
                 WHERE i.stream=$1 AND i.identity=t.record->'id')) IS DISTINCT FROM t.record)"
     } else {
         "
          EXISTS (SELECT 1 FROM records t
              LEFT JOIN added a ON a.identity=t.record->'id'
              LEFT JOIN history_slice.observation_identity i ON i.stream=$1 AND i.identity=t.record->'id'
-             WHERE coalesce(a.body,i.body) IS DISTINCT FROM t.record)"
+             WHERE coalesce(a.body, CASE WHEN t.kind IN ('quote_image','quote_snapshot')
+                 THEN i.body #- '{payload,interest}' ELSE i.body END) IS DISTINCT FROM t.record)"
     };
     let (expired, conflicting_record): (bool, bool) =
         sqlx::query_as(&format!("{IDENTITY_INSERT} {comparison}"))

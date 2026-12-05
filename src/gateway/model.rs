@@ -36,6 +36,7 @@ impl Field {
             Self::Quote => (1, 0),
             Self::Depth => (2, 0),
             Self::Statistics => (3, 0),
+            Self::Candles(Timeframe::Yearly) => (4, 16),
             Self::Candles(frame) => (
                 4,
                 Timeframe::STANDARD
@@ -53,6 +54,7 @@ impl Field {
             (2, 0) => Some(Self::Depth),
             (3, 0) => Some(Self::Statistics),
             (4, 1..=15) => Some(Self::Candles(Timeframe::STANDARD[(frame - 1) as usize])),
+            (4, 16) => Some(Self::Candles(Timeframe::Yearly)),
             (5, 0) => Some(Self::Trades),
             _ => None,
         }
@@ -283,10 +285,7 @@ impl Directory {
                             .is_some_and(|i| i.id == binding.instrument)
                             && catalog
                                 .listing(listing)
-                                .is_some_and(|l| l.status == ListingStatus::Active)
-                            && catalog
-                                .contract(binding.instrument)
-                                .is_none_or(|c| !c.expired),
+                                .is_some_and(|l| l.status == ListingStatus::Active),
                         "invalid listing"
                     );
                     let terms = catalog
@@ -308,7 +307,7 @@ impl Directory {
             }
             match (field, series) {
                 (Field::Candles(frame), Some(series)) => ensure!(
-                    Timeframe::STANDARD.contains(&frame)
+                    (Timeframe::STANDARD.contains(&frame) || frame == Timeframe::Yearly)
                         && series.source == key.source
                         && series.instrument == key.instrument
                         && series.listing == key.listing
@@ -357,6 +356,7 @@ impl Directory {
 
 pub enum Update {
     Quote(Binding, Quote),
+    QuoteWithTradeTime(Binding, Quote, DateTime<Utc>),
     Statistics(Binding, Quote),
     Depth(Binding, BookView),
     DepthChanges(Binding, Vec<Change>, BookView),
@@ -373,11 +373,26 @@ pub enum Update {
         notice: Notice,
         frame: Timeframe,
     },
+    ProvisionalCandle {
+        generation: Uuid,
+        notice: Notice,
+        frame: Timeframe,
+        provenance: CandleProvenance,
+        history_revision: Option<Uuid>,
+    },
     Status {
         binding: Binding,
         field: Field,
         reason: StatusCode,
     },
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandleProvenance {
+    ProviderImage = 1,
+    ObservedPrice = 2,
+    ProviderImagePartial = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,7 +425,9 @@ pub(crate) struct Projection {
 impl Projection {
     pub fn new(directory: &Directory, update: Update) -> Result<Option<Self>> {
         let (key, binding, series) = match &update {
-            Update::Quote(b, _) => (Key::new(*b, Field::Quote), Some(b), None),
+            Update::Quote(b, _) | Update::QuoteWithTradeTime(b, _, _) => {
+                (Key::new(*b, Field::Quote), Some(b), None)
+            }
             Update::Statistics(b, _) => (Key::new(*b, Field::Statistics), Some(b), None),
             Update::Depth(b, _) | Update::DepthChanges(b, _, _) => {
                 (Key::new(*b, Field::Depth), Some(b), None)
@@ -425,6 +442,12 @@ impl Projection {
                 generation,
                 notice,
                 frame,
+            }
+            | Update::ProvisionalCandle {
+                generation,
+                notice,
+                frame,
+                ..
             } => {
                 ensure!(
                     *generation == directory.generation,
@@ -466,8 +489,24 @@ impl Projection {
             candle_start: None,
             candle_revision: None,
         };
+        let last_trade_at = match &update {
+            Update::QuoteWithTradeTime(_, _, time) => Some(stamp(*time)),
+            _ => None,
+        };
+        let provenance = match &update {
+            Update::ProvisionalCandle { provenance, .. } => *provenance as u32,
+            _ => 0,
+        };
+        let history_revision = match &update {
+            Update::ProvisionalCandle {
+                history_revision, ..
+            } => *history_revision,
+            _ => None,
+        };
         projection.data = match update {
-            Update::Quote(b, q) | Update::Statistics(b, q) => {
+            Update::Quote(b, q)
+            | Update::QuoteWithTradeTime(b, q, _)
+            | Update::Statistics(b, q) => {
                 ensure!(
                     q.source == b.source
                         && q.instrument == b.instrument
@@ -487,7 +526,6 @@ impl Projection {
                         low: stats.low,
                         previous_close: stats.previous_close,
                         volume: stats.volume,
-                        open_interest: stats.interest,
                         change: stats.change.map(wide),
                         ratio_denominator: stats.change_ratio.map(|(_, d)| d),
                         fresh: stats.fresh,
@@ -499,7 +537,6 @@ impl Projection {
                         bid: q.bid.map(level),
                         ask: q.ask.map(level),
                         volume: q.volume,
-                        open_interest: q.open_interest,
                         last_fresh: q.last_price_fresh,
                         best_fresh: q.best_fresh,
                         book_synchronized: q.book_synchronized,
@@ -508,6 +545,7 @@ impl Projection {
                         exchange,
                         provider,
                         received,
+                        last_trade_at,
                         freshness: match q.freshness {
                             Freshness::Empty => 1,
                             Freshness::Current => 2,
@@ -571,35 +609,37 @@ impl Projection {
                     trading_day: trading_date.num_days_from_ce(),
                 })
             }
-            Update::Candle { notice, .. } => match notice {
-                Notice::Active(k, c) | Notice::Completed(k, c) => {
-                    validate_candle(c, k.start, c.revision)?;
-                    projection.candle_start = Some(k.start);
-                    projection.candle_revision = Some(c.revision);
-                    if matches!(notice, Notice::Active(..)) {
-                        projection.replaceable = true;
-                        Data::Active(candle(c))
-                    } else {
-                        Data::Completed(candle(c))
+            Update::Candle { notice, .. } | Update::ProvisionalCandle { notice, .. } => {
+                match notice {
+                    Notice::Active(k, c) | Notice::Completed(k, c) => {
+                        validate_candle(c, k.start, c.revision)?;
+                        projection.candle_start = Some(k.start);
+                        projection.candle_revision = Some(c.revision);
+                        if matches!(notice, Notice::Active(..)) {
+                            projection.replaceable = true;
+                            Data::Active(candle(c, provenance, history_revision))
+                        } else {
+                            Data::Completed(candle(c, provenance, history_revision))
+                        }
                     }
-                }
-                Notice::Corrected(k, c, revision) => {
-                    ensure!(revision > 0, "missing revision");
-                    if let Some(c) = c {
-                        validate_candle(c, k.start, revision)?;
+                    Notice::Corrected(k, c, revision) => {
+                        ensure!(revision > 0, "missing revision");
+                        if let Some(c) = c {
+                            validate_candle(c, k.start, revision)?;
+                        }
+                        projection.candle_start = Some(k.start);
+                        projection.candle_revision = Some(revision);
+                        Data::Correction(wire::Revision {
+                            start: Some(stamp(k.start)),
+                            revision,
+                            candle: c.map(|c| candle(c, provenance, history_revision)),
+                        })
                     }
-                    projection.candle_start = Some(k.start);
-                    projection.candle_revision = Some(revision);
-                    Data::Correction(wire::Revision {
-                        start: Some(stamp(k.start)),
-                        revision,
-                        candle: c.map(candle),
-                    })
+                    Notice::Gap(_, gap) => Data::Status(status(StatusCode::UpstreamGap, Some(gap))),
+                    Notice::Reset(_) => Data::Status(status(StatusCode::UpstreamReset, None)),
+                    Notice::Stale(_) => Data::Status(status(StatusCode::UpstreamStale, None)),
                 }
-                Notice::Gap(_, gap) => Data::Status(status(StatusCode::UpstreamGap, Some(gap))),
-                Notice::Reset(_) => Data::Status(status(StatusCode::UpstreamReset, None)),
-                Notice::Stale(_) => Data::Status(status(StatusCode::UpstreamStale, None)),
-            },
+            }
             Update::Status { reason, .. } => Data::Status(status(reason, None)),
         };
         Ok(Some(projection))
@@ -649,13 +689,16 @@ fn validate_candle(c: Candle, start: DateTime<Utc>, revision: u64) -> Result<()>
     Ok(())
 }
 
-fn candle(c: Candle) -> wire::Candlestick {
+fn candle(c: Candle, provenance: u32, history_revision: Option<Uuid>) -> wire::Candlestick {
     let time = match c.quality.time {
         TimeQuality::Exchange => 1,
         TimeQuality::Provider => 2,
         TimeQuality::Reception => 3,
     };
     wire::Candlestick {
+        history_revision: history_revision
+            .map(|id| Bytes::copy_from_slice(id.as_bytes()))
+            .unwrap_or_default(),
         start: Some(stamp(c.interval.start)),
         end: Some(stamp(c.interval.end)),
         trading_day: c.interval.trading_date.num_days_from_ce(),
@@ -679,7 +722,8 @@ fn candle(c: Candle) -> wire::Candlestick {
         quality: time
             | (u32::from(c.quality.complete) << 2)
             | (u32::from(c.quality.corrected) << 3)
-            | (u32::from(c.quality.unresolved) << 4),
+            | (u32::from(c.quality.unresolved) << 4)
+            | (provenance << 5),
     }
 }
 

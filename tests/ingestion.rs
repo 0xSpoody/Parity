@@ -6,8 +6,11 @@ use parity_db::{
 };
 use sqlx::PgConnection;
 
+mod acquisition;
 mod benchmark;
+mod crosswalk;
 mod support;
+mod synchronization;
 use support::{CROSSWALK, HEADER, at, bootstrap, check, import, request, role, write};
 
 const SME_HEADER_V2: &str =
@@ -51,6 +54,8 @@ fn verifies_sme_v2_with_its_own_dates_and_no_market_lot() {
     let audit = serde_json::to_value(audit).unwrap();
     assert_eq!(audit["snapshot"]["missing_market_lot"], 1);
     assert_eq!(audit["snapshot"]["max_significant_decimal_places"], 18);
+    assert_eq!(audit["snapshot"]["distinct_structural_symbols"], 1);
+    assert_eq!(audit["snapshot"]["distinct_structural_listing_keys"], 1);
     assert_eq!(audit["verified_issuer_mappings"], 0);
 }
 
@@ -61,7 +66,7 @@ fn snapshot_audit_keeps_future_listings_and_rights_markers_out_of_candidates() {
         dir.path(),
         "sme.csv",
         format!(
-            "{SME_HEADER_V2}LATER,Synthetic SME,SM,03-Jan-24,10,XS0000000017,10,\nRIGHTS-RE1,Synthetic Rights,ST,01-Jan-24,10,XS0000000009,10,\nBADEND,Synthetic SME,ST,01-Jan-24,10,XS0000000025,10,unexpected\n",
+            "{SME_HEADER_V2}LATER,Synthetic SME,SM,03-Jan-24,10,XS0000000017,10,\nRIGHTS-RE1,Synthetic Rights,ST,01-Jan-24,10,XS0000000009,10,\nBADEND,Synthetic SME,ST,01-Jan-24,10,XS0000000025,10,unexpected\n,Synthetic SME,,01-Jan-24,10,,10,\nINVALID,Synthetic SME,SM,01-Jan-24,10,BADISIN,10,\n",
         ),
     );
     let result =
@@ -75,11 +80,18 @@ fn snapshot_audit_keeps_future_listings_and_rights_markers_out_of_candidates() {
         [
             "future-listing",
             "product-type-review",
-            "unexpected-sme-field"
+            "unexpected-sme-field",
+            "invalid-isin",
+            "invalid-isin"
         ]
     );
     let payload = serde_json::to_value(result).unwrap();
     assert_eq!(payload["snapshot"]["valid_isin_rows"], 3);
+    assert_eq!(payload["snapshot"]["missing_isin_rows"], 1);
+    assert_eq!(payload["snapshot"]["invalid_nonempty_isin_rows"], 1);
+    assert_eq!(payload["snapshot"]["missing_symbol_rows"], 1);
+    assert_eq!(payload["snapshot"]["missing_series_rows"], 1);
+    assert_eq!(payload["snapshot"]["observed_series"]["ST"], 2);
     assert_eq!(payload["rows_passing_source_checks"], 0);
 }
 

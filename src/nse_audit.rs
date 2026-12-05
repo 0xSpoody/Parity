@@ -33,6 +33,13 @@ pub struct Report {
 struct SnapshotSummary {
     valid_isin_rows: usize,
     distinct_valid_isins: usize,
+    missing_isin_rows: usize,
+    invalid_nonempty_isin_rows: usize,
+    missing_symbol_rows: usize,
+    missing_series_rows: usize,
+    distinct_structural_symbols: usize,
+    distinct_structural_listing_keys: usize,
+    observed_series: BTreeMap<String, usize>,
     series: BTreeMap<String, usize>,
     missing_market_lot: usize,
     max_significant_decimal_places: usize,
@@ -95,10 +102,18 @@ pub fn audit(
         {
             report.source_rows += 1;
             let isin_index = if format == Format::NseSmeListV2 { 5 } else { 6 };
-            if input::valid_isin(&rows[isin_index]) {
+            let isin = &rows[isin_index];
+            if isin.is_empty() {
+                summary.missing_isin_rows += 1;
+            } else if input::valid_isin(isin) {
                 summary.valid_isin_rows += 1;
-                isins.insert(rows[isin_index].to_owned());
+                isins.insert(isin.to_owned());
+            } else {
+                summary.invalid_nonempty_isin_rows += 1;
             }
+            summary.missing_symbol_rows += usize::from(rows[0].is_empty());
+            summary.missing_series_rows += usize::from(rows[2].is_empty());
+            *summary.observed_series.entry(rows[2].into()).or_default() += 1;
             if format == Format::NseSmeListV2 || rows[5].is_empty() {
                 summary.missing_market_lot += 1;
             }
@@ -137,6 +152,12 @@ pub fn audit(
             report.rows_passing_source_checks += 1;
         }
         summary.distinct_valid_isins = isins.len();
+        summary.distinct_structural_symbols = keys
+            .keys()
+            .map(|(symbol, _)| symbol)
+            .collect::<HashSet<_>>()
+            .len();
+        summary.distinct_structural_listing_keys = keys.len();
         // Every otherwise usable row needs verified issue classification and an issuer/line key.
         summary.rows_requiring_crosswalk = report.rows_passing_source_checks;
         report.snapshot = Some(summary);

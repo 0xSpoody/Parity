@@ -335,73 +335,8 @@ fn transfer_bonus_split_income_correction_and_known_cutoff() {
 }
 
 #[test]
-fn derivatives_bond_nav_fx_and_temporal_marks() {
+fn bond_nav_fx_and_temporal_marks() {
     let mut a = Accounting::new(Policy::FifoV1);
-    let future = key(1);
-    let ft = terms(Asset::Future, 50, "10");
-    a.apply(&trade(1, 1, future, ft, "2", "100", "0")).unwrap();
-    a.apply(&event(
-        2,
-        2,
-        Fact::Variation {
-            key: future,
-            terms: ft,
-            settlement_price: d("105"),
-            observed_cash: d("100"),
-        },
-    ))
-    .unwrap();
-    a.apply(&trade(3, 3, future, ft, "-1", "108", "0")).unwrap();
-    assert_eq!(a.positions[&future].unsettled, 3000);
-    let future_mark = value_position(
-        future,
-        &a.positions[&future],
-        mark(future, 50, MarkKind::Settlement, "110", 4),
-    )
-    .unwrap();
-    assert_eq!(
-        (
-            future_mark.value,
-            future_mark.notional,
-            future_mark.gross_unrealized
-        ),
-        (8000, 110000, 5000)
-    );
-    a.apply(&event(
-        4,
-        4,
-        Fact::Variation {
-            key: future,
-            terms: ft,
-            settlement_price: d("110"),
-            observed_cash: d("80"),
-        },
-    ))
-    .unwrap();
-    assert_eq!(
-        (
-            a.cash[&id(50)].variation,
-            a.positions[&future].realized_net,
-            a.positions[&future].unsettled
-        ),
-        (18000, 18000, 0)
-    );
-    let option = key(2);
-    let ot = terms(Asset::Option, 50, "50");
-    a.apply(&trade(5, 5, option, ot, "-2", "3.50", "1"))
-        .unwrap();
-    a.apply(&event(
-        6,
-        6,
-        Fact::CloseContract {
-            key: option,
-            terms: ot,
-            close_price: d("0"),
-            charges: Some(d("0")),
-        },
-    ))
-    .unwrap();
-    assert_eq!(a.positions[&option].realized_net, 34900);
     let bond = key(3);
     let bt = terms(Asset::Bond, 50, "10");
     a.apply(&trade(7, 7, bond, bt, "1", "96", "0")).unwrap();
@@ -442,8 +377,6 @@ fn derivatives_bond_nav_fx_and_temporal_marks() {
         book.total(time(20), time(21)).unwrap(),
         Availability::Missing
     );
-    let future_mark = mark(future, 50, MarkKind::Settlement, "110", 10);
-    book.mark(future, future_mark, time(20), time(21)).unwrap();
     book.mark(
         bond,
         mark(bond, 50, MarkKind::DirtyBond, "98.25", 10),
@@ -486,7 +419,7 @@ fn derivatives_bond_nav_fx_and_temporal_marks() {
     .unwrap();
     assert_eq!(
         book.total(time(20), time(21)).unwrap(),
-        Availability::Available(d("552.50"))
+        Availability::Available(d("23.50"))
     );
     assert_eq!(
         book.total(time(20), time(10)).unwrap(),

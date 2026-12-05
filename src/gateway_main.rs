@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use parity_db::{gateway as g, market_data as m};
 use std::{
@@ -19,12 +19,24 @@ use uuid::Uuid;
 mod allocations;
 #[path = "gateway_cli/bench.rs"]
 mod bench;
-#[path = "gateway_cli/identity.rs"]
-mod identity;
+#[path = "gateway_cli/dev_crosswalk.rs"]
+mod dev_crosswalk;
+#[path = "gateway_cli/development.rs"]
+mod development;
+#[path = "gateway_cli/local_http.rs"]
+mod local_http;
 #[path = "gateway_cli/mobile.rs"]
 mod mobile;
+#[path = "gateway_cli/provider_history.rs"]
+mod provider_history;
 #[path = "gateway_cli/soak.rs"]
 mod soak;
+#[path = "gateway_cli/upstox.rs"]
+mod upstox;
+#[path = "gateway_cli/upstox_catalogue.rs"]
+mod upstox_catalogue;
+#[path = "gateway_cli/watchlist_references.rs"]
+mod watchlist_references;
 
 #[derive(Parser)]
 struct Cli {
@@ -36,9 +48,26 @@ struct Cli {
 enum Operation {
     Serve(Serve),
     MobileFixture(mobile::Args),
-    MobileIdentity(mobile::IdentityArgs),
-    Identity(identity::Args),
-    IdentityMigrate,
+    MobileDev(development::DevelopmentArgs),
+    DevMigrate,
+    DevMigrationManifest,
+    DevVerifyMigrations {
+        #[arg(long)]
+        allow_pending: bool,
+    },
+    DevImport(development::Import),
+    DevImportNav(development::ImportNav),
+    DevImportUpstox(development::ImportUpstox),
+    DevReviewUpstoxRequest(development::ReviewUpstoxRequest),
+    DevUpstox(upstox::Args),
+    DevProviderHistory(provider_history::Args),
+    DevCaptureUpstoxDaily(upstox::CaptureDaily),
+    DevCaptureUpstoxBenchmark(upstox::CaptureDaily),
+    DevImportUpstoxMinutes(upstox::ImportMinutes),
+    DevSyncUpstoxMinutes(upstox::SyncMinutes),
+    DevUpstoxCatalogue(upstox_catalogue::Args),
+    DevCrosswalk(dev_crosswalk::Crosswalk),
+    DevWatchlistReferences(watchlist_references::Args),
     Client(Client),
     Benchmark(bench::Benchmark),
     Soak(soak::Soak),
@@ -89,19 +118,31 @@ struct Client {
     attempts: usize,
 }
 
-fn secret() -> Result<String> {
-    std::env::var("PARITY_GATEWAY_SECRET")
-        .context("set PARITY_GATEWAY_SECRET for the isolated identity")
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
+    parity_db::catalog_acquisition::init_tracing();
     match Cli::parse().operation {
         Operation::Serve(args) => serve(args).await,
         Operation::MobileFixture(args) => mobile::run(args).await,
-        Operation::MobileIdentity(args) => mobile::run_identity(args).await,
-        Operation::Identity(args) => identity::run(args).await,
-        Operation::IdentityMigrate => identity::migrate().await,
+        Operation::MobileDev(args) => development::run(args).await,
+        Operation::DevMigrate => development::migrate().await,
+        Operation::DevMigrationManifest => development::migration_manifest(),
+        Operation::DevVerifyMigrations { allow_pending } => {
+            development::verify_migrations(allow_pending).await
+        }
+        Operation::DevImport(args) => development::import(args).await,
+        Operation::DevImportNav(args) => development::import_nav(args).await,
+        Operation::DevImportUpstox(args) => development::import_upstox(args).await,
+        Operation::DevReviewUpstoxRequest(args) => development::review_upstox_request(args).await,
+        Operation::DevUpstox(args) => upstox::run(args).await,
+        Operation::DevProviderHistory(args) => provider_history::run(args).await,
+        Operation::DevCaptureUpstoxDaily(args) => upstox::capture_daily(args).await,
+        Operation::DevCaptureUpstoxBenchmark(args) => upstox::capture_benchmark(args).await,
+        Operation::DevImportUpstoxMinutes(args) => upstox::import_minutes(args).await,
+        Operation::DevSyncUpstoxMinutes(args) => upstox::sync_minutes(args).await,
+        Operation::DevUpstoxCatalogue(args) => upstox_catalogue::run(args).await,
+        Operation::DevCrosswalk(args) => dev_crosswalk::run(args).await,
+        Operation::DevWatchlistReferences(args) => watchlist_references::run(args).await,
         Operation::Client(args) => client(args).await,
         Operation::Benchmark(args) => bench::run(args).await,
         Operation::Soak(args) => soak::run(args).await,
@@ -110,6 +151,7 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(args: Serve) -> Result<()> {
+    ensure!(args.listen.ip().is_loopback(), "loopback listener required");
     let origin = args.origin.unwrap_or_else(chrono::Utc::now);
     let pilot = g::synthetic::Synthetic::new(args.instruments, origin)?;
     let hub = g::Hub::new(pilot.directory()?, g::Limits::default())?;
@@ -127,7 +169,7 @@ async fn serve(args: Serve) -> Result<()> {
     let metrics = Arc::new(g::transport::SocketMetrics::default());
     let server = g::transport::Server {
         hub: hub.clone(),
-        identity: Arc::new(g::transport::Identity::new(&secret()?, grant)?),
+        grant,
         tls: g::transport::server_tls(&args.cert, &args.key)?,
         limits: Default::default(),
         metrics: metrics.clone(),
@@ -203,7 +245,7 @@ async fn client(args: Client) -> Result<()> {
         (1..=500).contains(&args.seconds) && (1..=10).contains(&args.attempts),
         "client limits"
     );
-    let token = secret()?;
+
     let tls = g::transport::client_tls(&args.ca)?;
     let binding = m::synthetic::binding(args.slot, Uuid::nil(), 1);
     let mut keys = vec![
@@ -230,7 +272,6 @@ async fn client(args: Client) -> Result<()> {
         let connect = g::transport::Dial::connect(
             args.server,
             &args.hostname,
-            &token,
             tls.clone(),
             Duration::from_secs(3),
         )

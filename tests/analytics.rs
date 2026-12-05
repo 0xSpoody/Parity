@@ -559,7 +559,6 @@ fn normalized_market_stream_feeds_separate_trade_and_quote_series() {
             last: 102,
             indicative: false,
             volume: Some(400),
-            interest: None,
             stats: None,
             details: Some(md::QuoteDetails {
                 last_size: Some(10),

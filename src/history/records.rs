@@ -43,7 +43,6 @@ pub enum ObservationKind {
     Index,
     Reference,
     CumulativeVolume,
-    OpenInterest,
     SessionStats,
     InstrumentStatus,
     MarketStatus,
@@ -66,7 +65,6 @@ impl ObservationKind {
             Self::Index => "index",
             Self::Reference => "reference",
             Self::CumulativeVolume => "cumulative_volume",
-            Self::OpenInterest => "open_interest",
             Self::SessionStats => "session_stats",
             Self::InstrumentStatus => "instrument_status",
             Self::MarketStatus => "market_status",
@@ -100,7 +98,6 @@ pub enum Payload {
         last: i64,
         indicative: bool,
         volume: Option<i64>,
-        interest: Option<i64>,
         stats: Option<SessionStats>,
         details: Option<QuoteDetails>,
         depth: Option<BookImage>,
@@ -110,7 +107,6 @@ pub enum Payload {
         bid: Option<Level>,
         ask: Option<Level>,
         volume: Option<i64>,
-        interest: Option<i64>,
     },
     BestBidAsk {
         bid: Option<Level>,
@@ -133,9 +129,6 @@ pub enum Payload {
         value: i64,
     },
     CumulativeVolume {
-        value: i64,
-    },
-    OpenInterest {
         value: i64,
     },
     SessionStats {
@@ -181,7 +174,6 @@ impl Payload {
                 last: q.last,
                 indicative: q.indicative,
                 volume: q.volume,
-                interest: q.interest,
                 stats: q.stats,
                 details: q.details,
                 depth: q.depth.map(|(bids, asks)| image(bids, asks)).transpose()?,
@@ -191,13 +183,11 @@ impl Payload {
                 bid,
                 ask,
                 volume,
-                interest,
             } => Self::QuoteSnapshot {
                 last,
                 bid,
                 ask,
                 volume,
-                interest,
             },
             Observation::BestBidAsk { bid, ask } => Self::BestBidAsk { bid, ask },
             Observation::DepthSnapshot { kind, bids, asks } => Self::DepthSnapshot {
@@ -216,7 +206,6 @@ impl Payload {
                 _ => Self::LastPrice { price: value },
             },
             Observation::CumulativeVolume(value) => Self::CumulativeVolume { value },
-            Observation::OpenInterest(value) => Self::OpenInterest { value },
             Observation::SessionStats(stats) => Self::SessionStats { stats },
             Observation::InstrumentStatus(status) => Self::InstrumentStatus { status },
             Observation::Session { number } => Self::Session { number },

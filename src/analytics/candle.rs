@@ -297,7 +297,6 @@ pub struct MarketStats {
     pub high: Option<i64>,
     pub low: Option<i64>,
     pub volume: Option<i64>,
-    pub interest: Option<i64>,
     pub precision: Precision,
     pub fresh: bool,
 }
@@ -317,7 +316,6 @@ impl MarketStats {
             high: quote.statistics.high,
             low: quote.statistics.low,
             volume: quote.volume,
-            interest: quote.open_interest,
             precision: quote.precision,
             fresh: quote.last_price_fresh,
         }

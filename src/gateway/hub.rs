@@ -22,6 +22,8 @@ pub const VERSION: u32 = 1;
 pub const MAX_INBOUND: usize = 24 * 1024;
 pub const MAX_OUTBOUND: usize = 128 * 1024;
 pub const MAX_SUBSCRIPTIONS: usize = 200;
+// The largest packed withdrawal list is 200 three-byte dictionary keys.
+const MAX_FRAME_OVERHEAD: usize = 1024;
 pub const INITIAL: u32 = 1;
 pub const UPDATES: u32 = 2;
 pub const RESYNC: u32 = 3;
@@ -59,12 +61,22 @@ pub struct Grant {
     allowed: HashSet<Key>,
     deadline: Instant,
     revoked: AtomicBool,
+    authority_lease: Option<Mutex<Instant>>,
+    delegated: Option<HashMap<Key, Arc<Grant>>>,
 }
 
 impl Grant {
     pub fn isolated(
         allowed: impl IntoIterator<Item = Key>,
         duration: Duration,
+    ) -> Result<Arc<Self>> {
+        Self::create(allowed, duration, None)
+    }
+
+    pub(crate) fn create(
+        allowed: impl IntoIterator<Item = Key>,
+        duration: Duration,
+        authority_lease: Option<Instant>,
     ) -> Result<Arc<Self>> {
         let mut keys = HashSet::new();
         for key in allowed {
@@ -83,7 +95,43 @@ impl Grant {
             allowed: keys,
             deadline,
             revoked: AtomicBool::new(false),
+            authority_lease: authority_lease.map(Mutex::new),
+            delegated: None,
         }))
+    }
+
+    pub(crate) fn combine(grants: &[Arc<Self>], duration: Duration) -> Result<Arc<Self>> {
+        let mut delegated = HashMap::new();
+        for grant in grants {
+            ensure!(
+                grant.authority_lease.is_some(),
+                "multiplex requires independently leased grants"
+            );
+            for &key in &grant.allowed {
+                ensure!(
+                    delegated.len() < MAX_SUBSCRIPTIONS
+                        && delegated.insert(key, grant.clone()).is_none(),
+                    "duplicate or excessive multiplex entitlement"
+                );
+            }
+        }
+        let mut combined = Self::create(delegated.keys().copied(), duration, None)?;
+        Arc::get_mut(&mut combined).expect("new grant").delegated = Some(delegated);
+        Ok(combined)
+    }
+
+    fn multiplexed(&self) -> bool {
+        self.delegated.is_some()
+    }
+
+    pub(crate) fn database_backed(&self) -> bool {
+        self.authority_lease.is_some() || self.multiplexed()
+    }
+
+    fn permits_slot(&self, key: &Key, now: Instant) -> bool {
+        self.delegated
+            .as_ref()
+            .is_none_or(|items| items.get(key).is_some_and(|grant| grant.live(now)))
     }
 
     pub fn revoke(&self) {
@@ -91,7 +139,24 @@ impl Grant {
     }
 
     pub(crate) fn live(&self, now: Instant) -> bool {
-        now < self.deadline && !self.revoked.load(Ordering::Acquire)
+        now < self.deadline
+            && !self.revoked.load(Ordering::Acquire)
+            && self
+                .authority_lease
+                .as_ref()
+                .is_none_or(|lease| lease.lock().is_ok_and(|until| now < *until))
+    }
+
+    pub(crate) fn renew_authority(&self, until: Instant) -> bool {
+        self.authority_lease.as_ref().is_some_and(|lease| {
+            lease.lock().is_ok_and(|mut prior| {
+                if Instant::now() >= *prior || self.revoked.load(Ordering::Acquire) {
+                    return false;
+                }
+                *prior = until;
+                true
+            })
+        })
     }
 }
 
@@ -138,6 +203,20 @@ struct Mailbox {
 }
 
 impl Mailbox {
+    fn remove_slots(&mut self, removed: &[u32]) {
+        self.ordered.retain(|_, item| {
+            if removed.contains(&item.slot) {
+                self.bytes -= item.bytes.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.latest.retain(|slot, _| !removed.contains(slot));
+        self.since = self.ordered.first_key_value().map(|(_, item)| item.queued);
+        self.deadline_notified = false;
+    }
+
     fn evict_display(&mut self) -> Option<usize> {
         let (&key, _) = self.ordered.iter().find(|(_, item)| item.replaceable)?;
         let item = self.ordered.remove(&key).expect("selected mailbox slot");
@@ -175,7 +254,9 @@ impl Mailbox {
         let mut items = Vec::with_capacity(self.ordered.len().min(budget));
         let mut encoded = 0;
         while let Some((&key, item)) = self.ordered.first_key_value() {
-            if items.len() == budget || encoded + item.bytes.len() + 5 > MAX_OUTBOUND - 256 {
+            if items.len() == budget
+                || encoded + item.bytes.len() + 5 > MAX_OUTBOUND - MAX_FRAME_OVERHEAD
+            {
                 break;
             }
             let item = self.ordered.pop_first().unwrap().1;
@@ -208,8 +289,9 @@ struct Connection {
     catalog_version: i64,
     revision: u64,
     sequence: u64,
-    control: Option<wire::Envelope>,
+    control: Option<(wire::Envelope, Vec<u32>)>,
     control_bytes: usize,
+    withdrawn: Vec<u32>,
     mail: Mailbox,
     ended: Option<StatusCode>,
 }
@@ -223,6 +305,8 @@ impl Connection {
 #[derive(Default)]
 struct Current {
     snapshot: Option<wire::Record>,
+    previous_completed: Option<wire::Record>,
+    provisional_candles: bool,
     candle: Option<(chrono::DateTime<chrono::Utc>, u64)>,
     book_synchronized: bool,
     status: Option<wire::Record>,
@@ -271,6 +355,28 @@ type StateGuard<'a> = super::profile::Guard<'a, State>;
 type StateGuard<'a> = MutexGuard<'a, State>;
 
 impl State {
+    fn withdraw_slots(&mut self, id: Uuid, client: &mut Connection, now: Instant) {
+        if !client.grant.multiplexed() {
+            return;
+        }
+        let begin = client.withdrawn.len();
+        client.keys.retain(|slot| {
+            let entry = &self.directory.entries[*slot as usize];
+            if client.grant.permits_slot(&entry.key, now) {
+                return true;
+            }
+            client.withdrawn.push(*slot);
+            self.postings[*slot as usize].remove(&id);
+            self.metrics.active_subscriptions -= 1;
+            false
+        });
+        if begin < client.withdrawn.len() {
+            let before = client.mail.bytes;
+            client.mail.remove_slots(&client.withdrawn[begin..]);
+            self.metrics.retained_bytes -= before - client.mail.bytes;
+        }
+    }
+
     fn unsubscribe(&mut self, id: Uuid, client: &mut Connection) {
         for slot in client.keys.drain(..) {
             self.postings[slot as usize].remove(&id);
@@ -279,6 +385,7 @@ impl State {
         self.metrics.retained_bytes -= client.bytes();
         client.control = None;
         client.control_bytes = 0;
+        client.withdrawn.clear();
         client.mail.clear();
     }
 
@@ -423,6 +530,23 @@ impl Hub {
         self.state().directory.by_key.contains_key(&key)
     }
 
+    pub fn subscriber_count(&self, key: Key) -> usize {
+        let state = self.operation(Operation::Poll);
+        state.directory.by_key.get(&key).map_or(0, |slot| {
+            state.postings[*slot as usize]
+                .iter()
+                .filter(|id| {
+                    state.connections.get(id).is_some_and(|session| {
+                        let now = Instant::now();
+                        session.ended.is_none()
+                            && session.grant.live(now)
+                            && session.grant.permits_slot(&key, now)
+                    })
+                })
+                .count()
+        })
+    }
+
     pub fn isolated(&self) -> bool {
         self.state().directory.is_synthetic()
     }
@@ -490,6 +614,7 @@ impl Hub {
                 sequence: 0,
                 control: None,
                 control_bytes: 0,
+                withdrawn: Vec::new(),
                 mail: Mailbox::default(),
                 ended: None,
             },
@@ -541,6 +666,7 @@ impl Hub {
             state.fence(StatusCode::CatalogChanged);
             anyhow::bail!("catalog generation expired");
         }
+        let provisional = matches!(&update, Update::ProvisionalCandle { .. });
         let projection = match Projection::new(&state.directory, update) {
             Ok(Some(p)) => p,
             Ok(None) => {
@@ -557,6 +683,7 @@ impl Hub {
         #[cfg(feature = "gateway-profile")]
         let start = sampled.then(Instant::now);
         let slot = projection.slot as usize;
+        let scoped_key = state.directory.entries[slot].key;
         let record = wire::Record {
             key: projection.slot + 1,
             data: Some(projection.data),
@@ -567,6 +694,7 @@ impl Hub {
             projection.snapshot,
             projection.candle_start,
             projection.candle_revision,
+            provisional,
         ) {
             Ok(false) => return Ok(()),
             Ok(true) => (),
@@ -600,6 +728,10 @@ impl Hub {
                 .expect("posting with no live client");
             if !client.grant.live(now) {
                 retire.push((*id, StatusCode::EntitlementEnded));
+                continue;
+            }
+            if !client.grant.permits_slot(&scoped_key, now) {
+                client.notify.notify_one();
                 continue;
             }
             metrics.logical_deliveries += 1;
@@ -791,27 +923,49 @@ fn overflow(
     }
 }
 
-// A current view retains one newest candle per registered timeframe and one
-// status. Older corrections still go to subscribers in order.
+// Provisional feeds retain one completed interval alongside the newest active image.
 fn apply_current(
     current: &mut Current,
     record: &wire::Record,
     snapshot: Option<Data>,
     candle_start: Option<chrono::DateTime<chrono::Utc>>,
     revision: Option<u64>,
+    provisional: bool,
 ) -> Result<bool> {
     let data = record.data.as_ref().expect("projection data");
     let mut replace = true;
     match data {
         Data::Active(_) | Data::Completed(_) | Data::Correction(_) => {
             let (start, revision) = (candle_start.unwrap(), revision.unwrap());
-            if let Some((last, version)) = current.candle {
-                if start == last && revision <= version {
+            if current
+                .candle
+                .is_some_and(|(last, version)| start == last && revision <= version)
+            {
+                return Ok(false);
+            }
+            current.provisional_candles |= provisional;
+            if provisional && let Data::Completed(next) = data {
+                if current.previous_completed.as_ref().is_some_and(|row| {
+                    matches!(&row.data, Some(Data::Completed(prior)) if prior.start == next.start && prior.revision >= next.revision)
+                }) {
                     return Ok(false);
                 }
-                if start < last {
-                    return Ok(matches!(data, Data::Correction(_) | Data::Completed(_)));
+                if current.previous_completed.as_ref().is_none_or(|row| {
+                    let at = |stamp: &wire::Stamp| (stamp.seconds, stamp.nanos);
+                    matches!(&row.data, Some(Data::Completed(prior)) if prior.start.as_ref().map(at) <= next.start.as_ref().map(at))
+                }) {
+                    current.previous_completed = Some(record.clone());
                 }
+            }
+            if provisional && let Data::Active(next) = data
+                && current.previous_completed.as_ref().is_some_and(|row| {
+                    matches!(&row.data, Some(Data::Completed(prior)) if prior.start == next.start)
+                })
+            {
+                return Ok(false);
+            }
+            if current.candle.is_some_and(|(last, _)| start < last) {
+                return Ok(matches!(data, Data::Correction(_) | Data::Completed(_)));
             }
             current.candle = Some((start, revision));
         }
@@ -877,8 +1031,16 @@ fn apply_current(
             current.status = Some(record.clone());
             if s.code == StatusCode::UpstreamReset as u32 {
                 current.snapshot = None;
+                current.previous_completed = None;
                 current.candle = None;
                 current.trade_sequence = None;
+            } else if current.provisional_candles {
+                current.snapshot = None;
+                if s.code != StatusCode::UpstreamGap as u32
+                    && s.code != StatusCode::UpstreamStale as u32
+                {
+                    current.previous_completed = None;
+                }
             }
             current.book_synchronized = false;
             current.book = None;
@@ -909,6 +1071,38 @@ pub struct Outbound {
     pub envelope: wire::Envelope,
     pub queue_age: Duration,
     pub quote_age: Option<Duration>,
+    record_slots: Vec<u32>,
+}
+
+impl Outbound {
+    fn redact(&mut self, removed: Vec<u32>) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        self.envelope.records.retain(|_| {
+            let keep = !removed.contains(&self.record_slots[index]);
+            index += 1;
+            keep
+        });
+        self.record_slots.retain(|slot| !removed.contains(slot));
+        if self.envelope.kind == INITIAL {
+            self.envelope.dictionary.retain(|entry| {
+                if removed.contains(&(entry.key - 1)) {
+                    self.envelope
+                        .withheld
+                        .push(entry.selector.clone().expect("dictionary selector"));
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            self.envelope
+                .withdrawals
+                .extend(removed.into_iter().map(|slot| slot + 1));
+        }
+    }
 }
 
 impl Session {
@@ -965,6 +1159,9 @@ impl Session {
             state.fail(self.id, client, StatusCode::EntitlementEnded);
             return Err(StatusCode::EntitlementEnded);
         }
+        if client.grant.multiplexed() && !cmd.selective_revocation {
+            return Err(StatusCode::Unsupported);
+        }
         if client.revision.checked_add(1) != Some(cmd.revision) || client.control.is_some() {
             return Err(StatusCode::InvalidRevision);
         }
@@ -990,16 +1187,32 @@ impl Session {
         let mut initial = self.envelope(state, client, INITIAL);
         initial.revision = cmd.revision;
         initial.sequence = 0;
-        for &slot in &selected {
-            initial
-                .dictionary
-                .push(state.directory.entries[slot as usize].dictionary(slot));
+        let multiplexed = client.grant.multiplexed();
+        let mut record_slots = Vec::new();
+        selected.retain(|&slot| {
+            let entry = &state.directory.entries[slot as usize];
+            if !client.grant.permits_slot(&entry.key, now) {
+                initial.withheld.push(entry.key.selector());
+                return false;
+            }
+            initial.dictionary.push(entry.dictionary(slot));
             let current = &state.current[slot as usize];
-            for item in [current.snapshot.as_ref(), current.status.as_ref()]
-                .into_iter()
-                .flatten()
+            let completed = current
+                .previous_completed
+                .as_ref()
+                .filter(|item| current.snapshot.as_ref() != Some(*item));
+            for item in [
+                completed,
+                current.snapshot.as_ref(),
+                current.status.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 initial.records.push(self.hub.codec.encode_record(item));
+                if multiplexed {
+                    record_slots.push(slot);
+                }
             }
             if current.snapshot.is_none()
                 && current.status.is_none()
@@ -1011,8 +1224,12 @@ impl Session {
                         key: slot + 1,
                         data: Some(Data::Status(status(StatusCode::UpstreamStale, None))),
                     }));
+                if multiplexed {
+                    record_slots.push(slot);
+                }
             }
-        }
+            true
+        });
         let bytes = initial.encoded_len();
         if bytes > MAX_OUTBOUND
             || bytes > self.hub.limits.mailbox_bytes
@@ -1032,7 +1249,7 @@ impl Session {
         state.metrics.queue_high_bytes = state.metrics.queue_high_bytes.max(bytes);
         client.keys = selected;
         client.control_bytes = bytes;
-        client.control = Some(initial);
+        client.control = Some((initial, record_slots));
         client.notify.notify_one();
         Ok(())
     }
@@ -1062,6 +1279,58 @@ impl Session {
         self.hub.codec.encode_envelope(envelope)
     }
 
+    /// The last authorization check is the handoff to the transport. Once
+    /// handed off, a frame can already be in TLS buffers or on the wire.
+    pub fn seal(&self, outbound: &mut Outbound) -> Result<Option<Bytes>> {
+        loop {
+            let bytes = self.encode(&outbound.envelope)?;
+            if outbound.envelope.kind == RESYNC {
+                return Ok(Some(bytes));
+            }
+            let mut state = self.hub.state();
+            let now = Instant::now();
+            let Some(client) = state.connections.get(&self.id) else {
+                return Ok(None);
+            };
+            if !state.healthy
+                || !state.directory.valid(now)
+                || client.ended.is_some()
+                || !client.grant.live(now)
+                || client.epoch != state.directory.generation
+                || outbound.envelope.revision != client.revision
+            {
+                return Ok(None);
+            }
+            if !client.grant.multiplexed() {
+                return Ok(Some(bytes));
+            }
+            let permitted = |slot: u32| {
+                client.keys.binary_search(&slot).is_ok()
+                    && client
+                        .grant
+                        .permits_slot(&state.directory.entries[slot as usize].key, now)
+            };
+            if outbound.record_slots.iter().copied().all(permitted)
+                && outbound
+                    .envelope
+                    .dictionary
+                    .iter()
+                    .all(|entry| permitted(entry.key - 1))
+            {
+                return Ok(Some(bytes));
+            }
+            let mut client = state.connections.remove(&self.id).expect("live session");
+            state.withdraw_slots(self.id, &mut client, now);
+            let removed = std::mem::take(&mut client.withdrawn);
+            state.connections.insert(self.id, client);
+            ensure!(
+                !removed.is_empty(),
+                "stale or subsequently dispatched gateway frame"
+            );
+            outbound.redact(removed);
+        }
+    }
+
     pub fn poll(&self, force: bool) -> Option<Outbound> {
         let mut state = self.hub.operation(Operation::Poll);
         let mut client = state.connections.remove(&self.id)?;
@@ -1088,21 +1357,32 @@ impl Session {
             envelope,
             queue_age: Duration::ZERO,
             quote_age: None,
+            record_slots: Vec::new(),
         };
         if let Some(reason) = client.ended {
             let mut frame = self.envelope(state, client, RESYNC);
             frame.reason = reason as u32;
             return Some(response(frame));
         }
-        if let Some(frame) = client.control.take() {
+        state.withdraw_slots(self.id, client, now);
+        if let Some((frame, record_slots)) = client.control.take() {
             state.metrics.retained_bytes -= std::mem::take(&mut client.control_bytes);
-            return Some(response(frame));
+            let mut output = response(frame);
+            output.record_slots = record_slots;
+            output.redact(std::mem::take(&mut client.withdrawn));
+            return Some(output);
         }
-        let since = client.mail.since?;
+        if client.mail.since.is_none() && client.withdrawn.is_empty() {
+            return None;
+        }
         if !force
+            && client.withdrawn.is_empty()
             && client.mail.ordered.len() < self.hub.limits.batch_rows
             && client.mail.ordered.values().all(|item| item.replaceable)
-            && now.duration_since(since) < self.batch_limit(&client.mail)
+            && client
+                .mail
+                .since
+                .is_some_and(|since| now.duration_since(since) < self.batch_limit(&client.mail))
         {
             return None;
         }
@@ -1111,7 +1391,12 @@ impl Session {
         state.metrics.retained_bytes -= before - client.mail.bytes;
         client.sequence += 1;
         let mut envelope = self.envelope(state, client, UPDATES);
-        let oldest = records.iter().map(|record| record.queued).min()?;
+        let oldest = records
+            .iter()
+            .map(|record| record.queued)
+            .min()
+            .unwrap_or(now);
+        let mut record_slots = Vec::new();
         let mut quote_age = None::<Duration>;
         for record in records {
             if let Some(source) = record.source {
@@ -1119,12 +1404,18 @@ impl Session {
                 quote_age = Some(quote_age.map_or(age, |p| p.max(age)));
             }
             envelope.records.push(record.bytes);
+            if client.grant.multiplexed() {
+                record_slots.push(record.slot);
+            }
         }
-        Some(Outbound {
+        let mut output = Outbound {
             envelope,
             queue_age: now.duration_since(oldest),
             quote_age,
-        })
+            record_slots,
+        };
+        output.redact(std::mem::take(&mut client.withdrawn));
+        Some(output)
     }
 
     pub(crate) fn batch_wait(&self) -> Option<Duration> {

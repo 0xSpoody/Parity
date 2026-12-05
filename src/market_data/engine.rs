@@ -116,7 +116,6 @@ impl Entry {
                 ask: None,
                 best_fresh: false,
                 volume: None,
-                open_interest: None,
                 statistics: SessionStats::default(),
                 status: None,
                 times: None,
@@ -957,10 +956,8 @@ fn apply_observation(
             if !image.indicative {
                 precision.check_price(image.last)?;
             }
-            for quantity in [image.volume, image.interest].into_iter().flatten() {
-                if quantity < 0 {
-                    return Err(Fault::InvalidNumber);
-                }
+            if image.volume.is_some_and(|quantity| quantity < 0) {
+                return Err(Fault::InvalidNumber);
             }
             if image
                 .volume
@@ -974,8 +971,6 @@ fn apply_observation(
                     details.last_size,
                     details.total_bid_size,
                     details.total_ask_size,
-                    details.interest_high,
-                    details.interest_low,
                 ]
                 .into_iter()
                 .flatten()
@@ -983,13 +978,6 @@ fn apply_observation(
                     if quantity < 0 {
                         return Err(Fault::InvalidNumber);
                     }
-                }
-                if details
-                    .interest_high
-                    .zip(details.interest_low)
-                    .is_some_and(|(high, low)| high < low)
-                {
-                    return Err(Fault::InvalidNumber);
                 }
             }
             if let Some(stats) = image.stats {
@@ -1012,7 +1000,6 @@ fn apply_observation(
             }
             q.last_price = Some(image.last);
             q.volume = image.volume.or(q.volume);
-            q.open_interest = image.interest.or(q.open_interest);
         }
         Observation::Trade { price, size } => {
             if !capabilities.trades {
@@ -1038,13 +1025,12 @@ fn apply_observation(
             bid,
             ask,
             volume,
-            interest,
         } => {
             best(bid, ask)?;
             if let Some(price) = last {
                 precision.check_price(price)?;
             }
-            for size in [volume, interest].into_iter().flatten() {
+            if let Some(size) = volume {
                 precision.check_quantity(size)?;
             }
             if volume.zip(q.volume).is_some_and(|(new, old)| new < old) {
@@ -1055,9 +1041,6 @@ fn apply_observation(
             q.ask = ask;
             if volume.is_some() {
                 q.volume = volume;
-            }
-            if interest.is_some() {
-                q.open_interest = interest;
             }
         }
         Observation::DepthSnapshot { kind, bids, asks } => {
@@ -1094,9 +1077,6 @@ fn apply_observation(
                 return Err(Fault::InvalidNumber);
             }
             q.volume = Some(precision.check_quantity(volume)?);
-        }
-        Observation::OpenInterest(interest) => {
-            q.open_interest = Some(precision.check_quantity(interest)?)
         }
         Observation::SessionStats(stats) => {
             for price in [stats.open, stats.high, stats.low, stats.previous_close]

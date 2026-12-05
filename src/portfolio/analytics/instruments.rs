@@ -168,92 +168,6 @@ pub fn portfolio_duration(holdings: &[DurationHolding]) -> Analysis<f64> {
     ratio(weighted.value()?, value.value()?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CashPayoff {
-    Call,
-    Put,
-    Future,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ExpirySettlement {
-    pub specification: Uuid,
-    pub settlement_evidence: Uuid,
-    pub convention: CashPayoff,
-    pub underlying: Decimal,
-    /// Strike for options or the last verified reference settlement for futures.
-    pub reference: Decimal,
-    pub signed_units: Decimal,
-    pub multiplier: Decimal,
-    pub currency: ReportingCurrency,
-}
-
-impl ExpirySettlement {
-    pub fn payoff(self) -> Analysis<Decimal> {
-        self.currency.validate()?;
-        if self.specification.is_nil()
-            || self.settlement_evidence.is_nil()
-            || self.multiplier.coefficient <= 0
-        {
-            return Err(Issue::Incomplete);
-        }
-        let scale = self.underlying.scale.max(self.reference.scale);
-        let underlying = exact(self.underlying, scale)?;
-        let reference = exact(self.reference, scale)?;
-        let intrinsic = match self.convention {
-            CashPayoff::Call => sub(underlying, reference)?.max(0),
-            CashPayoff::Put => sub(reference, underlying)?.max(0),
-            CashPayoff::Future => sub(underlying, reference)?,
-        };
-        Ok(Decimal::new(
-            product(
-                &[
-                    Decimal::new(intrinsic, scale),
-                    self.signed_units,
-                    self.multiplier,
-                ],
-                self.currency.scale,
-            )?,
-            self.currency.scale,
-        ))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct UnderlyingReference {
-    pub contract_specification: Uuid,
-    pub underlying: Uuid,
-    pub mark: crate::portfolio::Mark,
-    pub signed_contract_units: Decimal,
-    pub multiplier: Decimal,
-}
-
-impl UnderlyingReference {
-    /// Signed underlying contract notional, in its original quotation currency.
-    pub fn notional(self, at: DateTime<Utc>, known: DateTime<Utc>, scale: u8) -> Analysis<Decimal> {
-        let mark = self.mark;
-        if self.contract_specification.is_nil()
-            || self.underlying.is_nil()
-            || self.underlying != mark.instrument
-            || self.multiplier.coefficient <= 0
-            || mark.recorded_at > known
-            || mark.effective_at > at
-        {
-            return Err(Issue::Incompatible);
-        }
-        if mark.fresh_until < at {
-            return Err(Issue::Stale);
-        }
-        Ok(Decimal::new(
-            product(
-                &[self.signed_contract_units, self.multiplier, mark.price],
-                scale,
-            )?,
-            scale,
-        ))
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct ObservedEncumbrance {
     pub account: Account,
@@ -313,94 +227,6 @@ pub fn financing_exposure(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SensitivityKind {
-    Delta,
-    Gamma,
-    Vega,
-    Theta,
-    Rho,
-    DeltaAdjustedExposure,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Sensitivity {
-    pub contract: Uuid,
-    pub specification: Uuid,
-    pub underlying: Uuid,
-    pub model: Uuid,
-    pub evidence: Uuid,
-    pub unit: Uuid,
-    pub kind: SensitivityKind,
-    pub currency: Uuid,
-    pub observed_at: DateTime<Utc>,
-    pub recorded_at: DateTime<Utc>,
-    pub valid_until: DateTime<Utc>,
-    pub per_quote_unit: f64,
-    pub signed_quantity: Decimal,
-    pub multiplier: Decimal,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SensitivityBucket {
-    pub kind: SensitivityKind,
-    pub underlying: Uuid,
-    pub model: Uuid,
-    pub unit: Uuid,
-    pub currency: Uuid,
-}
-
-pub fn aggregate_sensitivities(
-    observations: &[Sensitivity],
-    as_of: DateTime<Utc>,
-    known: DateTime<Utc>,
-) -> Analysis<BTreeMap<SensitivityBucket, f64>> {
-    if observations.len() > MAX_SAMPLES {
-        return Err(Issue::Limit);
-    }
-    let mut groups = BTreeMap::<SensitivityBucket, Sum>::new();
-    let mut identities = HashSet::new();
-    for x in observations {
-        if [
-            x.contract,
-            x.specification,
-            x.underlying,
-            x.model,
-            x.evidence,
-            x.unit,
-            x.currency,
-        ]
-        .iter()
-        .any(Uuid::is_nil)
-            || x.multiplier.coefficient <= 0
-            || x.observed_at > as_of
-            || x.recorded_at > known
-        {
-            return Err(Issue::Incompatible);
-        }
-        if x.valid_until < as_of {
-            return Err(Issue::Stale);
-        }
-        if !identities.insert((x.contract, x.specification, x.kind, x.unit, x.model)) {
-            return Err(Issue::Conflict);
-        }
-        let key = SensitivityBucket {
-            kind: x.kind,
-            underlying: x.underlying,
-            model: x.model,
-            unit: x.unit,
-            currency: x.currency,
-        };
-        groups.entry(key).or_default().add(finite(
-            x.per_quote_unit * decimal(x.signed_quantity)? * decimal(x.multiplier)?,
-        )?);
-    }
-    groups
-        .into_iter()
-        .map(|(key, value)| Ok((key, value.value()?)))
-        .collect()
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Classification {
     pub instrument: Uuid,
@@ -414,7 +240,6 @@ pub struct Classification {
     pub geography: Option<Uuid>,
     pub counterparty: Option<Uuid>,
     pub maturity: Option<NaiveDate>,
-    pub expiry: Option<NaiveDate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -423,8 +248,6 @@ pub enum ExposureClass {
     Fund,
     Trust,
     FixedIncome,
-    Future,
-    Option,
     Cash,
 }
 
@@ -435,8 +258,6 @@ impl From<Asset> for ExposureClass {
             Asset::FundNav => Self::Fund,
             Asset::Trust => Self::Trust,
             Asset::Bond => Self::FixedIncome,
-            Asset::Future => Self::Future,
-            Asset::Option => Self::Option,
         }
     }
 }
@@ -450,10 +271,7 @@ pub struct ExposureLine {
     pub classification: Option<Classification>,
     pub economic: i128,
     pub market: Option<i128>,
-    pub contract_notional: Option<i128>,
-    pub premium: Option<i128>,
     pub invested_basis: i128,
-    pub derivative_cash: i128,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -463,11 +281,7 @@ pub struct ExposureTotal {
     pub gross_market: i128,
     pub long_market: i128,
     pub short_market: i128,
-    pub contract_notional: i128,
-    pub gross_contract_notional: i128,
-    pub premium: i128,
     pub invested_basis: i128,
-    pub derivative_cash: i128,
     pub liabilities: i128,
     pub missing_market: usize,
 }
@@ -476,16 +290,7 @@ impl ExposureTotal {
     fn add(&mut self, row: ExposureLine) -> Analysis<()> {
         self.economic = sum(self.economic, row.economic)?;
         self.liabilities = sum(self.liabilities, sub(0, row.economic.min(0))?)?;
-        self.premium = sum(self.premium, row.premium.unwrap_or_default())?;
         self.invested_basis = sum(self.invested_basis, row.invested_basis)?;
-        self.derivative_cash = sum(self.derivative_cash, row.derivative_cash)?;
-        if let Some(notional) = row.contract_notional {
-            self.contract_notional = sum(self.contract_notional, notional)?;
-            self.gross_contract_notional = sum(
-                self.gross_contract_notional,
-                notional.checked_abs().ok_or(Issue::Overflow)?,
-            )?;
-        }
         if let Some(signed) = row.market {
             self.net_market = sum(self.net_market, signed)?;
             self.long_market = sum(self.long_market, signed.max(0))?;
@@ -513,7 +318,6 @@ pub struct Exposure {
     pub by_geography: BTreeMap<Option<Uuid>, ExposureTotal>,
     pub by_counterparty: BTreeMap<Option<Uuid>, ExposureTotal>,
     pub by_maturity: BTreeMap<Option<NaiveDate>, ExposureTotal>,
-    pub by_expiry: BTreeMap<Option<NaiveDate>, ExposureTotal>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -644,11 +448,6 @@ pub fn exposures(snapshot: &HistoricalValuation, classes: &[Classification]) -> 
             let from = position.terms.currency;
             let get = |amount| convert(amount, position.terms.money_scale, from);
             let economic = get(value.value)?;
-            let market = match class {
-                ExposureClass::Option => None,
-                ExposureClass::Future => Some(get(value.notional)?),
-                _ => Some(economic),
-            };
             lines.push(ExposureLine {
                 account: book.scope.account,
                 key: Some(key),
@@ -656,21 +455,12 @@ pub fn exposures(snapshot: &HistoricalValuation, classes: &[Classification]) -> 
                 class,
                 classification: chosen.get(&key.instrument).copied(),
                 economic,
-                market,
-                contract_notional: (class == ExposureClass::Future)
-                    .then_some(market.unwrap_or_default()),
-                premium: (class == ExposureClass::Option).then_some(economic),
-                invested_basis: if class == ExposureClass::Future {
-                    0
-                } else {
-                    get(position.net_basis()?)?
-                },
-                derivative_cash: 0,
+                market: Some(economic),
+                invested_basis: get(position.net_basis()?)?,
             });
         }
         for (&from, cash) in &book.accounting.cash {
             let economic = convert(cash.balance, cash.scale, from)?;
-            let variation = convert(cash.variation, cash.scale, from)?;
             lines.push(ExposureLine {
                 account: book.scope.account,
                 key: None,
@@ -679,10 +469,7 @@ pub fn exposures(snapshot: &HistoricalValuation, classes: &[Classification]) -> 
                 classification: None,
                 economic,
                 market: Some(0),
-                contract_notional: None,
-                premium: None,
                 invested_basis: 0,
-                derivative_cash: variation,
             });
         }
     }
@@ -699,7 +486,6 @@ pub fn exposures(snapshot: &HistoricalValuation, classes: &[Classification]) -> 
         by_geography: BTreeMap::new(),
         by_counterparty: BTreeMap::new(),
         by_maturity: BTreeMap::new(),
-        by_expiry: BTreeMap::new(),
     };
     for &row in &result.lines {
         result.total.add(row)?;
@@ -738,13 +524,6 @@ pub fn exposures(snapshot: &HistoricalValuation, classes: &[Classification]) -> 
             result
                 .by_maturity
                 .entry(row.classification.and_then(|x| x.maturity))
-                .or_default()
-                .add(row)?;
-        }
-        if matches!(row.class, ExposureClass::Future | ExposureClass::Option) {
-            result
-                .by_expiry
-                .entry(row.classification.and_then(|x| x.expiry))
                 .or_default()
                 .add(row)?;
         }
@@ -835,7 +614,6 @@ pub struct ScenarioResult {
     pub net_market: f64,
     pub instrument_concentration: Analysis<f64>,
     pub unsupported_lines: usize,
-    pub uses_linear_derivatives: bool,
 }
 
 pub fn scenario(exposure: &Exposure, scenario: Scenario<'_>) -> Analysis<ScenarioResult> {
@@ -862,7 +640,6 @@ pub fn scenario(exposure: &Exposure, scenario: Scenario<'_>) -> Analysis<Scenari
         Sum::default(),
     );
     let mut unsupported_lines = 0;
-    let mut uses_linear_derivatives = false;
     let mut groups = BTreeMap::<Uuid, Sum>::new();
     for row in &exposure.lines {
         let id = row.key.map(|key| key.instrument);
@@ -911,10 +688,7 @@ pub fn scenario(exposure: &Exposure, scenario: Scenario<'_>) -> Analysis<Scenari
         if price < 0.0 {
             return Err(Issue::OutsideDomain);
         }
-        let value = if row.class == ExposureClass::Future {
-            uses_linear_derivatives |= price != 1.0 && weights != 0.0;
-            local + market * (price - 1.0)
-        } else if row.class == ExposureClass::Option || row.class == ExposureClass::Cash {
+        let value = if row.class == ExposureClass::Cash {
             local
         } else {
             local * price
@@ -955,6 +729,5 @@ pub fn scenario(exposure: &Exposure, scenario: Scenario<'_>) -> Analysis<Scenari
         net_market: finite(long.value()? - short.value()?)?,
         instrument_concentration,
         unsupported_lines,
-        uses_linear_derivatives,
     })
 }

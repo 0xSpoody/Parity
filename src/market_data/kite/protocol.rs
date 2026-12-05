@@ -17,38 +17,22 @@ pub enum Mode {
 #[serde(rename_all = "snake_case")]
 pub enum Segment {
     Nse = 1,
-    Nfo = 2,
-    Cds = 3,
     Bse = 4,
-    Bfo = 5,
-    Bcd = 6,
-    Mcx = 7,
     Index = 9,
-    Nco = 12,
 }
 
 impl Segment {
     pub fn from_token(token: u32) -> Result<Self> {
         match token.to_le_bytes()[0] {
             1 => Ok(Self::Nse),
-            2 => Ok(Self::Nfo),
-            3 => Ok(Self::Cds),
             4 => Ok(Self::Bse),
-            5 => Ok(Self::Bfo),
-            6 => Ok(Self::Bcd),
-            7 => Ok(Self::Mcx),
             9 => Ok(Self::Index),
-            12 => Ok(Self::Nco),
             _ => Err(Fault::Unsupported),
         }
     }
 
     pub fn scale(self) -> u8 {
-        match self {
-            Self::Cds => 7,
-            Self::Bcd | Self::Nco => 4,
-            _ => 2,
-        }
+        2
     }
 }
 

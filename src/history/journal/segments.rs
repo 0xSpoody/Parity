@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
 
-use super::{Capture, MAX_FILE, Record, capture_gap, encode, read, read_sized, start_capture};
+use super::{Capture, MAX_FILE, Record, capture_gap, encode, read, read_frame, start_capture};
 use crate::history::{Epoch, Frame, GapReason, History, MAX_CONTINUOUS_BATCH, Progress};
 
 const MANIFEST: &str = "manifest";
@@ -388,7 +388,7 @@ impl Spool {
         let mut sizes = Vec::with_capacity(count);
         for expected in group.first..=group.through {
             let (record, size): (Record<Frame>, usize) =
-                read_sized(&mut file)?.context("truncated published journal segment")?;
+                read_frame(&mut file)?.context("truncated published journal segment")?;
             ensure!(
                 record.position == expected
                     && record.frame.close.is_some() == (group.sealed && expected == group.through),

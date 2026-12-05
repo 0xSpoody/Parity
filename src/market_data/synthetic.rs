@@ -26,7 +26,6 @@ const RECONNECTED: u8 = 8;
 const HEARTBEAT: u8 = 9;
 const IMAGE: u8 = 10;
 const QUOTE_SNAPSHOT: u8 = 11;
-const INTEREST: u8 = 12;
 const STATUS: u8 = 13;
 const SESSION: u8 = 14;
 const IMAGE_WITH_PREVIOUS_CLOSE: u8 = 15;
@@ -471,7 +470,6 @@ impl Scratch {
                 last: read_price(&mut body)?,
                 indicative: false,
                 volume: Some(read_qty(&mut body)?),
-                interest: None,
                 stats: None,
                 details: None,
                 depth: None,
@@ -480,7 +478,6 @@ impl Scratch {
                 last: read_price(&mut body)?,
                 indicative: false,
                 volume: Some(read_qty(&mut body)?),
-                interest: None,
                 stats: Some(SessionStats {
                     previous_close: Some(read_price(&mut body)?),
                     ..Default::default()
@@ -488,14 +485,18 @@ impl Scratch {
                 details: None,
                 depth: None,
             }),
-            QUOTE_SNAPSHOT => Observation::QuoteSnapshot {
-                last: None,
-                bid: Some(level(&mut body)?),
-                ask: None,
-                volume: None,
-                interest: Some(read_qty(&mut body)?),
-            },
-            INTEREST => Observation::OpenInterest(read_qty(&mut body)?),
+            QUOTE_SNAPSHOT => {
+                let bid = Some(level(&mut body)?);
+                // PAR2 retains the old field width for captured cash-market snapshots.
+                let _ = take::<8>(&mut body)?;
+                Observation::QuoteSnapshot {
+                    last: None,
+                    bid,
+                    ask: None,
+                    volume: None,
+                }
+            }
+
             STATUS => Observation::InstrumentStatus(match take::<1>(&mut body)?[0] {
                 0 => TradingStatus::Open,
                 1 => TradingStatus::Halted,
@@ -545,7 +546,7 @@ pub(crate) fn history_record(
             4 => QUOTE_SNAPSHOT,
             5 => IMAGE,
             6 => VOLUME,
-            7 => INTEREST,
+            7 => QUOTE,
             8 => STATUS,
             9 => LAST,
             _ => TRADE,
@@ -593,7 +594,6 @@ pub(crate) fn history_record(
             record.amount(sequence as i64);
         }
         VOLUME => record.amount(sequence as i64),
-        INTEREST => record.amount((sequence / 12) as i64),
         STATUS => record.put(&[0]),
         LAST => record.amount(if slot == 1 { 250 } else { 100 }),
         TRADE => {
@@ -634,34 +634,34 @@ pub fn binding(slot: usize, generation: Uuid, version: i64) -> Binding {
 pub enum Product {
     Equity,
     Index,
-    EquityFuture,
-    EquityOption,
-    CommodityFuture,
-    CurrencyFuture,
+    SmallCap,
+    PreferredShare,
+    FundUnit,
+    TreasuryBill,
     Etf,
-    RateFuture,
+    CorporateBond,
 }
 
 impl Product {
     pub const ALL: [Self; 8] = [
         Self::Equity,
         Self::Index,
-        Self::EquityFuture,
-        Self::EquityOption,
-        Self::CommodityFuture,
-        Self::CurrencyFuture,
+        Self::SmallCap,
+        Self::PreferredShare,
+        Self::FundUnit,
+        Self::TreasuryBill,
         Self::Etf,
-        Self::RateFuture,
+        Self::CorporateBond,
     ];
 
     fn precision(self) -> Precision {
         let (price_scale, quantity_scale, tick, step) = match self {
             Self::Equity | Self::Index => (2, 0, 5, 1),
-            Self::EquityFuture | Self::EquityOption => (2, 0, 5, 5),
-            Self::CommodityFuture => (3, 2, 25, 5),
-            Self::CurrencyFuture => (4, 0, 25, 1),
+            Self::SmallCap | Self::PreferredShare => (2, 0, 5, 5),
+            Self::FundUnit => (3, 2, 25, 5),
+            Self::TreasuryBill => (4, 0, 25, 1),
             Self::Etf => (3, 0, 1, 1),
-            Self::RateFuture => (4, 0, 50, 1),
+            Self::CorporateBond => (4, 0, 50, 1),
         };
         Precision {
             price_scale,

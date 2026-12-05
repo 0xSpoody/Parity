@@ -20,7 +20,7 @@ const LOOKUP: &str = "SELECT listing_id FROM instrument.identifier_assignment
       AND value='000ABC' AND (coalesce(series_code::text,'') COLLATE \"C\")='EQ'
       AND effective_during @> '2024-01-03 03:45:00+00'::timestamptz AND upper_inf(recorded_during)";
 
-fn isin(number: usize) -> String {
+pub(super) fn isin(number: usize) -> String {
     let mut value = format!("XS{number:09}0");
     for digit in b'0'..=b'9' {
         value.pop();
@@ -32,12 +32,12 @@ fn isin(number: usize) -> String {
     unreachable!("checksum always has one solution");
 }
 
-fn percentile(samples: &mut [f64], p: usize) -> f64 {
+pub(super) fn percentile(samples: &mut [f64], p: usize) -> f64 {
     samples.sort_unstable_by(f64::total_cmp);
     samples[(samples.len() * p).div_ceil(100).saturating_sub(1)]
 }
 
-fn peak_working_set() -> Option<u64> {
+pub(super) fn peak_working_set() -> Option<u64> {
     let command = format!("(Get-Process -Id {}).PeakWorkingSet64", std::process::id());
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &command])

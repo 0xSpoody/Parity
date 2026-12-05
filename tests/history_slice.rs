@@ -9,12 +9,13 @@ use chrono::{DateTime, TimeDelta, Utc};
 use parity_db::{
     analytics::{Ohlc, Phase},
     history::{
-        Capture, DrainOptions, Frame, GapReason, History, Journal, ObservationId, SegmentOptions,
-        Spool, Trade, stream_capture, synthetic::Fixture,
+        Capture, DrainOptions, Evidence, Frame, GapReason, History, Journal, ObservationId,
+        Payload, Quality, SegmentOptions, Spool, Trade, stream_capture, synthetic::Fixture,
     },
     market_data::synthetic::{Config, Synthetic},
 };
-use sqlx::Connection;
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use uuid::Uuid;
 
 fn time() -> DateTime<Utc> {
@@ -271,6 +272,92 @@ fn oracle(epoch: Uuid, start: DateTime<Utc>) -> Vec<Trade> {
         .collect()
 }
 
+async fn verify_legacy_quote(options: &PgConnectOptions, db: &mut History) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("current");
+    let mut fixture = fixture();
+    let capture = fixture.capture(&path, 128, 64 * 1024)?;
+    fixture.mixed(
+        12,
+        100,
+        Evidence {
+            currency: None,
+            multiplier: None,
+            permission: Uuid::new_v4(),
+            quality: Quality::Observed,
+        },
+        Some(&capture),
+    )?;
+    capture.finish(true)?;
+    let quote = Journal::open(&path)?
+        .read_batch()?
+        .into_iter()
+        .map(|(_, frame)| frame)
+        .find(|frame| {
+            matches!(
+                frame.observation.as_deref().map(|r| &r.payload),
+                Some(Payload::QuoteSnapshot { .. })
+            )
+        })
+        .expect("mixed fixture has a cash quote");
+    let mut epoch = fixture.epoch;
+    epoch.series.specification = Uuid::new_v4();
+    let mut legacy = serde_json::to_value(&quote)?;
+    legacy["observation"]["payload"]["interest"] = serde_json::Value::Null;
+    let digest = Sha256::digest(serde_json::to_vec(&legacy)?);
+    let path = dir.path().join("acknowledged-legacy");
+    drop(Journal::create(&path, epoch.clone(), 8192)?);
+    let record = serde_json::to_vec(&serde_json::json!({"position": 1, "frame": legacy}))?;
+    let mut spool = std::fs::OpenOptions::new().append(true).open(&path)?;
+    spool.write_all(&(u32::try_from(record.len())?).to_le_bytes())?;
+    spool.write_all(&Sha256::digest(&record))?;
+    spool.write_all(&record)?;
+    spool.sync_all()?;
+    drop(spool);
+
+    db.persist(&epoch, &[(1, quote.clone())]).await?;
+    let mut inspect = PgConnection::connect_with(options).await?;
+    sqlx::query(
+        "UPDATE history_slice.receipt SET body=$1,digest=$2 WHERE stream=$3 AND position=1",
+    )
+    .bind(&legacy)
+    .bind(&digest[..])
+    .bind(epoch.stream)
+    .execute(&mut inspect)
+    .await?;
+    sqlx::query("UPDATE history_slice.observation_identity SET body=$1 WHERE stream=$2")
+        .bind(&legacy["observation"])
+        .bind(epoch.stream)
+        .execute(&mut inspect)
+        .await?;
+    let frames = Journal::open(&path)?.read_batch()?;
+    assert_eq!(db.persist(&epoch, &frames).await?.through, 1);
+    assert_eq!(db.persist(&epoch, &[(2, quote.clone())]).await?.through, 2);
+    db.reuse_staging().await?;
+    assert_eq!(db.persist(&epoch, &[(3, quote.clone())]).await?.through, 3);
+
+    let mut altered = quote;
+    let record = altered.observation.as_deref_mut().unwrap();
+    let Payload::QuoteSnapshot { volume, .. } = &mut record.payload else {
+        unreachable!()
+    };
+    *volume = Some(volume.unwrap_or(0) + record.precision.step);
+    let failure = db.persist(&epoch, &[(4, altered)]).await.unwrap_err();
+    assert!(failure.to_string().contains("same observation identity"));
+    assert_eq!(db.confirmed(&epoch).await?.unwrap().through, 3);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM history_slice.observation_identity WHERE stream=$1",
+    )
+    .bind(epoch.stream)
+    .fetch_one(&mut inspect)
+    .await?;
+    assert_eq!(count, 1);
+    println!(
+        "PASS legacy cash quote journal and acknowledged receipt replay without changing the immutable observation identity"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "uses the fresh disposable TimescaleDB launcher"]
 async fn isolated_vertical_slice() -> anyhow::Result<()> {
@@ -278,6 +365,7 @@ async fn isolated_vertical_slice() -> anyhow::Result<()> {
         std::env::var("PARITY_HISTORY_SLICE_URL")?.parse()?;
     let mut db = History::connect(options.clone()).await?;
     db.migrate().await?;
+    verify_legacy_quote(&options, &mut db).await?;
     let dir = tempfile::tempdir()?;
     let interrupted = dir.path().join("interrupted");
     kill_after_durable_prefix(&interrupted)?;

@@ -27,7 +27,6 @@ pub struct Capabilities {
     pub stop_market: bool,
     pub ioc: bool,
     pub financing: bool,
-    pub signed_commodity_futures: bool,
     pub position_exit: bool,
 }
 
@@ -46,15 +45,11 @@ impl Capabilities {
         };
         let product = match instruction.product {
             Product::Legacy => instruction == Instruction::default(),
-            Product::Delivery => asset.cash(),
+            Product::Delivery => true,
             Product::Intraday => true,
             Product::Financing => self.financing && asset == ExecutionAsset::Equity,
-            Product::Carry => !asset.cash(),
         };
-        let price_policy = asset != ExecutionAsset::CommodityFuture
-            || instruction.product == Product::Legacy
-            || self.signed_commodity_futures;
-        kind && validity && product && price_policy
+        kind && validity && product
     }
 }
 
@@ -72,7 +67,6 @@ pub struct Dispatch {
     pub listing: Uuid,
     pub currency: Uuid,
     pub quantity_scale: u8,
-    pub signed_prices: bool,
     pub action: BrokerAction,
     pub sent_at: DateTime<Utc>,
 }

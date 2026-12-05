@@ -102,7 +102,6 @@ impl Fixture {
             ask: None,
             best_fresh: false,
             volume: Some(0),
-            open_interest: None,
             statistics: m::SessionStats::default(),
             status: Some(m::TradingStatus::Open),
             times: Some(m::Times {
@@ -314,8 +313,7 @@ pub async fn run(args: Benchmark) -> Result<()> {
     );
     let tls = g::transport::server_tls(&args.cert, &args.key)?;
     let roots = g::transport::client_tls(&args.cert)?;
-    // Random per run and confined to the in-process loopback fixture.
-    let token = Arc::new(Uuid::new_v4().simple().to_string());
+
     for round in 1..=args.rounds {
         let generation = Uuid::new_v4();
         let bindings = (0..args.instruments)
@@ -362,7 +360,7 @@ pub async fn run(args: Benchmark) -> Result<()> {
             .collect::<Vec<_>>();
         let server = g::transport::Server {
             hub: hub.clone(),
-            identity: Arc::new(g::transport::Identity::new(&token, grant)?),
+            grant,
             tls: tls.clone(),
             limits: g::transport::SocketLimits {
                 concurrent: args.clients,
@@ -386,19 +384,13 @@ pub async fn run(args: Benchmark) -> Result<()> {
         for wave in (0..args.clients).step_by(96) {
             let end = args.clients.min(wave + 96);
             for index in wave..end {
-                let (token, roots, fixture, ready, mut start) = (
-                    token.clone(),
-                    roots.clone(),
-                    fixture.clone(),
-                    ready.clone(),
-                    start.clone(),
-                );
+                let (roots, fixture, ready, mut start) =
+                    (roots.clone(), fixture.clone(), ready.clone(), start.clone());
                 clients.spawn(async move {
                     let begin = Instant::now();
                     let mut dial = match g::transport::Dial::connect(
                         addr,
                         "localhost",
-                        &token,
                         roots,
                         HANDSHAKE,
                     )
@@ -515,7 +507,8 @@ pub fn fixture(path: PathBuf, verify_java: bool) -> Result<()> {
                 == g::wire::Command {
                     version: 1,
                     revision: 1,
-                    selectors: vec![key.selector()]
+                    selectors: vec![key.selector()],
+                    ..Default::default()
                 },
             "Java command mismatch"
         );
@@ -561,6 +554,7 @@ pub fn fixture(path: PathBuf, verify_java: bool) -> Result<()> {
         nanos: 859,
     };
     let candle = g::wire::Candlestick {
+        history_revision: Default::default(),
         start: Some(at.clone()),
         end: Some(g::wire::Stamp {
             seconds: at.seconds + 1,

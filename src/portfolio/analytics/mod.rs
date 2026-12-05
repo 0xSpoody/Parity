@@ -101,7 +101,6 @@ pub enum MetricFamily {
     Exposure,
     Attribution,
     FixedIncome,
-    Derivatives,
     Scenario,
 }
 

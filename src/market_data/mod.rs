@@ -6,6 +6,7 @@ pub mod kite;
 mod model;
 mod pipeline;
 pub mod synthetic;
+pub mod upstox;
 
 pub use adapter::*;
 pub use book::BookView;

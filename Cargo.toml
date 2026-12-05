@@ -7,7 +7,6 @@ publish = false
 [features]
 gateway-bench-allocations = []
 gateway-profile = []
-identity-hybrid-tls = ["rustls/aws_lc_rs"]
 asset-import = ["dep:blake3", "dep:image", "dep:resvg", "dep:roxmltree", "reqwest/stream", "tokio/process"]
 
 [[test]]
@@ -16,7 +15,6 @@ path = "tests/database.rs"
 
 [dependencies]
 anyhow = "1"
-argon2 = { version = "0.6", features = ["zeroize"] }
 arc-swap = "1.9.5"
 axum = { version = "=0.8.9", default-features = false, features = ["json", "query"] }
 bigdecimal = "0.4"
@@ -33,7 +31,6 @@ hyper = { version = "=1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["service", "tokio"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
 log = "0.4"
-jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 prost = "0.14.6"
 ring = "0.17"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
@@ -41,23 +38,24 @@ resvg = { version = "0.50", optional = true, default-features = false }
 roxmltree = { version = "0.21", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "0.10"
-subtle = "2"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio-rustls", "migrate", "bigdecimal", "uuid", "chrono", "json", "macros"] }
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 zeroize = "1"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }
+zstd = { version = "0.14.5", default-features = false }
 
 [dev-dependencies]
 getrandom = { version = "0.4", features = ["sys_rng"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-rsa = "0.10"
 wide = "1.7.1"
 
 [[bin]]
@@ -83,6 +81,10 @@ path = "src/gateway_main.rs"
 [[bin]]
 name = "parity-history-slice"
 path = "src/history_main.rs"
+
+[[bin]]
+name = "parity-tejhq"
+path = "src/tejhq_main.rs"
 
 [[bin]]
 name = "parity-assets"

@@ -153,7 +153,6 @@ fn lane(store: &CatalogStore, chosen: &[(u32, Mode, u128)]) -> Lane {
 
 fn packet(token: u32, mode: Mode) -> Vec<u8> {
     let index = token & 0xff == 9;
-    let currency = token & 0xff == 3;
     let size = match (mode, index) {
         (Mode::Ltp, _) => 8,
         (Mode::Quote, true) => 28,
@@ -161,11 +160,7 @@ fn packet(token: u32, mode: Mode) -> Vec<u8> {
         (Mode::Quote, false) => 44,
         (Mode::Full, false) => 184,
     };
-    let (mid, tick) = if currency {
-        (834_250_000u32, 25_000)
-    } else {
-        (10_000, 5)
-    };
+    let (mid, tick) = (10_000u32, 5);
     let mut bytes = vec![0; size];
     let mut put = |at, value: u32| {
         bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
@@ -267,14 +262,12 @@ fn older_exchange_image_is_rejected_even_after_an_untimed_image() {
 fn documented_layouts_divisors_controls_and_adversarial_frames() {
     let cases = [
         (257, Mode::Ltp),
-        (514, Mode::Quote),
-        (771, Mode::Full),
-        (1031, Mode::Full),
+        (513, Mode::Quote),
+        (772, Mode::Full),
+        (1025, Mode::Full),
         (1289, Mode::Quote),
         (1289, Mode::Full),
         (1289, Mode::Ltp),
-        (1542, Mode::Full),
-        (1804, Mode::Quote),
     ];
     let packets = cases.map(|(token, mode)| packet(token, mode));
     let bytes = frame(&packets);
@@ -285,9 +278,9 @@ fn documented_layouts_divisors_controls_and_adversarial_frames() {
         decoded.map(|p| (p.token(), p.mode())).collect::<Vec<_>>(),
         cases
     );
-    assert_eq!(Segment::from_token(771).unwrap().scale(), 7);
-    assert_eq!(Segment::from_token(1542).unwrap().scale(), 4);
-    assert_eq!(Segment::from_token(1804).unwrap().scale(), 4);
+    for retired in [2, 3, 5, 6, 7, 12] {
+        assert_eq!(Segment::from_token(256 + retired), Err(Fault::Unsupported));
+    }
     assert!(matches!(Frame::decode(&[0]), Ok(Frame::Heartbeat)));
     assert!(matches!(Frame::decode(&[]), Err(Fault::Malformed)));
     for len in 2..bytes.len() {
@@ -343,19 +336,19 @@ fn documented_layouts_divisors_controls_and_adversarial_frames() {
 #[test]
 fn mapping_precision_generation_ordering_and_freshness() {
     let store = new_store();
-    let mut session = lane(&store, &[(257, Mode::Full, 4), (771, Mode::Full, 6)]);
+    let mut session = lane(&store, &[(257, Mode::Full, 4), (772, Mode::Full, 6)]);
     let reader = session.reader();
     let key = session.key(257).unwrap();
-    let currency = session.key(771).unwrap();
+    let bse = session.key(772).unwrap();
     assert_eq!(session.pending(), 2);
     assert!(reader.book(key, Instant::now()).is_none());
     ingest(
         &mut session,
         &frame(&[
             packet(257, Mode::Quote),
-            packet(514, Mode::Quote),
+            packet(513, Mode::Quote),
             packet(257, Mode::Full),
-            packet(771, Mode::Full),
+            packet(772, Mode::Full),
         ]),
     )
     .unwrap();
@@ -368,12 +361,11 @@ fn mapping_precision_generation_ordering_and_freshness() {
         ),
         (0, 0, 1, 1)
     );
-    let (quote, details) = reader.quote_details(currency, Instant::now()).unwrap();
-    assert_eq!(quote.last_price, Some(834_250_000));
-    assert_eq!(details.unwrap().average, Some(Decimal::new(834_250_001, 7)));
-    assert_eq!(quote.statistics.open, Some(834_250_001));
+    let (quote, details) = reader.quote_details(bse, Instant::now()).unwrap();
+    assert_eq!(quote.last_price, Some(10_000));
+    assert_eq!(details.unwrap().average, Some(Decimal::new(10_001, 2)));
+    assert_eq!(quote.statistics.open, Some(10_001));
     assert_eq!(quote.volume, Some(300));
-    assert_eq!(quote.open_interest, Some(2));
     assert_eq!(quote.times.unwrap().exchange, None);
     let book = reader.book(key, Instant::now()).unwrap();
     assert_eq!(
@@ -652,9 +644,9 @@ fn kite_protocol_workload() {
     let store = new_store();
     for (mode, token, target) in [
         (Mode::Ltp, 257, 4),
-        (Mode::Quote, 514, 5),
-        (Mode::Full, 771, 6),
-        (Mode::Full, 1031, 7),
+        (Mode::Quote, 513, 5),
+        (Mode::Full, 772, 6),
+        (Mode::Full, 1025, 7),
     ] {
         let mut session = lane(&store, &[(token, mode, target)]);
         for count in [1, 24] {
@@ -734,9 +726,9 @@ async fn run_loopback(per_frame: usize) {
     let store = new_store();
     let choices = [
         (257, Mode::Ltp, 4),
-        (514, Mode::Quote, 5),
-        (771, Mode::Full, 6),
-        (1031, Mode::Full, 7),
+        (513, Mode::Quote, 5),
+        (772, Mode::Full, 6),
+        (1025, Mode::Full, 7),
     ];
     let mut lane = lane(&store, &choices);
     let frames: Vec<tokio_tungstenite::tungstenite::Bytes> = (0..choices.len())
@@ -796,10 +788,10 @@ async fn run_loopback(per_frame: usize) {
     let mut socket = Socket::loopback(address, Duration::from_secs(10))
         .await
         .unwrap();
-    socket.subscribe(&[257, 514, 771, 1031]).await.unwrap();
+    socket.subscribe(&[257, 513, 772, 1025]).await.unwrap();
     socket.set_mode(Mode::Ltp, &[257]).await.unwrap();
-    socket.set_mode(Mode::Quote, &[514]).await.unwrap();
-    socket.set_mode(Mode::Full, &[771, 1031]).await.unwrap();
+    socket.set_mode(Mode::Quote, &[513]).await.unwrap();
+    socket.set_mode(Mode::Full, &[772, 1025]).await.unwrap();
     let start = sync_rx.await.unwrap();
     let mut received_observations = Vec::new();
     let mut samples = Vec::new();
@@ -884,9 +876,9 @@ async fn kite_endurance() {
             stream.set_nodelay(true).unwrap();
             let mut ws = accept_async(stream).await.unwrap();
             for expected in [
-                json!({"a":"subscribe","v":[257,771,514]}),
-                json!({"a":"mode","v":["full",[257,771]]}),
-                json!({"a":"mode","v":["ltp",[514]]}),
+                json!({"a":"subscribe","v":[257,772,513]}),
+                json!({"a":"mode","v":["full",[257,772]]}),
+                json!({"a":"mode","v":["ltp",[513]]}),
             ] {
                 let command = ws.next().await.unwrap().unwrap();
                 assert_eq!(
@@ -896,8 +888,8 @@ async fn kite_endurance() {
             }
             let batch = frame(&[
                 packet(257, Mode::Full),
-                packet(771, Mode::Full),
-                packet(514, Mode::Ltp),
+                packet(772, Mode::Full),
+                packet(513, Mode::Ltp),
             ]);
             let due = tokio::time::Instant::now();
             for n in 0..250 {
@@ -909,7 +901,7 @@ async fn kite_endurance() {
             let command = ws.next().await.unwrap().unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(command.to_text().unwrap()).unwrap(),
-                json!({"a":"unsubscribe","v":[514]})
+                json!({"a":"unsubscribe","v":[513]})
             );
             ws.close(None).await.unwrap();
         });
@@ -918,16 +910,16 @@ async fn kite_endurance() {
             &store,
             &[
                 (257, Mode::Full, target),
-                (771, Mode::Full, 6),
-                (514, Mode::Ltp, 5),
+                (772, Mode::Full, 6),
+                (513, Mode::Ltp, 5),
             ],
         );
         let mut socket = Socket::loopback(address, Duration::from_secs(2))
             .await
             .unwrap();
-        socket.subscribe(&[257, 771, 514]).await.unwrap();
-        socket.set_mode(Mode::Full, &[257, 771]).await.unwrap();
-        socket.set_mode(Mode::Ltp, &[514]).await.unwrap();
+        socket.subscribe(&[257, 772, 513]).await.unwrap();
+        socket.set_mode(Mode::Full, &[257, 772]).await.unwrap();
+        socket.set_mode(Mode::Ltp, &[513]).await.unwrap();
         let (mut sink, rx, sink_health) =
             bounded_sink(8, |_: Binding, _: &Event<'_>, _: Instant| 1u8).unwrap();
         let reader = session.reader();
@@ -984,8 +976,8 @@ async fn kite_endurance() {
         assert!(sink_health.continuity_lost());
         assert_eq!(rx.try_iter().count(), 8);
         sink_losses += 742;
-        session.remove(514).unwrap();
-        socket.unsubscribe(&[514]).await.unwrap();
+        session.remove(513).unwrap();
+        socket.unsubscribe(&[513]).await.unwrap();
         assert!(matches!(
             socket.receive().await.unwrap(),
             SocketEvent::Closed

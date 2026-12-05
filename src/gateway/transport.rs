@@ -6,8 +6,8 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io,
     net::SocketAddr,
     path::Path,
@@ -19,9 +19,8 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -39,6 +38,17 @@ use tokio_tungstenite::{
 };
 
 use super::{ERROR, Grant, Hub, MAX_INBOUND, MAX_OUTBOUND, RESYNC, Session, StatusCode, wire};
+
+/// An HTTP authority for the private loopback listener.
+pub fn local_host(value: &str) -> bool {
+    value
+        .parse::<tokio_tungstenite::tungstenite::http::uri::Authority>()
+        .is_ok_and(|authority| {
+            matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")
+                && !value.contains('@')
+                && (value == authority.host() || authority.port_u16().is_some())
+        })
+}
 
 pub fn server_tls(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>> {
     let chain = CertificateDer::pem_file_iter(cert)?.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -76,36 +86,6 @@ pub fn trust(chain: Vec<CertificateDer<'static>>) -> Result<Arc<ClientConfig>> {
     ))
 }
 
-pub struct Identity {
-    digest: [u8; 32],
-    grant: Arc<Grant>,
-}
-
-impl Identity {
-    pub fn new(secret: &str, grant: Arc<Grant>) -> Result<Self> {
-        ensure!(
-            (32..=256).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic()),
-            "isolated credential must be 32-256 printable non-space bytes"
-        );
-        Ok(Self {
-            digest: Sha256::digest(secret.as_bytes()).into(),
-            grant,
-        })
-    }
-
-    fn authenticate(&self, request: &Request) -> bool {
-        let Some(value) = request.headers().get(header::AUTHORIZATION) else {
-            return false;
-        };
-        let Some(token) = value.as_bytes().strip_prefix(b"Bearer ") else {
-            return false;
-        };
-        let hit =
-            token.len() <= 256 && bool::from(self.digest.ct_eq(Sha256::digest(token).as_ref()));
-        hit && self.grant.live(Instant::now())
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct SocketLimits {
     pub concurrent: usize,
@@ -136,6 +116,7 @@ pub struct SocketMetrics {
     opened: AtomicU64,
     graceful: AtomicU64,
     failed: AtomicU64,
+    failure_reasons: [AtomicU64; 8],
     rejected: AtomicU64,
     frames: AtomicU64,
     rows: AtomicU64,
@@ -159,6 +140,7 @@ pub struct SocketReport {
     pub opened: u64,
     pub graceful: u64,
     pub failed: u64,
+    pub failure_reasons: BTreeMap<&'static str, u64>,
     pub rejected: u64,
     pub frames: u64,
     pub rows: u64,
@@ -190,6 +172,10 @@ impl SocketMetrics {
             opened: load(&self.opened),
             graceful: load(&self.graceful),
             failed: load(&self.failed),
+            failure_reasons: SocketFailure::NAMES
+                .into_iter()
+                .zip(self.failure_reasons.iter().map(load))
+                .collect(),
             rejected: load(&self.rejected),
             frames: load(&self.frames),
             rows: load(&self.rows),
@@ -199,6 +185,64 @@ impl SocketMetrics {
             queue_high_us: load(&self.queue_high_us),
         }
     }
+
+    fn failed(&self, failure: SocketFailure) {
+        self.failure_reasons[failure as usize].fetch_add(1, Ordering::Relaxed);
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketFailure {
+    Tcp,
+    Tls,
+    Upgrade,
+    Admission,
+    HandshakeTimeout,
+    AbruptPeerClose,
+    SessionTimeout,
+    Session,
+}
+
+impl SocketFailure {
+    const NAMES: [&'static str; 8] = [
+        "tcp",
+        "tls",
+        "upgrade",
+        "admission",
+        "handshake_timeout",
+        "abrupt_peer_close",
+        "session_timeout",
+        "session",
+    ];
+
+    fn session(error: anyhow::Error) -> Self {
+        use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+        match error.downcast_ref::<Error>() {
+            Some(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
+                return Self::AbruptPeerClose;
+            }
+            Some(Error::Io(error)) if peer_closed(error) => return Self::AbruptPeerClose,
+            _ => {}
+        }
+        if error.downcast_ref::<io::Error>().is_some_and(peer_closed) {
+            return Self::AbruptPeerClose;
+        }
+        if error.is::<tokio::time::error::Elapsed>() {
+            return Self::SessionTimeout;
+        }
+        Self::Session
+    }
+}
+
+fn peer_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 struct Counted {
@@ -256,7 +300,7 @@ fn config(max: usize) -> WebSocketConfig {
 #[derive(Clone)]
 pub struct Server {
     pub hub: Arc<Hub>,
-    pub identity: Arc<Identity>,
+    pub grant: Arc<Grant>,
     pub tls: Arc<ServerConfig>,
     pub limits: SocketLimits,
     pub metrics: Arc<SocketMetrics>,
@@ -269,8 +313,9 @@ impl Server {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         ensure!(
-            listener.local_addr()?.ip().is_loopback() && self.hub.isolated(),
-            "isolated synthetic listener only"
+            listener.local_addr()?.ip().is_loopback()
+                && (self.hub.isolated() || self.grant.database_backed()),
+            "loopback listener requires a database entitlement or isolated synthetic catalogue"
         );
         let limits = self.limits;
         ensure!(
@@ -305,7 +350,7 @@ impl Server {
                     let server=self.clone();
                     tasks.spawn(async move {
                         let _permit=permit;
-                        if server.connection(tcp).await.is_err() {server.metrics.failed.fetch_add(1,Ordering::Relaxed);}
+                        if let Err(failure) = server.connection(tcp).await {server.metrics.failed(failure);}
                     });
                 }
             }
@@ -326,22 +371,29 @@ impl Server {
         clippy::result_large_err,
         reason = "Tungstenite's upgrade callback owns the HTTP denial response"
     )]
-    async fn connection(&self, tcp: TcpStream) -> Result<()> {
-        tcp.set_nodelay(self.limits.nodelay)?;
+    async fn connection(&self, tcp: TcpStream) -> std::result::Result<(), SocketFailure> {
+        tcp.set_nodelay(self.limits.nodelay)
+            .map_err(|_| SocketFailure::Tcp)?;
         let (socket, session) = timeout(self.limits.handshake, async {
             let stream = tokio_rustls::TlsAcceptor::from(self.tls.clone())
                 .accept(Counted {
                     stream: tcp,
                     metrics: self.metrics.clone(),
                 })
-                .await?;
+                .await
+                .map_err(|_| SocketFailure::Tls)?;
             let socket = accept_hdr_async_with_config(
                 stream,
                 |request: &Request, response: Response| {
                     if request.uri().path() == "/gateway/v1"
                         && request.uri().query().is_none()
                         && !request.headers().contains_key(header::ORIGIN)
-                        && self.identity.authenticate(request)
+                        && !request.headers().contains_key("sec-fetch-site")
+                        && request
+                            .headers()
+                            .get(header::HOST)
+                            .and_then(|h| h.to_str().ok())
+                            .is_some_and(local_host)
                     {
                         Ok(response)
                     } else {
@@ -349,18 +401,27 @@ impl Server {
                             tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(
                                 None,
                             );
-                        *denial.status_mut() = HttpStatus::UNAUTHORIZED;
+                        *denial.status_mut() = HttpStatus::FORBIDDEN;
                         Err(denial)
                     }
                 },
                 Some(config(MAX_INBOUND)),
             )
-            .await?;
-            Ok::<_, anyhow::Error>((socket, self.hub.connect(self.identity.grant.clone())?))
+            .await
+            .map_err(|_| SocketFailure::Upgrade)?;
+            Ok::<_, SocketFailure>((
+                socket,
+                self.hub
+                    .connect(self.grant.clone())
+                    .map_err(|_| SocketFailure::Admission)?,
+            ))
         })
-        .await??;
+        .await
+        .map_err(|_| SocketFailure::HandshakeTimeout)??;
         self.metrics.opened.fetch_add(1, Ordering::Relaxed);
-        run(Wss(socket), session, self.limits, &self.metrics, None).await?;
+        run(Wss(socket), session, self.limits, &self.metrics)
+            .await
+            .map_err(SocketFailure::session)?;
         self.metrics.graceful.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -369,6 +430,7 @@ impl Server {
 enum Frame {
     Binary(Bytes),
     Pulse,
+    Closing,
     Closed,
 }
 
@@ -377,40 +439,19 @@ trait Frames {
     async fn send(&mut self, data: Bytes) -> Result<()>;
     async fn ping(&mut self) -> Result<()>;
     async fn flush(&mut self) -> Result<()>;
+    async fn acknowledge_close(&mut self) -> Result<()>;
     async fn close(&mut self);
 }
 
 struct Wss<S>(WebSocketStream<S>);
-
-pub async fn serve_private(
-    stream: hyper::upgrade::Upgraded,
-    session: Session,
-    limits: SocketLimits,
-    metrics: &SocketMetrics,
-    mut lease: crate::identity::financial::PrivateLease,
-) -> Result<()> {
-    metrics.opened.fetch_add(1, Ordering::Relaxed);
-    let socket = WebSocketStream::from_raw_socket(
-        hyper_util::rt::TokioIo::new(stream),
-        tokio_tungstenite::tungstenite::protocol::Role::Server,
-        Some(config(MAX_INBOUND)),
-    )
-    .await;
-    let result = run(Wss(socket), session, limits, metrics, Some(&mut lease)).await;
-    if result.is_ok() {
-        metrics.graceful.fetch_add(1, Ordering::Relaxed);
-    } else {
-        metrics.failed.fetch_add(1, Ordering::Relaxed);
-    }
-    result
-}
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Frames for Wss<S> {
     async fn receive(&mut self) -> Result<Frame> {
         Ok(match self.0.next().await.transpose()? {
             Some(Message::Binary(b)) => Frame::Binary(b),
             Some(Message::Ping(_) | Message::Pong(_)) => Frame::Pulse,
-            Some(Message::Close(_)) | None => Frame::Closed,
+            Some(Message::Close(_)) => Frame::Closing,
+            None => Frame::Closed,
             _ => anyhow::bail!("binary protocol required"),
         })
     }
@@ -427,6 +468,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Frames for Wss<S> {
         self.0.flush().await?;
         Ok(())
     }
+    async fn acknowledge_close(&mut self) -> Result<()> {
+        use tokio_tungstenite::tungstenite::Error;
+        match self.0.flush().await {
+            Ok(()) | Err(Error::ConnectionClosed | Error::AlreadyClosed) => {
+                // Tungstenite can finish the handshake after writing the reply
+                // to the TLS stream, before TLS flushes its own buffer.
+                self.0.get_mut().flush().await?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
     async fn close(&mut self) {
         let _ = self.0.close(None).await;
     }
@@ -437,30 +490,26 @@ async fn run(
     session: Session,
     limits: SocketLimits,
     metrics: &SocketMetrics,
-    mut lease: Option<&mut crate::identity::financial::PrivateLease>,
 ) -> Result<()> {
     let mut heartbeat = interval(limits.heartbeat);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heard = Instant::now();
     let mut latest_command = Instant::now() - Duration::from_millis(50);
     loop {
-        let output = tokio::select! {
-            _=async {
-                match lease.as_deref_mut() {
-                    Some(lease)=>lease.revoked().await,
-                    None=>std::future::pending().await,
-                }
-            }, if lease.is_some()=>break,
+        let mut output = tokio::select! {
             read=socket.receive()=>{
                 match read? {
+                    Frame::Closing=>{
+                        timeout(limits.write,socket.acknowledge_close()).await??;
+                        return Ok(());
+                    }
                     Frame::Closed=>break,
                     Frame::Pulse=>timeout(limits.write,socket.flush()).await??,
                     Frame::Binary(bytes)=>{
                         ensure!(latest_command.elapsed() >= Duration::from_millis(20), "command rate");
                         latest_command=Instant::now();
                         let result=session.decode(&bytes).map_err(|_|StatusCode::Malformed).and_then(|cmd|session.subscribe(cmd));
-                        if let Err(reason)=result && let Some(error)=session.error(reason) && session.allowed()
-                            && lease.as_deref().is_none_or(|lease| lease.valid()) {
+                        if let Err(reason)=result && let Some(error)=session.error(reason) && session.allowed() {
                             timeout(limits.write,socket.send(session.encode(&error)?)).await??;
                         }
                     }
@@ -475,15 +524,11 @@ async fn run(
             }
             output=next(&session)=>output,
         };
-        if !lease.as_deref().is_none_or(|lease| lease.valid()) {
-            break;
-        }
-        if output.envelope.kind != RESYNC && !session.allowed() {
-            continue;
-        }
         let closed = output.envelope.kind == RESYNC;
         let encode_started = Instant::now();
-        let bytes = session.encode(&output.envelope)?;
+        let Some(bytes) = session.seal(&mut output)? else {
+            continue;
+        };
         let write_started = Instant::now();
         let length = bytes.len();
         timeout(limits.write, socket.send(bytes)).await??;
@@ -546,7 +591,6 @@ impl Dial {
     pub async fn connect(
         addr: SocketAddr,
         hostname: &str,
-        secret: &str,
         tls: Arc<ClientConfig>,
         deadline: Duration,
     ) -> Result<Self> {
@@ -557,11 +601,8 @@ impl Dial {
         timeout(deadline, async {
             let tcp = TcpStream::connect(addr).await?;
             tcp.set_nodelay(true)?;
-            let mut request =
+            let request =
                 format!("wss://{hostname}:{}/gateway/v1", addr.port()).into_client_request()?;
-            request
-                .headers_mut()
-                .insert(header::AUTHORIZATION, format!("Bearer {secret}").parse()?);
             let (ws, _) = client_async_tls_with_config(
                 request,
                 tcp,
@@ -583,6 +624,10 @@ impl Dial {
             match self.websocket.receive().await? {
                 Frame::Binary(b) => return Ok(Some(b)),
                 Frame::Pulse => self.websocket.flush().await?,
+                Frame::Closing => {
+                    self.websocket.acknowledge_close().await?;
+                    return Ok(None);
+                }
                 Frame::Closed => return Ok(None),
             }
         }

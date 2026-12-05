@@ -49,7 +49,7 @@ const SYMBOL_CHANGE_HEADER: &[&str] = &[
     "EFFECTIVE DATE",
 ];
 const EVENT_HEADER: &[&str] = &["symbol", "series", "isin", "display_name", "status"];
-const CROSSWALK_HEADER: &[&str] = &[
+pub(crate) const CROSSWALK_HEADER: &[&str] = &[
     "isin",
     "symbol",
     "series",
@@ -89,6 +89,7 @@ pub enum Format {
     NseEquityListV1,
     NseSmeListV1,
     NseSmeListV2,
+    BseCashScripV1,
     NseNameChangesV1,
     NseSymbolChangesV1,
     VerifiedEquityEventsV1,
@@ -101,6 +102,7 @@ impl Format {
             Self::NseEquityListV1 => "nse-equity-list-v1",
             Self::NseSmeListV1 => "nse-sme-list-v1",
             Self::NseSmeListV2 => "nse-sme-list-v2",
+            Self::BseCashScripV1 => "bse-cash-scrip-v1",
             Self::NseNameChangesV1 => "nse-name-changes-v1",
             Self::NseSymbolChangesV1 => "nse-symbol-changes-v1",
             Self::VerifiedEquityEventsV1 => "verified-equity-events-v1",
@@ -110,8 +112,8 @@ impl Format {
 
     pub fn validate_source(self, source: Source) -> Result<()> {
         ensure!(
-            source != Source::Bse,
-            "BSE adapter blocked pending authorized cash-equity and SME samples"
+            (source == Source::Bse) == (self == Self::BseCashScripV1),
+            "BSE adapter blocked for this source and format pairing. Use the reviewed positional cash scrip profile"
         );
         ensure!(
             source.fixture() == (self == Self::FixtureEquityV1),
@@ -123,7 +125,7 @@ impl Format {
     pub(crate) fn exchange_snapshot(self) -> bool {
         matches!(
             self,
-            Self::NseEquityListV1 | Self::NseSmeListV1 | Self::NseSmeListV2
+            Self::NseEquityListV1 | Self::NseSmeListV1 | Self::NseSmeListV2 | Self::BseCashScripV1
         )
     }
 
@@ -131,10 +133,11 @@ impl Format {
         matches!(self, Self::NseNameChangesV1 | Self::NseSymbolChangesV1)
     }
 
-    fn header(self) -> &'static [&'static str] {
+    pub(crate) fn header(self) -> &'static [&'static str] {
         match self {
             Self::NseEquityListV1 | Self::NseSmeListV1 => NSE_HEADER,
             Self::NseSmeListV2 => NSE_SME_HEADER,
+            Self::BseCashScripV1 => &[],
             Self::NseNameChangesV1 => NAME_CHANGE_HEADER,
             Self::NseSymbolChangesV1 => SYMBOL_CHANGE_HEADER,
             Self::VerifiedEquityEventsV1 | Self::FixtureEquityV1 => EVENT_HEADER,
@@ -215,6 +218,7 @@ pub(crate) struct CheckedRead<R = BufReader<File>> {
     file: R,
     hash: Option<Sha256>,
     bytes: i64,
+    byte_limit: Option<i64>,
     archive: Option<NamedTempFile>,
     state: Quote,
     line: u64,
@@ -238,6 +242,7 @@ impl<R> CheckedRead<R> {
             archive: None,
             hash: None,
             bytes: 0,
+            byte_limit: None,
             state: Quote::Start,
             line: 1,
             line_bytes: 0,
@@ -259,6 +264,15 @@ impl<R> CheckedRead<R> {
 impl<R: Read> Read for CheckedRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let count = self.file.read(buf)?;
+        if self
+            .byte_limit
+            .is_some_and(|limit| self.bytes + count as i64 > limit)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CSV exceeds synchronization byte limit",
+            ));
+        }
         let invalid = |line| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -307,17 +321,13 @@ impl<R: Read> Read for CheckedRead<R> {
     }
 }
 
-fn csv(path: &Path, archive: Option<&Path>, header: &[&str]) -> Result<Reader<CheckedRead>> {
-    let mut input = CheckedRead::new(BufReader::with_capacity(
-        128 * 1024,
-        File::open(path).with_context(|| format!("open {}", path.display()))?,
-    ));
-    input.hash = Some(Sha256::new());
-    input.archive = archive.map(NamedTempFile::new_in).transpose()?;
-    let mut csv = csv::ReaderBuilder::new()
-        .trim(Trim::All)
-        .buffer_capacity(128 * 1024)
-        .from_reader(input);
+pub(crate) fn csv(
+    path: &Path,
+    archive: Option<&Path>,
+    header: &[&str],
+    byte_limit: Option<i64>,
+) -> Result<Reader<CheckedRead>> {
+    let mut csv = checked_csv(path, archive, byte_limit, true, Trim::All)?;
     ensure!(
         csv.headers()?.iter().eq(header.iter().copied()),
         "unexpected CSV header for {}",
@@ -326,8 +336,45 @@ fn csv(path: &Path, archive: Option<&Path>, header: &[&str]) -> Result<Reader<Ch
     Ok(csv)
 }
 
+fn checked_csv(
+    path: &Path,
+    archive: Option<&Path>,
+    byte_limit: Option<i64>,
+    headers: bool,
+    trim: Trim,
+) -> Result<Reader<CheckedRead>> {
+    let mut input = CheckedRead::new(BufReader::with_capacity(
+        128 * 1024,
+        File::open(path).with_context(|| format!("open {}", path.display()))?,
+    ));
+    input.hash = Some(Sha256::new());
+    input.byte_limit = byte_limit;
+    input.archive = archive.map(NamedTempFile::new_in).transpose()?;
+    Ok(csv::ReaderBuilder::new()
+        .has_headers(headers)
+        .trim(trim)
+        .buffer_capacity(128 * 1024)
+        .from_reader(input))
+}
+
+pub(crate) fn bse_csv(
+    path: &Path,
+    archive: Option<&Path>,
+    byte_limit: Option<i64>,
+) -> Result<Reader<CheckedRead>> {
+    let limit = crate::bse_audit::MAX_BYTES as i64;
+    // The optional audit header is hashed with its original decoded spacing.
+    checked_csv(
+        path,
+        archive,
+        Some(byte_limit.unwrap_or(limit).min(limit)),
+        false,
+        Trim::None,
+    )
+}
+
 pub(crate) fn source_csv(path: &Path, format: Format) -> Result<Reader<CheckedRead>> {
-    csv(path, None, format.header())
+    csv(path, None, format.header(), None)
 }
 
 pub(crate) fn artifact(csv: Reader<CheckedRead>) -> Artifact {
@@ -389,6 +436,95 @@ pub struct Input {
     pub validation_time: Duration,
 }
 
+impl Input {
+    /// Stable content identity for a successfully normalized cash edition.
+    /// File names, row positions and transport metadata are retained separately.
+    pub(crate) fn normalized_sha256(&self) -> Result<Option<String>> {
+        use sha2::{Digest, Sha256};
+
+        if !self.rejects.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .records
+            .iter()
+            .map(|record| {
+                let claim = &self.claims[record.claim];
+                (claim, record)
+            })
+            .collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|&(claim, _)| (&claim.symbol, &claim.series));
+        let mut hash = Sha256::new();
+        hash.update(b"parity-cash-edition-v1\n");
+        for (claim, observation) in rows {
+            hash.update(serde_json::to_vec(&(
+                &claim.isin,
+                &claim.symbol,
+                &claim.series,
+                &claim.line_key,
+                &claim.issuer_key,
+                &claim.legal_name,
+                &claim.share_form,
+                &claim.share_class,
+                &claim.paid_status,
+                &observation.display_name,
+                &observation.status,
+                &observation.raw_terms,
+            ))?);
+            hash.update(b"\n");
+        }
+        Ok(Some(hex::encode(hash.finalize())))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cash_fingerprint_ignores_row_order_and_tracks_effective_values() {
+    let claim = |symbol: &str| Claim {
+        line: 1,
+        isin: "INE002A01018".into(),
+        symbol: symbol.into(),
+        series: "EQ".into(),
+        line_key: symbol.into(),
+        issuer_key: "fixture".into(),
+        legal_name: "Fixture Ltd".into(),
+        share_form: "ordinary".into(),
+        share_class: None,
+        paid_status: "fully_paid".into(),
+    };
+    let artifact = || Artifact {
+        sha256: [0; 32],
+        bytes: 0,
+        archive: None,
+    };
+    let mut input = Input {
+        source: artifact(),
+        crosswalk: artifact(),
+        claims: vec![claim("ACME"), claim("BETA")],
+        records: (0..2)
+            .map(|claim| Record {
+                line: claim as u64 + 2,
+                display_name: "Fixture".into(),
+                status: "active".into(),
+                claim,
+                raw_terms: "10".into(),
+            })
+            .collect(),
+        source_rows: 2,
+        duplicate_rows: 0,
+        rejects: Vec::new(),
+        parse_time: Duration::ZERO,
+        validation_time: Duration::ZERO,
+    };
+    let original = input.normalized_sha256().unwrap();
+    assert!(original.is_some());
+    input.records.reverse();
+    input.records[0].line = 20;
+    assert_eq!(input.normalized_sha256().unwrap(), original);
+    input.records[0].raw_terms = "100".into();
+    assert_ne!(input.normalized_sha256().unwrap(), original);
+}
+
 pub fn valid_isin(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 12
@@ -426,7 +562,7 @@ pub fn code(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
-fn decimal(value: &str) -> Option<BigDecimal> {
+pub(crate) fn decimal(value: &str) -> Option<BigDecimal> {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
     if whole.is_empty()
         || whole.trim_start_matches('0').len() > 20
@@ -454,8 +590,12 @@ pub(crate) fn position(row: &StringRecord) -> u64 {
 
 type ClaimLookup = HashMap<String, Vec<usize>>;
 
-fn read_claims(path: &Path, archive: Option<&Path>) -> Result<(Artifact, Vec<Claim>, ClaimLookup)> {
-    let mut reader = csv(path, archive, CROSSWALK_HEADER)?;
+fn read_claims(
+    path: &Path,
+    archive: Option<&Path>,
+    byte_limit: Option<i64>,
+) -> Result<(Artifact, Vec<Claim>, ClaimLookup)> {
+    let mut reader = csv(path, archive, CROSSWALK_HEADER, byte_limit)?;
     let mut row = StringRecord::new();
     let mut claims: Vec<Claim> = Vec::new();
     let mut lookup: ClaimLookup = HashMap::new();
@@ -513,19 +653,36 @@ pub fn load(
     market_date: NaiveDate,
     archive: Option<&Path>,
 ) -> Result<Input> {
+    load_with_limit(file, crosswalk, format, market_date, archive, None)
+}
+
+pub(crate) fn load_with_limit(
+    file: &Path,
+    crosswalk: &Path,
+    format: Format,
+    market_date: NaiveDate,
+    archive: Option<&Path>,
+    byte_limit: Option<i64>,
+) -> Result<Input> {
     ensure!(!format.history(), "NSE notices are audit-only");
     let before_claims = Instant::now();
     let (crosswalk, claims, lookup) =
-        read_claims(crosswalk, archive).context("read verified crosswalk")?;
+        read_claims(crosswalk, archive, byte_limit).context("read verified crosswalk")?;
     let mut parse_time = Duration::ZERO;
     let mut validation_time = before_claims.elapsed();
-    let mut reader = csv(file, archive, format.header())?;
+    let bse = format == Format::BseCashScripV1;
+    let mut reader = if bse {
+        bse_csv(file, archive, byte_limit)?
+    } else {
+        csv(file, archive, format.header(), byte_limit)?
+    };
     let mut row = StringRecord::new();
     let mut records: Vec<Record> = Vec::new();
     let mut rejects = Vec::new();
     let mut seen_claims = vec![None; claims.len()];
     let mut symbol_keys: HashMap<(&str, &str), usize> = HashMap::new();
     let mut line_keys: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut scrips = HashMap::new();
     let mut source_rows = 0;
     let mut duplicate_rows = 0;
     loop {
@@ -537,7 +694,30 @@ pub fn load(
         }
         let start = Instant::now();
         source_rows += 1;
-        match normalize(&row, format, market_date, &claims, &lookup) {
+        let normalized = if bse {
+            ensure!(
+                source_rows <= crate::bse_audit::MAX_ROWS && row.len() == crate::bse_audit::COLUMNS,
+                "BSE cash file exceeds row bound or has an unsupported record width"
+            );
+            if matches!(row[7].trim(), "DB" | "GS" | "MF") {
+                validation_time += start.elapsed();
+                continue;
+            }
+            normalize_bse(&row, &claims, &lookup).and_then(|(scrip, record)| {
+                let observed = scrips.entry(scrip).or_insert(record.claim);
+                if *observed != record.claim {
+                    return Err(Reject::new(
+                        record.line,
+                        "conflicting-scrip-code",
+                        "one scrip code claims different reviewed listing lines",
+                    ));
+                }
+                Ok(record)
+            })
+        } else {
+            normalize(&row, format, market_date, &claims, &lookup)
+        };
+        match normalized {
             Err(reject) => rejects.push(reject),
             Ok(record) => {
                 let claim = &claims[record.claim];
@@ -586,6 +766,63 @@ pub fn load(
         parse_time,
         validation_time,
     })
+}
+
+fn normalize_bse(
+    row: &StringRecord,
+    claims: &[Claim],
+    lookup: &ClaimLookup,
+) -> std::result::Result<(i64, Record), Reject> {
+    use crate::bse_audit::{self, Status};
+    let line = position(row);
+    let reject = |code, detail| Reject::new(line, code, detail);
+    if row[7].trim() != "EQ" {
+        return Err(reject(
+            "unsupported-bse-type",
+            "only independently scoped cash-equity observations can be normalized",
+        ));
+    }
+    let (scrip, equity) =
+        bse_audit::equity(row).map_err(|reason| reject("invalid-bse-row", reason))?;
+    let status = match equity.status {
+        Status::Active => "active",
+        Status::Suspended => "suspended",
+        Status::Inactive => {
+            return Err(reject(
+                "unresolved-bse-inactive",
+                "inactive scrip requires independent lifecycle evidence",
+            ));
+        }
+    };
+    let claim = lookup
+        .get(equity.isin.as_str())
+        .and_then(|ids| {
+            ids.iter()
+                .copied()
+                .find(|&id| claims[id].symbol == equity.symbol && claims[id].series == equity.group)
+        })
+        .ok_or_else(|| {
+            reject(
+                "unverified-crosswalk",
+                "no verified issuer and line match for this BSE ISIN, symbol and group",
+            )
+        })?;
+    let raw_terms = format!(
+        "{scrip}|{}|{}|{}",
+        equity.market_lot,
+        equity.face_paise,
+        equity.tick.normalized()
+    );
+    Ok((
+        scrip,
+        Record {
+            line,
+            display_name: equity.name,
+            status: status.into(),
+            claim,
+            raw_terms,
+        },
+    ))
 }
 
 fn normalize(

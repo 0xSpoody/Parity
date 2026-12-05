@@ -63,7 +63,7 @@ impl SyntheticBroker {
              CREATE TABLE synthetic_broker.orders (
                 account uuid NOT NULL, id uuid NOT NULL, side text NOT NULL,
                 listing uuid NOT NULL, currency uuid NOT NULL, quantity_scale smallint NOT NULL,
-                product text NOT NULL, signed_prices boolean NOT NULL,
+                product text NOT NULL,
                 reports jsonb NOT NULL CHECK (jsonb_array_length(reports) BETWEEN 1 AND 128),
                 PRIMARY KEY(account,id)
              );
@@ -167,14 +167,7 @@ impl SyntheticBroker {
                         }
                         Some((terms.total, reference))
                     }) {
-                        push_fill(
-                            &mut reports,
-                            side,
-                            quantity,
-                            price,
-                            request.sent_at,
-                            request.signed_prices,
-                        )?;
+                        push_fill(&mut reports, side, quantity, price, request.sent_at)?;
                     }
                     if terms.instruction.validity == Validity::Ioc
                         && !reports.last().unwrap().status.terminal()
@@ -187,8 +180,8 @@ impl SyntheticBroker {
                 }
                 sqlx::query(
                     "INSERT INTO synthetic_broker.orders
-                    (account,id,side,listing,currency,quantity_scale,product,signed_prices,reports)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                    (account,id,side,listing,currency,quantity_scale,product,reports)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
                 )
                 .bind(request.account.id)
                 .bind(id)
@@ -200,29 +193,20 @@ impl SyntheticBroker {
                 .bind(request.currency)
                 .bind(i16::from(request.quantity_scale))
                 .bind(product)
-                .bind(request.signed_prices)
                 .bind(Json(&reports))
                 .execute(&mut *tx)
                 .await?;
                 reports
             }
             BrokerAction::Amend { broker_order, .. } | BrokerAction::Cancel { broker_order } => {
-                let (mut ledger, side, signed_prices) =
-                    lock(&mut tx, request.account, broker_order).await?;
+                let (mut ledger, side) = lock(&mut tx, request.account, broker_order).await?;
                 ensure!(
                     ledger.len() <= REPORT_LIMIT - 3,
                     "synthetic report capacity"
                 );
                 let original = ledger.len();
                 if let Some((quantity, price)) = script.before_mutation_fill {
-                    push_fill(
-                        &mut ledger,
-                        side,
-                        quantity,
-                        price,
-                        request.sent_at,
-                        signed_prices,
-                    )?;
+                    push_fill(&mut ledger, side, quantity, price, request.sent_at)?;
                 }
                 let mut report = next(&ledger, request.sent_at)?;
                 let disposition = if report.status.terminal() {
@@ -284,8 +268,8 @@ impl SyntheticBroker {
     ) -> Result<Report> {
         let mut tx = self.pool.begin().await?;
         lock_account(&mut tx, account).await?;
-        let (mut ledger, side, signed_prices) = lock(&mut tx, account, id).await?;
-        push_fill(&mut ledger, side, quantity, price, at, signed_prices)?;
+        let (mut ledger, side) = lock(&mut tx, account, id).await?;
+        push_fill(&mut ledger, side, quantity, price, at)?;
         save(&mut tx, &ledger).await?;
         tx.commit().await?;
         Ok(ledger.pop().unwrap())
@@ -315,15 +299,12 @@ impl SyntheticBroker {
     ) -> Result<Option<Report>> {
         let mut tx = self.pool.begin().await?;
         lock_account(&mut tx, account).await?;
-        let (mut ledger, side, signed_prices) = lock(&mut tx, account, id).await?;
+        let (mut ledger, side) = lock(&mut tx, account, id).await?;
         let mut report = next(&ledger, at)?;
         if report.status != Status::AwaitingTrigger || !report.terms.triggered(side, price) {
             return Ok(None);
         }
-        ensure!(
-            price > 0 || signed_prices,
-            "synthetic observation violates price sign"
-        );
+        ensure!(price > 0, "synthetic observation violates price sign");
         report.status = Status::Triggered;
         report.trigger_observed = Some(price);
         ledger.push(report.clone());
@@ -341,7 +322,7 @@ impl SyntheticBroker {
     ) -> Result<Report> {
         let mut tx = self.pool.begin().await?;
         lock_account(&mut tx, account).await?;
-        let (mut ledger, _, _) = lock(&mut tx, account, id).await?;
+        let (mut ledger, _) = lock(&mut tx, account, id).await?;
         let mut report = next(&ledger, at)?;
         ensure!(!report.status.terminal(), "synthetic order is closed");
         if status == Status::Working {
@@ -454,7 +435,6 @@ impl Broker for SyntheticBroker {
             stop_market: true,
             ioc: true,
             financing: true,
-            signed_commodity_futures: true,
             position_exit: true,
         }
     }
@@ -517,24 +497,16 @@ async fn lock_account(conn: &mut PgConnection, account: Account) -> Result<()> {
     Ok(())
 }
 
-async fn lock(
-    conn: &mut PgConnection,
-    account: Account,
-    id: Uuid,
-) -> Result<(Vec<Report>, Side, bool)> {
-    let (Json(ledger), side,signed_prices): (Json<Vec<Report>>, String,bool) = sqlx::query_as(
-        "SELECT reports,side,signed_prices FROM synthetic_broker.orders WHERE account=$1 AND id=$2 FOR UPDATE",
+async fn lock(conn: &mut PgConnection, account: Account, id: Uuid) -> Result<(Vec<Report>, Side)> {
+    let (Json(ledger), side): (Json<Vec<Report>>, String) = sqlx::query_as(
+        "SELECT reports,side FROM synthetic_broker.orders WHERE account=$1 AND id=$2 FOR UPDATE",
     )
     .bind(account.id)
     .bind(id)
     .fetch_one(conn)
     .await?;
     ensure!(ledger[0].account == account, "synthetic tenant mismatch");
-    Ok((
-        ledger,
-        if side == "buy" { Side::Buy } else { Side::Sell },
-        signed_prices,
-    ))
+    Ok((ledger, if side == "buy" { Side::Buy } else { Side::Sell }))
 }
 
 fn next(ledger: &[Report], at: DateTime<Utc>) -> Result<Report> {
@@ -554,14 +526,13 @@ fn push_fill(
     quantity: i64,
     price: i64,
     at: DateTime<Utc>,
-    signed_prices: bool,
 ) -> Result<()> {
     let mut report = next(ledger, at)?;
     ensure!(
         !report.status.terminal() && quantity > 0 && quantity <= report.remaining,
         "synthetic fill quantity exceeds the remaining amount"
     );
-    if !(price > 0 || signed_prices)
+    if price <= 0
         || !report.terms.price_allowed(side, price)
         || report.terms.instruction.order_type.is_stop() && !report.status.activated()
     {

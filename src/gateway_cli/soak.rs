@@ -71,7 +71,6 @@ struct ClientCheck {
 struct ClientConfig {
     index: usize,
     address: std::net::SocketAddr,
-    secret: Arc<String>,
     trust: Arc<rustls::ClientConfig>,
     shutdown: watch::Receiver<bool>,
 }
@@ -84,7 +83,6 @@ async fn clients_loop(mut cfg: ClientConfig) -> ClientCheck {
         let mut dial = match g::transport::Dial::connect(
             cfg.address,
             "localhost",
-            &cfg.secret,
             cfg.trust.clone(),
             DEADLINE,
         )
@@ -217,10 +215,10 @@ pub async fn run(args: Soak) -> Result<()> {
         ),
         ttl,
     )?;
-    let secret = Arc::new(Uuid::new_v4().simple().to_string());
+
     let server = g::transport::Server {
         hub: hub.clone(),
-        identity: Arc::new(g::transport::Identity::new(&secret, grant.clone())?),
+        grant: grant.clone(),
         tls: g::transport::server_tls(&args.cert, &args.key)?,
         metrics: Arc::new(g::transport::SocketMetrics::default()),
         limits: Default::default(),
@@ -236,7 +234,6 @@ pub async fn run(args: Soak) -> Result<()> {
         readers.spawn(clients_loop(ClientConfig {
             index,
             address,
-            secret: secret.clone(),
             trust: trust.clone(),
             shutdown: signal.clone(),
         }));
@@ -268,6 +265,7 @@ pub async fn run(args: Soak) -> Result<()> {
                     version: g::VERSION,
                     revision: 1,
                     selectors: vec![key.selector()],
+                    ..Default::default()
                 })
                 .map_err(|reason| anyhow::anyhow!("test mailbox setup {reason:?}"))?;
                 Some(slow)

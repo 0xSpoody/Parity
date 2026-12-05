@@ -5,7 +5,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::NaiveDate;
 use uuid::Uuid;
 
 use super::{load::Projection, search::SearchIndex, *};
@@ -78,6 +77,7 @@ struct Namespace {
     isin: bool,
     symbol: bool,
     series: bool,
+    reviewed: Option<(ProviderPurpose, Uuid)>,
 }
 
 pub struct Catalog {
@@ -86,7 +86,6 @@ pub struct Catalog {
     pub(super) instruments: Vec<Instrument>,
     pub(super) listings: Vec<Listing>,
     listing_terms: Vec<ListingTerms>,
-    derivatives: Vec<Derivative>,
     pub(super) aliases: Vec<Alias>,
     pub(super) funds: Vec<FundCode>,
     pub(super) classifications: Vec<Classification>,
@@ -95,7 +94,6 @@ pub struct Catalog {
     listing_order: Vec<u32>,
     alias_order: Vec<u32>,
     symbols: Vec<u32>,
-    chain: Vec<u32>,
     namespaces: HashMap<Uuid, Namespace>,
     isin_namespace: Option<Uuid>,
     routes: HashSet<ProviderRoute>,
@@ -183,13 +181,12 @@ impl Catalog {
             instruments.push(Instrument {
                 id: row.id,
                 kind,
-                asset_class: kind.asset_class().unwrap_or(AssetClass::Derivative),
+                asset_class: kind.asset_class(),
                 name: text.intern(&row.name, limits.string_bytes)?,
                 issuer: text.optional(row.issuer, limits.string_bytes)?,
                 scheme: text.optional(row.scheme, limits.string_bytes)?,
                 product: text.optional(row.product, limits.string_bytes)?,
                 category: text.optional(row.category, limits.string_bytes)?,
-                derivative: None,
             });
         }
         let mut listings = Vec::with_capacity(data.listings.len());
@@ -288,6 +285,12 @@ impl Catalog {
             };
             let isin = row.standard == "isin";
             let series = row.standard == "symbol_series";
+            let reviewed = match (row.reviewed_purpose.as_deref(), row.reviewed_capability) {
+                (None, None) => None,
+                (Some("market-data"), Some(cap)) => Some((ProviderPurpose::MarketData, cap)),
+                (Some("execution"), Some(cap)) => Some((ProviderPurpose::Execution, cap)),
+                _ => anyhow::bail!("invalid reviewed provider namespace"),
+            };
             ensure!(
                 matches!(row.standard.as_str(), "isin" | "symbol_series" | "generic"),
                 "invalid identifier standard"
@@ -309,8 +312,9 @@ impl Catalog {
                             scope,
                             target,
                             isin,
-                            symbol: series || row.code == "contract-symbol",
-                            series
+                            symbol: series,
+                            series,
+                            reviewed,
                         }
                     )
                     .is_none(),
@@ -409,154 +413,6 @@ impl Catalog {
         classifications.sort_unstable_by(|a, b| {
             (a.instrument, a.scheme, &a.code).cmp(&(b.instrument, b.scheme, &b.code))
         });
-        let mut denomination_rows = HashMap::with_capacity(data.denominations.len());
-        for row in data.denominations {
-            ensure!(
-                [
-                    row.terms.quality_ref.as_deref(),
-                    row.terms.settlement_ref.as_deref()
-                ]
-                .into_iter()
-                .flatten()
-                .all(|v| v.len() <= 4096),
-                "oversized denomination reference"
-            );
-            ensure!(
-                denomination_rows
-                    .insert(row.contract_id, row.terms)
-                    .is_none(),
-                "overlapping denomination facts"
-            );
-        }
-        let mut derivatives = Vec::with_capacity(data.contracts.len());
-        for row in data.contracts {
-            let linked = target(&row.instrument, Some(&row.listing))?;
-            let listing = linked.listing.expect("typed derivative listing");
-            let underlying = target(&row.underlying, None)?.instrument;
-            let instrument = linked.instrument;
-            let kind = instruments[instrument as usize].kind;
-            let right = match row.right.as_deref() {
-                None => None,
-                Some("call") => Some(OptionRight::Call),
-                Some("put") => Some(OptionRight::Put),
-                _ => anyhow::bail!("invalid option right"),
-            };
-            ensure!(
-                instrument != underlying
-                    && matches!(kind, Kind::Future | Kind::Option)
-                    && right.is_some() == (kind == Kind::Option)
-                    && instruments[instrument as usize]
-                        .derivative
-                        .replace(derivatives.len() as u32)
-                        .is_none(),
-                "invalid derivative identity"
-            );
-            let specification = match (
-                row.expiry,
-                row.lot_size,
-                row.multiplier,
-                row.settlement_method,
-            ) {
-                (Some(expiry), Some(lot_size), Some(multiplier), Some(settlement_method)) => {
-                    ensure!(
-                        lot_size > 0
-                            && multiplier > 0
-                            && (kind == Kind::Option) == row.strike.is_some(),
-                        "invalid derivative specification"
-                    );
-                    Some(Specification {
-                        expiry,
-                        lot_size,
-                        multiplier,
-                        settlement_method,
-                        last_trade_at: row.last_trade_at,
-                        strike: row.strike,
-                        exercise_style: row.exercise_style,
-                        quantity_freeze: row.quantity_freeze,
-                        settlement_currency_id: row.settlement_currency,
-                    })
-                }
-                (None, None, None, None) => None,
-                _ => anyhow::bail!("partial derivative specification row"),
-            };
-            let denomination = denomination_rows.remove(&row.instrument).map(Box::new);
-            let complete = specification.as_ref().is_some_and(|s| {
-                s.last_trade_at.is_some()
-                    && s.quantity_freeze.is_some()
-                    && listings[listing as usize].terms.is_some()
-                    && if row.requires_denomination {
-                        denomination
-                            .as_deref()
-                            .is_some_and(|d| complete_market(s, d, kind))
-                    } else {
-                        s.settlement_method == "cash" && s.settlement_currency_id.is_some()
-                    }
-            });
-            let expired =
-                row.expired || listings[listing as usize].status == ListingStatus::Expired;
-            derivatives.push(Derivative {
-                right,
-                expired,
-                specification_complete: complete,
-                specification,
-                denomination,
-                instrument,
-                listing,
-                underlying,
-            });
-        }
-        ensure!(
-            denomination_rows.is_empty(),
-            "denomination has no matching contract"
-        );
-        for d in &derivatives {
-            let mut root = d.underlying;
-            if instruments[root as usize].kind == Kind::Future {
-                ensure!(
-                    instruments[d.instrument as usize].kind == Kind::Option,
-                    "future may not reference another future"
-                );
-                root = derivatives[instruments[root as usize]
-                    .derivative
-                    .context("underlying future is missing")?
-                    as usize]
-                    .underlying;
-            }
-            instruments[d.instrument as usize].asset_class = instruments[root as usize]
-                .kind
-                .asset_class()
-                .context("invalid derivative underlying chain")?;
-        }
-        ensure!(
-            instruments
-                .iter()
-                .all(|i| matches!(i.kind, Kind::Future | Kind::Option) == i.derivative.is_some()),
-            "derivative instrument has no matching identity"
-        );
-        let mut chain = derivatives
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| {
-                (!d.expired
-                    && d.specification.is_some()
-                    && listings[d.listing as usize].status == ListingStatus::Active)
-                    .then_some(i as u32)
-            })
-            .collect::<Vec<_>>();
-        chain.sort_unstable_by(|i, j| {
-            let select = |i: u32| {
-                let d = &derivatives[i as usize];
-                let s = d.specification.as_ref().expect("active terms");
-                (
-                    d.underlying,
-                    s.expiry,
-                    s.strike.as_ref(),
-                    d.right,
-                    d.instrument,
-                )
-            };
-            select(*i).cmp(&select(*j))
-        });
         let capabilities: HashMap<_, _> = data
             .capabilities
             .into_iter()
@@ -568,6 +424,12 @@ impl Catalog {
             let ns = namespaces
                 .get(&route.namespace)
                 .context("unregistered provider namespace")?;
+            if ns
+                .reviewed
+                .is_some_and(|reviewed| reviewed != (route.purpose, route.capability))
+            {
+                continue;
+            }
             ensure!(
                 ns.provider == route.provider
                     && !ns.isin
@@ -616,7 +478,6 @@ impl Catalog {
             instruments,
             listings,
             listing_terms,
-            derivatives,
             aliases,
             funds,
             classifications,
@@ -625,7 +486,6 @@ impl Catalog {
             listing_order,
             alias_order,
             symbols,
-            chain,
             namespaces,
             isin_namespace,
             routes,
@@ -718,115 +578,15 @@ impl Catalog {
             .iter()
             .take_while(move |c| c.instrument == slot)
     }
-    pub fn contract(&self, id: Uuid) -> Option<&Derivative> {
-        self.instrument(id)?
-            .derivative
-            .map(|d| &self.derivatives[d as usize])
-    }
-    pub fn derivative_target(&self, id: Uuid) -> Option<Target<'_>> {
-        self.contract(id).map(|d| {
-            self.target(Slots {
-                instrument: d.instrument,
-                listing: Some(d.listing),
-            })
-        })
-    }
-    pub fn underlying(&self, id: Uuid) -> Option<&Instrument> {
-        self.contract(id)
-            .map(|d| &self.instruments[d.underlying as usize])
-    }
     pub fn readiness(&self, listing: Uuid) -> Option<Readiness> {
         let l = self.listing(listing)?;
-        let spec = self.instruments[l.instrument as usize]
-            .derivative
-            .map(|i| &self.derivatives[i as usize]);
         Some(Readiness {
             identity_present: true,
-            specification_complete: spec.map_or(l.terms.is_some(), |s| s.specification_complete),
+            specification_complete: l.terms.is_some(),
             listing_status: l.status,
-            expired: l.status == ListingStatus::Expired || spec.is_some_and(|s| s.expired),
+            expired: l.status == ListingStatus::Expired,
             authorization: Authorization::Unchecked,
         })
-    }
-
-    pub fn chain<'a>(
-        &'a self,
-        underlying: Uuid,
-        filter: ChainFilter<'a>,
-        limit: usize,
-    ) -> impl Iterator<Item = (&'a Instrument, &'a Derivative)> + 'a {
-        self.filtered_chain(underlying, filter)
-            .take(limit.min(4096))
-            .map(|d| (&self.instruments[d.instrument as usize], d))
-    }
-
-    pub fn expiries<'a>(
-        &'a self,
-        underlying: Uuid,
-        filter: ChainFilter<'a>,
-        limit: usize,
-    ) -> impl Iterator<Item = NaiveDate> + 'a {
-        let mut previous = None;
-        self.filtered_chain(underlying, filter)
-            .map(|d| d.specification.as_ref().expect("current expiry").expiry)
-            .filter(move |expiry| previous.replace(*expiry) != Some(*expiry))
-            .take(limit.min(4096))
-    }
-
-    pub fn strikes<'a>(
-        &'a self,
-        underlying: Uuid,
-        expiry: NaiveDate,
-        mut filter: ChainFilter<'a>,
-        limit: usize,
-    ) -> impl Iterator<Item = &'a sqlx::types::BigDecimal> + 'a {
-        filter.expiry = Some(expiry);
-        let mut previous = None;
-        self.filtered_chain(underlying, filter)
-            .filter_map(|d| d.specification.as_ref().and_then(|s| s.strike.as_ref()))
-            .filter(move |strike| previous.replace(*strike) != Some(*strike))
-            .take(limit.min(4096))
-    }
-
-    fn filtered_chain<'a>(
-        &'a self,
-        underlying: Uuid,
-        filter: ChainFilter<'a>,
-    ) -> impl Iterator<Item = &'a Derivative> + 'a {
-        let slot = self
-            .by_instrument
-            .get(&underlying)
-            .copied()
-            .unwrap_or(u32::MAX);
-        let sort_key = move |i: &u32| {
-            let d = &self.derivatives[*i as usize];
-            (
-                d.underlying,
-                d.specification
-                    .as_ref()
-                    .expect("indexed operative specification")
-                    .expiry,
-            )
-        };
-        let from = self
-            .chain
-            .partition_point(|i| sort_key(i) < (slot, filter.expiry.unwrap_or(NaiveDate::MIN)));
-        let through = self
-            .chain
-            .partition_point(|i| sort_key(i) <= (slot, filter.expiry.unwrap_or(NaiveDate::MAX)));
-        self.chain[from..through]
-            .iter()
-            .map(|i| &self.derivatives[*i as usize])
-            .filter(move |d| {
-                filter.right.is_none_or(|r| d.right == Some(r))
-                    && filter
-                        .kind
-                        .is_none_or(|k| self.instruments[d.instrument as usize].kind == k)
-                    && filter.strike.is_none_or(|strike| {
-                        d.specification.as_ref().and_then(|s| s.strike.as_ref()) == Some(strike)
-                    })
-                    && filter.market.matches(&self.listings[d.listing as usize])
-            })
     }
 
     fn target(&self, s: Slots) -> Target<'_> {
@@ -840,10 +600,6 @@ impl Catalog {
         if target
             .listing
             .is_some_and(|l| l.status == ListingStatus::Expired)
-            || target
-                .instrument
-                .derivative
-                .is_some_and(|d| self.derivatives[d as usize].expired)
         {
             Resolution::Expired
         } else {
@@ -1050,14 +806,6 @@ impl Catalog {
                     + self.symbols.capacity())
                     * size_of::<u32>(),
             search_index_bytes: self.search.bytes(),
-            derivative_chain_bytes: self.chain.capacity() * size_of::<u32>(),
-            derivative_record_bytes: self.derivatives.capacity() * size_of::<Derivative>()
-                + self
-                    .derivatives
-                    .iter()
-                    .filter(|d| d.denomination.is_some())
-                    .count()
-                    * size_of::<Denomination>(),
             other_reference_bytes: self.listing_terms.capacity() * size_of::<ListingTerms>()
                 + self.classifications.capacity() * size_of::<Classification>()
                 + self.availability.capacity() * size_of::<Availability>()
@@ -1084,22 +832,4 @@ fn range(
         "out-of-snapshot effective identifier or availability"
     );
     Ok(EffectiveRange { from, until })
-}
-
-fn complete_market(s: &Specification, d: &Denomination, kind: Kind) -> bool {
-    d.settlement_ref.is_some()
-        && (kind != Kind::Option || d.exercise_outcome.is_some())
-        && match s.settlement_method.as_str() {
-            "cash" => s.settlement_currency_id.is_some(),
-            "physical" => {
-                d.delivery_unit.is_some()
-                    && d.delivery_quantity.is_some()
-                    && d.delivery_grade.is_some()
-                    && d.delivery_location.is_some()
-                    && d.quality_ref.is_some()
-                    && d.delivery_from.is_some()
-                    && d.delivery_through.is_some()
-            }
-            _ => d.exercise_outcome.as_deref() == Some("future_position"),
-        }
 }

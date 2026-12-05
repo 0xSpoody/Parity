@@ -431,6 +431,65 @@ async fn investment_pipeline() {
     println!(
         "PASS missing investment publication grant blocks archiving and leaves the catalog unchanged"
     );
+    active_scope_upgrade(&mut admin, &mut reader, &mut writer).await;
+}
+
+async fn active_scope_upgrade(
+    admin: &mut PgConnection,
+    reader: &mut PgConnection,
+    writer: &mut PgConnection,
+) {
+    let historical: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT id,kind FROM instrument.instrument WHERE kind IN ('fixed_income','trust_unit') ORDER BY id",
+    )
+    .fetch_all(&mut *reader)
+    .await
+    .unwrap();
+    assert!(historical.iter().any(|(_, kind)| kind == "fixed_income"));
+    assert!(historical.iter().any(|(_, kind)| kind == "trust_unit"));
+    let migrated = Migrator::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+        .await
+        .unwrap();
+    migrated.run_direct(&mut *admin).await.unwrap();
+    let still_recorded: Vec<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT id,kind FROM instrument.instrument WHERE kind IN ('fixed_income','trust_unit') ORDER BY id",
+    )
+    .fetch_all(&mut *reader)
+    .await
+    .unwrap();
+    assert_eq!(historical, still_recorded);
+    let runtime = parity_db::runtime::CatalogStore::new(Default::default(), vec![]);
+    runtime.refresh(reader).await.unwrap();
+    let projected = runtime.current().unwrap();
+    for (id, _) in historical {
+        assert!(projected.instrument(id).is_none());
+    }
+    let fund: uuid::Uuid = sqlx::query_scalar(
+        "SELECT instrument_id FROM instrument.issued_security WHERE issue_key='unit-101'",
+    )
+    .fetch_one(&mut *reader)
+    .await
+    .unwrap();
+    assert_eq!(
+        projected.instrument(fund).unwrap().product.as_deref(),
+        Some("etf")
+    );
+    let result = sqlx::query(
+        "INSERT INTO instrument.instrument(kind,display_name,evidence_id)
+         SELECT $1,'Out-of-scope synthetic issue',evidence_id FROM instrument.instrument LIMIT 1",
+    );
+    let error = result
+        .bind("fixed_income")
+        .execute(&mut *writer)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("outside the active investment scope")
+    );
+    check(reader, "legacy debt and trusts remain attributable but are absent from active projection and new issuance",
+        "SELECT NOT EXISTS (SELECT FROM instrument.active_investment WHERE kind IN ('fixed_income','trust_unit'))").await;
 }
 
 const CURRENT_QUERY: &str = "

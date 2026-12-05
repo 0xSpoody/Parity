@@ -133,7 +133,6 @@ fn trade_volume_quote_freshness_and_session_state_are_independent() {
             size: 10,
         },
         Observation::CumulativeVolume(600),
-        Observation::OpenInterest(0),
         Observation::BestBidAsk {
             bid: Some(level(10195, 2)),
             ask: Some(level(10205, 3)),
@@ -148,10 +147,7 @@ fn trade_volume_quote_freshness_and_session_state_are_independent() {
     }
     assert_eq!(trades, 1);
     let quote = reader.quote(key, Instant::now()).unwrap();
-    assert_eq!(
-        (quote.last_price, quote.volume, quote.open_interest),
-        (Some(10200), Some(600), Some(0))
-    );
+    assert_eq!((quote.last_price, quote.volume), (Some(10200), Some(600)));
     assert!(quote.last_price_fresh && quote.best_fresh);
     assert!(reader.book(key, Instant::now()).is_none());
     let volume = event(key, None, Observation::CumulativeVolume(590));

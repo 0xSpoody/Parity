@@ -16,8 +16,6 @@ pub enum MarkKind {
     Nav,
     DirtyBond,
     CleanBond { accrued_per_quote_unit: Decimal },
-    Settlement,
-    Premium,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,7 +135,6 @@ pub struct Valuation {
     pub value: i128,
     pub gross_unrealized: i128,
     pub net_unrealized: Option<i128>,
-    pub notional: i128,
 }
 
 fn observable(
@@ -166,16 +163,14 @@ pub fn value_position(key: PositionKey, position: &Position, mark: Mark) -> Resu
         mark.listing,
         mark.currency,
         mark.specification,
-    ) || (mark.price.coefficient < 0 && terms.asset != Asset::Future)
+    ) || mark.price.coefficient < 0
     {
         return Err(Fault::Scope);
     }
     let price = match (terms.asset, mark.kind) {
         (Asset::Equity | Asset::Trust, MarkKind::Trade)
         | (Asset::FundNav, MarkKind::Nav)
-        | (Asset::Bond, MarkKind::DirtyBond)
-        | (Asset::Future, MarkKind::Settlement)
-        | (Asset::Option, MarkKind::Premium) => mark.price,
+        | (Asset::Bond, MarkKind::DirtyBond) => mark.price,
         (
             Asset::Bond,
             MarkKind::CleanBond {
@@ -204,18 +199,13 @@ pub fn value_position(key: PositionKey, position: &Position, mark: Mark) -> Resu
     };
     let pnl = sub(signed, basis)?;
     Ok(Valuation {
-        value: if terms.asset == Asset::Future {
-            sum(pnl, position.unsettled)?
-        } else {
-            signed
-        },
+        value: signed,
         gross_unrealized: pnl,
         net_unrealized: if position.charges_known {
             Some(sub(pnl, position.open_charges)?)
         } else {
             None
         },
-        notional: signed,
     })
 }
 
@@ -313,10 +303,9 @@ impl ValuationBook {
             .filter(|mark| mark.specification == terms.specification);
         let cached = if position.units == 0 {
             Some(Valuation {
-                value: position.unsettled,
+                value: 0,
                 gross_unrealized: 0,
                 net_unrealized: Some(0),
-                notional: 0,
             })
         } else {
             mark.map(|mark| value_position(key, &position, mark))

@@ -11,6 +11,7 @@ pub enum Timeframe {
     Daily,
     Weekly,
     Monthly,
+    Yearly,
 }
 
 impl Timeframe {
@@ -160,7 +161,7 @@ impl Calendar {
                             Timeframe::Daily => window.day = interval,
                             Timeframe::Weekly => window.week = interval,
                             Timeframe::Monthly => window.month = interval,
-                            Timeframe::Seconds(_) => unreachable!(),
+                            Timeframe::Seconds(_) | Timeframe::Yearly => unreachable!(),
                         }
                     }
                     start = end;
@@ -280,7 +281,7 @@ fn dates(date: NaiveDate, frame: Timeframe) -> Result<(NaiveDate, NaiveDate)> {
                     .and_then(|d| d.pred_opt()),
             )
         }
-        Timeframe::Seconds(_) => unreachable!(),
+        Timeframe::Seconds(_) | Timeframe::Yearly => unreachable!(),
     };
     first.zip(last).ok_or(Error::Calendar)
 }

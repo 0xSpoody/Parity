@@ -288,46 +288,6 @@ async fn verify_catalog_assets(
         Fault::Conflict,
     );
     store.append(scope, actor, &nav).await.unwrap();
-    let (instrument,listing,specification):(Uuid,Uuid,Uuid)=sqlx::query_as("SELECT l.instrument_id,l.id,s.id FROM instrument.listing l
-        JOIN instrument.contract_specification s ON s.contract_id=l.instrument_id WHERE l.id=md5('execution-listing')::uuid")
-        .fetch_one(admin).await.unwrap();
-    let key = PositionKey {
-        instrument,
-        listing: Some(listing),
-        book: 4,
-    };
-    let terms = Terms {
-        asset: Asset::Future,
-        specification,
-        currency,
-        money_scale: 2,
-        quantity_scale: 0,
-        multiplier: d("25"),
-    };
-    let mut future = trade(801, 401, key, terms, "5", "100.00", "0");
-    future.provenance.source = provider;
-    let mut off_lot = trade(801, 401, key, terms, "4", "100.00", "0");
-    off_lot.provenance.source = provider;
-    expect(
-        store.append(scope, actor, &off_lot).await.unwrap_err(),
-        Fault::Conflict,
-    );
-    store.append(scope, actor, &future).await.unwrap();
-    let mut settlement = event(
-        802,
-        402,
-        Fact::Variation {
-            key,
-            terms,
-            settlement_price: d("101.00"),
-            observed_cash: d("125"),
-        },
-    );
-    settlement.provenance.source = provider;
-    store.append(scope, actor, &settlement).await.unwrap();
-    let (_, state) = store.snapshot(scope, actor).await.unwrap();
-    assert_eq!(state.positions[&key].realized_net, 12_500);
-    assert_eq!(state.cash[&currency].variation, 12_500);
 }
 
 fn cash_event(n: u128, at: i64, provider: Uuid, currency: Uuid, amount: &str) -> Event {
@@ -417,16 +377,6 @@ async fn durable_portfolio() {
             .units,
         5
     );
-    verify_identity_authority(
-        &admin,
-        &options,
-        &store,
-        (scope, other),
-        actor,
-        provider,
-        key,
-    )
-    .await;
     expect(
         store
             .import_fill(other, Principal(id(44)), order, fill)
@@ -775,7 +725,7 @@ async fn durable_portfolio() {
     let migrated: (i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM public._sqlx_migrations WHERE success),
         (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),(SELECT count(*) FROM portfolio_migrations._sqlx_migrations WHERE success)")
         .fetch_one(&admin).await.unwrap();
-    assert_eq!(migrated, (14, 4, 2));
+    assert_eq!(migrated, (35, 10, 3));
     sqlx::query("UPDATE portfolio.book SET version=8 WHERE id=$1")
         .bind(scope.portfolio)
         .execute(&admin)
@@ -803,204 +753,6 @@ async fn durable_portfolio() {
     .await;
     println!(
         "PASS durable portfolio, exact fill lineage, correction and reversal replay, reconciliation, scope and permissions"
-    );
-}
-
-async fn verify_identity_authority(
-    admin: &PgPool,
-    options: &PgConnectOptions,
-    store: &PortfolioStore,
-    (scope, other): (Scope, Scope),
-    principal: Principal,
-    provider: Uuid,
-    key: PositionKey,
-) {
-    use parity_db::{
-        identity::{self, Identity, Keyring, Mail, MailDelivery, Passwords, financial},
-        runtime,
-    };
-    use std::{
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
-
-    #[derive(Default)]
-    struct Mailbox(Mutex<Option<Mail>>);
-    impl MailDelivery for Mailbox {
-        async fn send(&self, mail: Mail) -> identity::Result<()> {
-            *self.0.lock().unwrap() = Some(mail);
-            Ok(())
-        }
-    }
-    identity::migrate_isolated(&mut admin.acquire().await.unwrap())
-        .await
-        .unwrap();
-    let role = |statement| {
-        PgPoolOptions::new()
-            .after_connect(move |db, _| {
-                Box::pin(async move {
-                    sqlx::query(statement).execute(db).await?;
-                    Ok(())
-                })
-            })
-            .connect_with(options.clone())
-    };
-    let auth_pool = role("SET ROLE parity_identity").await.unwrap();
-    let keys = || Keyring::new(1, [(1, [31; 32])]).unwrap();
-    let identity = Identity::new(
-        auth_pool,
-        keys(),
-        Passwords::new(1, "a known compromised password").unwrap(),
-        identity::Policy::default(),
-    )
-    .unwrap();
-    let mail = Mailbox::default();
-    identity
-        .request_email("portfolio-authority@example.test", false)
-        .await
-        .unwrap();
-    assert!(
-        identity::deliver_one(
-            &role("SET ROLE parity_identity_delivery").await.unwrap(),
-            &keys(),
-            &mail
-        )
-        .await
-        .unwrap()
-    );
-    let code = mail.0.lock().unwrap().take().unwrap().code.unwrap();
-    let primary = identity
-        .verify_email(&code, "several words from a synthetic oracle".into(), false)
-        .await
-        .unwrap()
-        .unwrap();
-    let mfa = identity.start_mfa(&primary.challenge, false).await.unwrap();
-    let totp = totp_rs::Totp::from_url(&mfa.setup_uri)
-        .unwrap()
-        .generate(Utc::now().timestamp() as u64)
-        .to_string();
-    let tokens = identity
-        .confirm_mfa(&mfa.challenge, &totp, "Portfolio authority fixture")
-        .await
-        .unwrap()
-        .tokens;
-    let auth = identity.authenticate(&tokens.access).await.unwrap();
-    assert!(matches!(
-        financial::holdings(&identity, store, &tokens.access, scope).await,
-        Err(identity::Error::Denied)
-    ));
-    sqlx::query("INSERT INTO identity.financial_principal(user_id,principal_id) VALUES($1,$2)")
-        .bind(auth.user())
-        .bind(principal.0)
-        .execute(admin)
-        .await
-        .unwrap();
-    let (_, positions) = financial::holdings(&identity, store, &tokens.access, scope)
-        .await
-        .unwrap();
-    assert_eq!(positions.positions[&key].units, 5);
-    assert_eq!(
-        financial::transactions(&identity, store, &tokens.access, scope, 0, 10)
-            .await
-            .unwrap()
-            .1
-            .len(),
-        1
-    );
-    assert!(matches!(
-        financial::holdings(&identity, store, &tokens.access, other).await,
-        Err(identity::Error::Denied)
-    ));
-    assert!(matches!(
-        financial::transactions(&identity, store, &tokens.access, other, 0, 10).await,
-        Err(identity::Error::Denied)
-    ));
-    let scopes = [scope, other];
-    let cuts = [time(99), time(500)];
-    let request = analytics::HistoricalRequest {
-        scopes: &scopes,
-        cuts: &cuts,
-        knowledge: analytics::Knowledge::Restated {
-            known_through: Utc::now(),
-        },
-        currency: analytics::ReportingCurrency {
-            id: positions.positions[&key].terms.currency,
-            scale: 2,
-        },
-        evidence: &[],
-        operation: analytics::AnalyticalUse::Internal,
-    };
-    assert!(matches!(
-        financial::portfolio_valuation(&identity, store, &tokens.access, request).await,
-        Err(identity::Error::Denied)
-    ));
-    let orders = execution::ExecutionStore::new(
-        role("SET ROLE parity_execution").await.unwrap(),
-        Arc::new(runtime::CatalogStore::new(
-            runtime::Limits::default(),
-            vec![],
-        )),
-        execution::Route {
-            provider: runtime::ProviderRoute {
-                provider,
-                namespace: Uuid::nil(),
-                capability: Uuid::nil(),
-                purpose: runtime::ProviderPurpose::Execution,
-            },
-            scope: runtime::Scope::Global,
-            catalog_age: Duration::from_secs(1),
-        },
-    );
-    let order: Uuid =
-        sqlx::query_scalar("SELECT id FROM execution.orders WHERE account=$1 LIMIT 1")
-            .bind(scope.account.id)
-            .fetch_one(admin)
-            .await
-            .unwrap();
-    assert!(
-        financial::orders(
-            &identity,
-            &orders,
-            &tokens.access,
-            scope.account,
-            Uuid::nil(),
-            Some(order),
-            10
-        )
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    assert!(
-        financial::orders(
-            &identity,
-            &orders,
-            &tokens.access,
-            other.account,
-            Uuid::nil(),
-            Some(order),
-            10
-        )
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    identity.revoke(auth, None).await.unwrap();
-    assert!(matches!(
-        financial::orders(
-            &identity,
-            &orders,
-            &tokens.access,
-            scope.account,
-            Uuid::nil(),
-            None,
-            10
-        )
-        .await,
-        Err(identity::Error::Denied)
-    ));
-    println!(
-        "PASS identity authority to exact holdings, financial transactions, orders, and consolidated analytics"
     );
 }
 

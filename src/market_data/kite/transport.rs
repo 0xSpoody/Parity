@@ -13,7 +13,7 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    Mode, TextControl, decode_text,
+    Mode, Segment, TextControl, decode_text,
     protocol::{MAX_BINARY, MAX_PACKETS, MAX_TEXT},
 };
 
@@ -122,6 +122,12 @@ impl Socket {
     async fn send(&mut self, action: &str, mode: Option<Mode>, tokens: &[u32]) -> Result<()> {
         if tokens.is_empty() || tokens.len() > MAX_PACKETS || tokens.contains(&0) {
             return Err(FeedError::Limit);
+        }
+        if tokens
+            .iter()
+            .any(|&token| Segment::from_token(token).is_err())
+        {
+            return Err(FeedError::Protocol);
         }
         let value = match mode {
             Some(mode) => json!([mode, tokens]),

@@ -23,8 +23,6 @@ pub enum Asset {
     FundNav,
     Trust,
     Bond,
-    Future,
-    Option,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -41,12 +39,11 @@ impl PositionKey {
             Product::Delivery => 1,
             Product::Intraday => 2,
             Product::Financing => 3,
-            Product::Carry => 4,
         }
     }
 
     fn valid(self) -> bool {
-        !self.instrument.is_nil() && self.listing.is_none_or(|id| !id.is_nil()) && self.book <= 4
+        !self.instrument.is_nil() && self.listing.is_none_or(|id| !id.is_nil()) && self.book <= 3
     }
 }
 
@@ -210,13 +207,8 @@ pub enum Fact {
         replacement_identifier: String,
         dates: CorporateDates,
     },
-    Variation {
-        key: PositionKey,
-        terms: Terms,
-        settlement_price: Decimal,
-        observed_cash: Decimal,
-    },
-    CloseContract {
+    #[serde(rename = "close_contract")]
+    BondRedemption {
         key: PositionKey,
         terms: Terms,
         close_price: Decimal,
@@ -238,8 +230,7 @@ impl Fact {
             | Self::TransferIn { key, .. }
             | Self::TransferOut { key, .. }
             | Self::Split { key, .. }
-            | Self::Variation { key, .. }
-            | Self::CloseContract { key, .. }
+            | Self::BondRedemption { key, .. }
             | Self::Income { key, .. }
             | Self::IdentityNotice { key, .. }
             | Self::Bonus { key, .. } => Some(*key),
@@ -254,8 +245,7 @@ impl Fact {
             | Self::Trade { terms, .. }
             | Self::TransferIn { terms, .. }
             | Self::TransferOut { terms, .. }
-            | Self::Variation { terms, .. }
-            | Self::CloseContract { terms, .. } => Some(*terms),
+            | Self::BondRedemption { terms, .. } => Some(*terms),
             _ => None,
         }
     }
@@ -365,7 +355,6 @@ pub struct Position {
     pub realized_gross: i128,
     pub realized_net: i128,
     pub charges_known: bool,
-    pub unsettled: i128,
     pub lots: VecDeque<Lot>,
 }
 
@@ -379,7 +368,6 @@ impl Position {
             realized_gross: 0,
             realized_net: 0,
             charges_known: true,
-            unsettled: 0,
             lots: VecDeque::new(),
         }
     }
@@ -415,7 +403,6 @@ impl Position {
             realized_gross: self.realized_gross,
             realized_net: self.realized_net,
             charges_known: self.charges_known,
-            unsettled: self.unsettled,
             lots,
         }
     }
@@ -523,7 +510,6 @@ pub struct Cash {
     pub income: i128,
     pub charges: i128,
     pub trade: i128,
-    pub variation: i128,
     pub conversion: i128,
 }
 
@@ -534,7 +520,6 @@ enum Flow {
     Income,
     Charge,
     Trade,
-    Variation,
     Conversion,
 }
 
@@ -548,7 +533,6 @@ impl Cash {
             income: 0,
             charges: 0,
             trade: 0,
-            variation: 0,
             conversion: 0,
         }
     }
@@ -564,7 +548,6 @@ impl Cash {
             Flow::Income => &mut self.income,
             Flow::Charge => &mut self.charges,
             Flow::Trade => &mut self.trade,
-            Flow::Variation => &mut self.variation,
             Flow::Conversion => &mut self.conversion,
         };
         *field = sum(*field, value)?;
@@ -671,7 +654,7 @@ impl Accounting {
                 let charges = exact(*charges, terms.money_scale)?;
                 if units == 0
                     || charges < 0
-                    || (gross < 0 && terms.asset != Asset::Future)
+                    || gross < 0
                     || (pos.units != 0 && pos.units.signum() != units.signum())
                 {
                     return Err(Fault::Invalid);
@@ -693,7 +676,7 @@ impl Accounting {
                 movement,
                 ..
             } => {
-                if movement.is_nil() || terms.asset == Asset::Future {
+                if movement.is_nil() {
                     return Err(Fault::Unsupported);
                 }
                 let pos = position.as_mut().ok_or(Fault::Corrupt)?;
@@ -719,15 +702,13 @@ impl Accounting {
                 charges,
                 ..
             } => {
-                if price.coefficient == 0 && terms.asset != Asset::Future {
+                if price.coefficient == 0 {
                     return Err(Fault::Invalid);
                 }
                 let pos = position.as_mut().ok_or(Fault::Corrupt)?;
                 let units = exact(*quantity, terms.quantity_scale)?;
                 let (trade, fee) = apply_trade(pos, self.policy, event, units, *price, *charges)?;
-                if terms.asset != Asset::Future {
-                    record(terms.currency, terms.money_scale, trade, Flow::Trade)?;
-                }
+                record(terms.currency, terms.money_scale, trade, Flow::Trade)?;
                 if fee != 0 {
                     record(
                         terms.currency,
@@ -844,45 +825,14 @@ impl Accounting {
                     return Err(Fault::Invalid);
                 }
             }
-            Fact::Variation {
-                terms,
-                settlement_price,
-                observed_cash,
-                ..
-            } => {
-                if terms.asset != Asset::Future {
-                    return Err(Fault::Unsupported);
-                }
-                let pos = position.as_mut().ok_or(Fault::Corrupt)?;
-                let mut new_basis = 0;
-                for lot in &mut pos.lots {
-                    lot.gross = terms.value(absolute(lot.units)?, *settlement_price)?;
-                    new_basis = sum(new_basis, lot.gross)?;
-                }
-                let movement = sub(new_basis, pos.gross_basis)?;
-                let open_pnl = if pos.units < 0 {
-                    sub(0, movement)?
-                } else {
-                    movement
-                };
-                let total = sum(pos.unsettled, open_pnl)?;
-                if total != exact(*observed_cash, terms.money_scale)? {
-                    return Err(Fault::Conflict);
-                }
-                pos.gross_basis = new_basis;
-                pos.unsettled = 0;
-                pos.realized_gross = sum(pos.realized_gross, open_pnl)?;
-                pos.realized_net = sum(pos.realized_net, open_pnl)?;
-                record(terms.currency, terms.money_scale, total, Flow::Variation)?;
-            }
-            Fact::CloseContract {
+            Fact::BondRedemption {
                 terms,
                 close_price,
                 charges,
                 ..
             } => {
                 let pos = position.as_mut().ok_or(Fault::Corrupt)?;
-                if !matches!(terms.asset, Asset::Option | Asset::Future | Asset::Bond) {
+                if terms.asset != Asset::Bond {
                     return Err(Fault::Unsupported);
                 }
                 let units = sub(0, pos.units)?;
@@ -891,9 +841,7 @@ impl Accounting {
                 }
                 let (trade, fee) =
                     apply_trade(pos, self.policy, event, units, *close_price, *charges)?;
-                if terms.asset != Asset::Future {
-                    record(terms.currency, terms.money_scale, trade, Flow::Trade)?;
-                }
+                record(terms.currency, terms.money_scale, trade, Flow::Trade)?;
                 if fee != 0 {
                     record(
                         terms.currency,
@@ -957,7 +905,7 @@ fn apply_trade(
 ) -> Result<(i128, i128)> {
     let terms = pos.terms;
     let quantity = absolute(units)?;
-    if quantity == 0 || (price.coefficient < 0 && terms.asset != Asset::Future) {
+    if quantity == 0 || price.coefficient < 0 {
         return Err(Fault::Invalid);
     }
     let amount = terms.value(quantity, price)?;
@@ -986,9 +934,6 @@ fn apply_trade(
         };
         pos.realized_gross = sum(pos.realized_gross, realized)?;
         pos.realized_net = sum(pos.realized_net, sub(sub(realized, basis_fee)?, close_fee)?)?;
-        if terms.asset == Asset::Future {
-            pos.unsettled = sum(pos.unsettled, realized)?;
-        }
     }
     let open = (quantity - closed) * units.signum();
     if open != 0 {

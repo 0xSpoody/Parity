@@ -802,7 +802,7 @@ async fn validate_catalog(
     effective: DateTime<Utc>,
 ) -> Result<()> {
     if let Some(key) = fact.key() {
-        let kind: String = sqlx::query_scalar("SELECT i.kind FROM instrument.instrument i WHERE i.id=$1 AND
+        let kind: String = sqlx::query_scalar("SELECT i.kind FROM instrument.instrument i WHERE i.id=$1 AND i.kind IN ('equity','fund_unit','fixed_income','trust_unit') AND
             ($2::uuid IS NULL OR EXISTS(SELECT FROM instrument.listing l WHERE l.id=$2 AND l.instrument_id=i.id))")
             .bind(key.instrument).bind(key.listing).fetch_optional(&mut *db).await?.ok_or(Fault::Invalid)?;
         if let Some(terms) = fact.terms() {
@@ -812,8 +812,6 @@ async fn validate_catalog(
                     | ("fund_unit", Asset::FundNav | Asset::Equity)
                     | ("fixed_income", Asset::Bond)
                     | ("trust_unit", Asset::Trust)
-                    | ("future", Asset::Future)
-                    | ("option", Asset::Option)
             );
             ensure!(matches, Fault::Conflict);
             validate_currency(db, terms.currency, terms.money_scale).await?;
@@ -850,39 +848,7 @@ async fn validate_catalog(
                 }
                 return Ok(());
             }
-            if matches!(terms.asset, Asset::Future | Asset::Option) {
-                ensure!(key.listing.is_some(), Fault::MissingSettlement);
-                let (multiplier, settlement, lot, method): (BigDecimal, Option<Uuid>, BigDecimal, String) = sqlx::query_as(
-                    "SELECT multiplier,settlement_currency_id,lot_size,settlement_method FROM instrument.contract_specification
-                     WHERE id=$1 AND contract_id=$2 AND effective_during @> $3::timestamptz",
-                ).bind(terms.specification).bind(key.instrument).bind(effective).fetch_optional(&mut *db).await?.ok_or(Fault::MissingSettlement)?;
-                let actual = from_sql(multiplier, terms.multiplier.scale)?;
-                ensure!(
-                    actual == terms.multiplier && settlement == Some(terms.currency),
-                    Fault::Conflict
-                );
-                if matches!(fact, Fact::CloseContract { .. }) {
-                    ensure!(method == "cash", Fault::MissingSettlement);
-                }
-                if let Fact::Trade { quantity, .. } = fact {
-                    let lot = from_sql(lot, terms.quantity_scale)?.coefficient;
-                    ensure!(
-                        lot > 0 && exact(*quantity, terms.quantity_scale)? % lot == 0,
-                        Fault::Conflict
-                    );
-                }
-                let (size, quote): (i16, Uuid) = sqlx::query_as(
-                    "SELECT quantity_scale,quote_currency_id FROM instrument.listing_terms WHERE listing_id=$1
-                    AND effective_during @> $2::timestamptz AND upper_inf(recorded_during)",
-                )
-                .bind(key.listing)
-                .bind(effective)
-                .fetch_optional(&mut *db)
-                .await?
-                .ok_or(Fault::MissingSettlement)?;
-                ensure!(quote == terms.currency, Fault::MissingSettlement);
-                ensure!(size == i16::from(terms.quantity_scale), Fault::Conflict);
-            } else if let Some(listing) = key.listing {
+            if let Some(listing) = key.listing {
                 let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM instrument.listing_terms
                     WHERE id=$1 AND listing_id=$2 AND quote_currency_id=$3 AND quantity_scale=$4 AND effective_during @> $5::timestamptz)")
                     .bind(terms.specification).bind(listing).bind(terms.currency).bind(i16::from(terms.quantity_scale))
@@ -939,8 +905,6 @@ struct Binding {
     precision: Precision,
     multiplier: Decimal,
     asset: Option<ExecutionAsset>,
-    specification: Option<Uuid>,
-    settlement_currency: Option<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -988,31 +952,11 @@ async fn fill_event(db: &mut PgConnection, scope: Scope, order: Uuid, fill: Uuid
     );
     let asset = match binding.asset.ok_or(Fault::Unsupported)? {
         ExecutionAsset::Equity | ExecutionAsset::Etf => Asset::Equity,
-        ExecutionAsset::Future
-        | ExecutionAsset::CommodityFuture
-        | ExecutionAsset::CurrencyFuture => Asset::Future,
-        ExecutionAsset::Option
-        | ExecutionAsset::CommodityOption
-        | ExecutionAsset::CurrencyOption => Asset::Option,
-    };
-    let derivative = matches!(asset, Asset::Future | Asset::Option);
-    let currency = if derivative {
-        let settlement = binding
-            .settlement_currency
-            .ok_or(Fault::MissingSettlement)?;
-        ensure!(settlement == binding.currency, Fault::MissingSettlement);
-        settlement
-    } else {
-        binding.currency
     };
     let terms = Terms {
         asset,
-        specification: if derivative {
-            binding.specification.ok_or(Fault::MissingSettlement)?
-        } else {
-            binding.listing_terms
-        },
-        currency,
+        specification: binding.listing_terms,
+        currency: binding.currency,
         money_scale: row
             .minor_unit
             .and_then(|scale| u8::try_from(scale).ok())

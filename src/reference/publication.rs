@@ -13,22 +13,14 @@ use uuid::Uuid;
 use crate::database::{self, BATCH};
 
 use super::{
-    fixture::{self, Batch, Contract, Row},
-    history::{LIFECYCLE, MEMBERSHIP, METHODOLOGY, SPECIFICATION, TERMS},
-    identifiers,
-    markets::{self, LISTED_TERMS, Market, MarketIdentity},
+    fixture::{self, Batch, Row},
+    history::{MEMBERSHIP, METHODOLOGY},
 };
 
 #[derive(FromRow)]
 pub(super) struct Scope {
     dataset: Uuid,
     administrator: Uuid,
-    pub(super) segment: Uuid,
-    pub(super) venue: Uuid,
-    currency: Uuid,
-    pub(super) exchange_namespace: Uuid,
-    pub(super) provider_namespace: Uuid,
-    pub(super) symbol_namespace: Uuid,
 }
 
 #[derive(Debug, Serialize)]
@@ -37,7 +29,6 @@ pub struct Receipt {
     pub outcome: &'static str,
     pub version: Option<i64>,
     pub accepted: usize,
-    pub new_contracts: usize,
     pub duplicates: usize,
     pub sha256: String,
     pub parse_ms: f64,
@@ -58,11 +49,6 @@ pub struct PublicationStages {
     evidence_ms: f64,
     checkpoint_and_revision_ms: f64,
     benchmark_writes_ms: f64,
-    contract_writes_ms: f64,
-    identifier_reconcile_ms: f64,
-    identifier_insert_ms: f64,
-    identifier_rows_closed: usize,
-    identifier_rows_inserted: u64,
     finalize_version_ms: f64,
     deferred_checks_ms: f64,
     commit_ms: f64,
@@ -118,24 +104,6 @@ pub async fn publish_fixture(
     file: &Path,
     archive: &Path,
 ) -> Result<Receipt> {
-    publish(db, file, archive, None).await
-}
-
-pub async fn publish_market_fixture(
-    db: &mut PgConnection,
-    file: &Path,
-    archive: &Path,
-    market: Market,
-) -> Result<Receipt> {
-    publish(db, file, archive, Some(market)).await
-}
-
-async fn publish(
-    db: &mut PgConnection,
-    file: &Path,
-    archive: &Path,
-    market: Option<Market>,
-) -> Result<Receipt> {
     let started = Instant::now();
     let isolated: bool = sqlx::query_scalar(
         "SELECT current_database() ~ '^parity_test_[0-9a-f]{32}$'
@@ -145,26 +113,12 @@ async fn publish(
         isolated,
         "reference fixtures require a fresh isolated loopback parity_test_<32 hex digits> database"
     );
-    let (venue, segment, dataset) = market.map_or(
-        ("FIXTURE-REF", "derivatives", "reference-fixture"),
-        Market::scope,
-    );
     let scope: Scope = sqlx::query_as(
-        "SELECT d.id AS dataset,i.id AS administrator,s.id AS segment,v.id AS venue,c.id AS currency,
-                n.id AS exchange_namespace,pn.id AS provider_namespace,sn.id AS symbol_namespace
-         FROM source.provider p JOIN source.dataset d ON d.provider_id=p.id AND d.code=$3
+        "SELECT d.id AS dataset,i.id AS administrator
+         FROM source.provider p JOIN source.dataset d ON d.provider_id=p.id AND d.code='reference-fixture'
          JOIN instrument.issuer i ON i.entity_key='reference-fixture-administrator'
-         JOIN reference.venue v ON v.code=$1
-         JOIN reference.segment s ON s.venue_id=v.id AND s.code=$2
-         JOIN reference.currency c ON c.code='XTS'
-         JOIN instrument.identifier_namespace n ON n.authority_id=p.id AND n.code='exchange-token'
-         JOIN instrument.identifier_namespace pn ON pn.authority_id=p.id AND pn.code='provider-token'
-         JOIN instrument.identifier_namespace sn ON sn.authority_id=p.id AND sn.code='contract-symbol'
-         WHERE p.code='reference-fixture'
-           AND ROW(n.standard,n.scope_kind,n.target_kind)=ROW('generic','segment','listing')
-           AND ROW(pn.standard,pn.scope_kind,pn.target_kind)=ROW('generic','segment','listing')
-           AND ROW(sn.standard,sn.scope_kind,sn.target_kind)=ROW('generic','segment','listing')",
-    ).bind(venue).bind(segment).bind(dataset).fetch_optional(&mut *db).await?.context("missing isolated reference fixture scope")?;
+         WHERE p.code='reference-fixture'",
+    ).fetch_optional(&mut *db).await?.context("missing isolated reference fixture scope")?;
     authorize(db, scope.dataset).await?;
     let prior = checkpoint(db, scope.dataset).await?;
     let preflight_ms = ms(started);
@@ -176,10 +130,6 @@ async fn publish(
             .context("open existing fixture archive directory")?;
         ensure!(directory.is_dir(), "fixture archive must be a directory");
         let mut batch = fixture::load(&file, Some(&directory))?;
-        ensure!(
-            batch.manifest.market == market,
-            "fixture manifest does not match the approved market scope"
-        );
         let archiving = Instant::now();
         let artifact = batch.artifact.archive(&directory)?;
         Ok::<_, anyhow::Error>((batch, artifact, ms(archiving)))
@@ -209,7 +159,6 @@ async fn publish(
         outcome: "rejected",
         version: None,
         accepted: 0,
-        new_contracts: 0,
         duplicates: batch.duplicates,
         sha256: hex::encode(artifact.sha256),
         parse_ms: batch.elapsed_ms,
@@ -245,8 +194,7 @@ async fn publish(
                 .indexes
                 .iter()
                 .map(|r| r.line)
-                .chain(batch.members.iter().map(|r| r.line))
-                .chain(batch.contracts.iter().map(|r| r.line)),
+                .chain(batch.members.iter().map(|r| r.line)),
         )
         .await
     }
@@ -379,13 +327,6 @@ async fn apply(
     let writing_indexes = Instant::now();
     write_indexes(db, ctx, batch, &resolved).await?;
     receipt.stages.benchmark_writes_ms = ms(writing_indexes);
-    let writing_contracts = Instant::now();
-    write_contracts(db, ctx, batch, &resolved, &mut receipt.stages).await?;
-    if batch.manifest.market.is_some() {
-        markets::validate_future_links(db, ctx, &resolved.contracts).await?;
-    }
-    receipt.stages.contract_writes_ms = ms(writing_contracts);
-
     let finalizing = Instant::now();
     authorize(db, dataset).await?;
     let committed: i64 =
@@ -406,45 +347,33 @@ async fn apply(
         .await?;
     receipt.stages.deferred_checks_ms = ms(checking);
     receipt.accepted = batch.unique();
-    receipt.new_contracts = resolved.new_contracts;
     receipt.version = Some(version);
     receipt.outcome = "published";
     Ok(())
 }
 
-pub(super) struct Identity {
-    pub(super) instrument: Uuid,
-    pub(super) listing: Uuid,
-    pub(super) new: bool,
-    pub(super) underlying: Uuid,
-    pub(super) underlying_kind: &'static str,
-    pub(super) market: Option<MarketIdentity>,
-}
-
 struct Resolved<'a> {
     indexes: HashMap<&'a str, (Uuid, bool)>,
     equities: HashMap<String, Uuid>,
-    contracts: Vec<Identity>,
-    new_contracts: usize,
     underlying_resolution_ms: f64,
 }
 
 impl Resolved<'_> {
-    fn underlying(&self, key: &str, line: u64) -> Result<(Uuid, &'static str)> {
+    fn constituent(&self, key: &str, line: u64) -> Result<Uuid> {
         if let Some(index) = key.strip_prefix("index:") {
             return self
                 .indexes
                 .get(index)
-                .map(|(id, _)| (*id, "benchmark"))
+                .map(|(id, _)| *id)
                 .with_context(|| format!("unresolved benchmark {index}"))
                 .with_context(|| RecordLine(line));
         }
         let isin = key
             .strip_prefix("isin:")
-            .context("invalid underlying key")?;
+            .context("invalid constituent key")?;
         self.equities
             .get(isin)
-            .map(|id| (*id, "equity"))
+            .copied()
             .with_context(|| format!("unresolved equity ISIN {isin}"))
             .with_context(|| RecordLine(line))
     }
@@ -456,21 +385,7 @@ async fn resolve<'a>(
     batch: &'a Batch,
 ) -> Result<Resolved<'a>> {
     let started = Instant::now();
-    if batch.manifest.market.is_some() {
-        let contracts = markets::resolve(db, ctx, batch).await?;
-        return Ok(Resolved {
-            indexes: HashMap::new(),
-            equities: HashMap::new(),
-            new_contracts: contracts.iter().filter(|row| row.new).count(),
-            contracts,
-            underlying_resolution_ms: ms(started),
-        });
-    }
-    let underlying = batch
-        .contracts
-        .iter()
-        .map(|r| r.value.underlying.as_str())
-        .chain(batch.members.iter().map(|r| r.value.member.as_str()));
+    let members = batch.members.iter().map(|r| r.value.member.as_str());
     let mut index_keys: BTreeSet<_> = batch
         .indexes
         .iter()
@@ -478,7 +393,7 @@ async fn resolve<'a>(
         .chain(batch.members.iter().map(|r| r.value.benchmark.as_str()))
         .collect();
     let mut isins = BTreeSet::new();
-    for key in underlying {
+    for key in members {
         if let Some(index) = key.strip_prefix("index:") {
             index_keys.insert(index);
         } else if let Some(isin) = key.strip_prefix("isin:") {
@@ -529,11 +444,9 @@ async fn resolve<'a>(
         }
     }
 
-    let mut resolved = Resolved {
+    let resolved = Resolved {
         indexes,
         equities,
-        contracts: Vec::with_capacity(batch.contracts.len()),
-        new_contracts: 0,
         underlying_resolution_ms: ms(started),
     };
     for row in &batch.members {
@@ -542,60 +455,7 @@ async fn resolve<'a>(
             "line {}: unresolved constituent benchmark",
             row.line
         );
-        resolved.underlying(&row.value.member, row.line)?;
-    }
-    for chunk in batch.contracts.chunks(BATCH) {
-        #[derive(Serialize)]
-        struct Claim<'a> {
-            underlying_id: Uuid,
-            #[serde(flatten)]
-            input: &'a Contract,
-        }
-        let claims = chunk
-            .iter()
-            .map(|row| {
-                Ok(Claim {
-                    underlying_id: resolved.underlying(&row.value.underlying, row.line)?.0,
-                    input: &row.value,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let existing: Vec<(String, Uuid, Uuid, bool)> = sqlx::query_as(
-            "SELECT c.continuity_key::text,c.instrument_id,c.listing_id,
-                ROW(c.underlying_id,c.kind,c.original_expiry_date,c.original_strike,c.option_right,c.series_key)
-                IS NOT DISTINCT FROM ROW(p.underlying_id,p.kind,p.original_expiry_date,p.original_strike,p.option_right,p.series_key)
-             FROM jsonb_to_recordset($1) AS p(key text,underlying_id uuid,kind text,original_expiry_date date,
-                original_strike numeric,option_right text,series_key text)
-             JOIN instrument.derivative_contract c ON c.segment_id=$2 AND c.continuity_key=p.key",
-        ).bind(Json(&claims)).bind(ctx.scope.segment).fetch_all(&mut *db).await?;
-        let existing: HashMap<_, _> = existing
-            .into_iter()
-            .map(|(key, id, listing, agrees)| (key, (id, listing, agrees)))
-            .collect();
-        for row in chunk {
-            let (underlying, underlying_kind) =
-                resolved.underlying(&row.value.underlying, row.line)?;
-            let (instrument, listing, new) =
-                if let Some(&(instrument, listing, agrees)) = existing.get(&row.value.key) {
-                    ensure!(
-                        agrees,
-                        "line {}: continuity key conflicts with original contract identity",
-                        row.line
-                    );
-                    (instrument, listing, false)
-                } else {
-                    resolved.new_contracts += 1;
-                    (Uuid::new_v4(), Uuid::new_v4(), true)
-                };
-            resolved.contracts.push(Identity {
-                instrument,
-                listing,
-                new,
-                underlying,
-                underlying_kind,
-                market: None,
-            });
-        }
+        resolved.constituent(&row.value.member, row.line)?;
     }
     Ok(resolved)
 }
@@ -657,7 +517,7 @@ async fn write_indexes(
         .map(|row| {
             Ok(MemberFact {
                 benchmark_id: resolved.indexes[row.value.benchmark.as_str()].0,
-                member_id: resolved.underlying(&row.value.member, row.line)?.0,
+                member_id: resolved.constituent(&row.value.member, row.line)?,
                 evidence_id: ctx.evidence[&row.line],
                 row,
             })
@@ -670,168 +530,5 @@ async fn write_indexes(
     for chunk in rows.chunks(BATCH) {
         MEMBERSHIP.insert(db, ctx.effective_at, &chunk).await?;
     }
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct ContractFact<'a> {
-    instrument_id: Uuid,
-    listing_id: Uuid,
-    underlying_id: Uuid,
-    underlying_kind: &'static str,
-    segment_id: Uuid,
-    product_id: Option<Uuid>,
-    quote_currency_id: Uuid,
-    settlement_currency_id: Option<Uuid>,
-    evidence_id: Uuid,
-    #[serde(flatten)]
-    row: &'a Row<Contract>,
-}
-
-fn contract_facts<'a>(
-    ctx: &Context,
-    rows: &'a [Row<Contract>],
-    ids: &[Identity],
-) -> Vec<ContractFact<'a>> {
-    rows.iter()
-        .zip(ids)
-        .map(|(row, id)| ContractFact {
-            instrument_id: id.instrument,
-            listing_id: id.listing,
-            underlying_id: id.underlying,
-            underlying_kind: id.underlying_kind,
-            segment_id: ctx.scope.segment,
-            product_id: id.market.as_ref().map(|market| market.product),
-            quote_currency_id: id
-                .market
-                .as_ref()
-                .map_or(ctx.scope.currency, |market| market.quote),
-            settlement_currency_id: id.market.as_ref().map_or_else(
-                || (row.value.settlement_method == "cash").then_some(ctx.scope.currency),
-                |market| market.settlement,
-            ),
-            evidence_id: ctx.evidence[&row.line],
-            row,
-        })
-        .collect()
-}
-
-async fn write_contracts(
-    db: &mut PgConnection,
-    ctx: &Context,
-    batch: &Batch,
-    resolved: &Resolved<'_>,
-    stages: &mut PublicationStages,
-) -> Result<()> {
-    let boundary = if batch.manifest.market.is_some() {
-        batch
-            .contracts
-            .partition_point(|row| row.value.kind == "future")
-    } else {
-        batch.contracts.len()
-    };
-    let chunks = batch.contracts[..boundary]
-        .chunks(BATCH)
-        .zip(resolved.contracts[..boundary].chunks(BATCH))
-        .chain(
-            batch.contracts[boundary..]
-                .chunks(BATCH)
-                .zip(resolved.contracts[boundary..].chunks(BATCH)),
-        );
-    let mut identifier_changes = Vec::new();
-    for (chunk, ids) in chunks.clone() {
-        let facts = contract_facts(ctx, chunk, ids);
-        let new: Vec<_> = facts
-            .iter()
-            .zip(ids)
-            .filter_map(|(fact, id)| id.new.then_some(fact))
-            .collect();
-        if !new.is_empty() {
-            sqlx::query(
-                "INSERT INTO instrument.instrument(id,kind,display_name,evidence_id)
-                 SELECT instrument_id,kind,key,evidence_id FROM jsonb_to_recordset($1)
-                    AS j(instrument_id uuid,kind text,key text,evidence_id uuid)",
-            )
-            .bind(Json(&new))
-            .execute(&mut *db)
-            .await?;
-            sqlx::query(
-                "INSERT INTO instrument.listing(id,instrument_id,instrument_kind,segment_id,evidence_id)
-                 SELECT listing_id,instrument_id,kind,segment_id,evidence_id FROM jsonb_to_recordset($1)
-                    AS j(listing_id uuid,instrument_id uuid,kind text,segment_id uuid,evidence_id uuid)",
-            ).bind(Json(&new)).execute(&mut *db).await?;
-            sqlx::query(
-                "INSERT INTO instrument.derivative_contract(instrument_id,kind,listing_id,segment_id,underlying_id,
-                     underlying_kind,original_expiry_date,option_right,original_strike,series_key,evidence_id,continuity_key,product_id)
-                 SELECT instrument_id,kind,listing_id,segment_id,underlying_id,underlying_kind,original_expiry_date,
-                    option_right,original_strike,series_key,evidence_id,key,product_id
-                 FROM jsonb_to_recordset($1) AS j(instrument_id uuid,kind text,listing_id uuid,segment_id uuid,
-                    underlying_id uuid,underlying_kind text,original_expiry_date date,option_right text,
-                    original_strike numeric,series_key text,evidence_id uuid,key text,product_id uuid)",
-            ).bind(Json(&new)).execute(&mut *db).await.context("original contract identity conflicts with the catalog")?;
-        }
-        if new.len() == facts.len() {
-            SPECIFICATION
-                .insert_new(db, ctx.effective_at, &facts)
-                .await?;
-            TERMS.insert_new(db, ctx.effective_at, &facts).await?;
-            LIFECYCLE.insert_new(db, ctx.effective_at, &facts).await?;
-        } else {
-            SPECIFICATION.apply(db, ctx.effective_at, &facts).await?;
-            TERMS.apply(db, ctx.effective_at, &facts).await?;
-            LIFECYCLE.apply(db, ctx.effective_at, &facts).await?;
-            let reconciling = Instant::now();
-            identifier_changes.extend(identifiers::stage_changes(db, ctx, chunk, ids).await?);
-            stages.identifier_reconcile_ms += ms(reconciling);
-        }
-        if batch.manifest.market.is_some() {
-            #[derive(Serialize)]
-            struct ListedFact<'a> {
-                contract_id: Uuid,
-                denomination_currency_id: Uuid,
-                dimension: &'a str,
-                evidence_id: Uuid,
-                terms: &'a markets::MarketTerms,
-            }
-            let listed = chunk
-                .iter()
-                .zip(ids)
-                .map(|(row, id)| {
-                    let market = id.market.as_ref().expect("resolved market");
-                    ListedFact {
-                        contract_id: id.instrument,
-                        denomination_currency_id: market.denomination,
-                        dimension: &market.dimension,
-                        evidence_id: ctx.evidence[&row.line],
-                        terms: row
-                            .value
-                            .market_terms
-                            .as_ref()
-                            .expect("validated market terms"),
-                    }
-                })
-                .collect::<Vec<_>>();
-            if new.len() == facts.len() {
-                LISTED_TERMS
-                    .insert_new(db, ctx.effective_at, &listed)
-                    .await?;
-            } else {
-                LISTED_TERMS.apply(db, ctx.effective_at, &listed).await?;
-            }
-        }
-    }
-    // Every relinquished token must close before any replacement is inserted, including across chunks.
-    let inserting = Instant::now();
-    stages.identifier_rows_closed = identifiers::closed_count(&identifier_changes);
-    stages.identifier_rows_inserted = async {
-        let mut inserted = identifiers::insert_changes(db, ctx, &identifier_changes).await?;
-        for (chunk, ids) in chunks {
-            inserted += identifiers::insert_new(db, ctx, chunk, ids).await?;
-        }
-        Ok::<_, anyhow::Error>(inserted)
-    }
-    .await
-    .context("conflicting identifier or overlapping validity")?;
-    stages.identifier_insert_ms = ms(inserting);
     Ok(())
 }

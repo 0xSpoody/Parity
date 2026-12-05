@@ -6,11 +6,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::types::BigDecimal;
 
-use super::markets::{Market, MarketTerms};
 use super::stream::Input;
 use crate::input::{Artifact, code, valid_isin};
 
@@ -26,7 +25,6 @@ pub struct Manifest {
     pub revision: String,
     pub effective_at: DateTime<Utc>,
     pub corrects: Option<String>,
-    pub market: Option<Market>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,44 +46,12 @@ pub struct Member {
     pub weight: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Contract {
-    pub key: String,
-    pub series_key: String,
-    pub underlying: String,
-    pub kind: String,
-    pub original_expiry_date: NaiveDate,
-    pub original_strike: Option<String>,
-    pub option_right: Option<String>,
-    pub expiry_date: NaiveDate,
-    pub last_trade_at: Option<DateTime<Utc>>,
-    pub strike: Option<String>,
-    pub exercise_style: Option<String>,
-    pub lot_size: String,
-    pub multiplier: String,
-    pub price_tick: String,
-    pub price_scale: i16,
-    pub quantity_step: String,
-    pub quantity_scale: i16,
-    pub quantity_freeze: String,
-    pub settlement_method: String,
-    pub status: String,
-    pub reason: Option<String>,
-    pub exchange_token: Option<String>,
-    pub provider_token: Option<String>,
-    pub symbol: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub market_terms: Option<MarketTerms>,
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Record {
     Manifest(Manifest),
     Index(Index),
     Member(Member),
-    Contract(Box<Contract>),
 }
 
 #[derive(Debug, Serialize)]
@@ -99,7 +65,6 @@ pub struct Batch {
     pub manifest: Manifest,
     pub indexes: Vec<Row<Index>>,
     pub members: Vec<Row<Member>>,
-    pub contracts: Vec<Row<Contract>>,
     pub artifact: Artifact,
     pub duplicates: usize,
     pub elapsed_ms: f64,
@@ -107,7 +72,7 @@ pub struct Batch {
 
 impl Batch {
     pub fn unique(&self) -> usize {
-        self.indexes.len() + self.members.len() + self.contracts.len()
+        self.indexes.len() + self.members.len()
     }
 }
 
@@ -123,9 +88,6 @@ pub(super) fn load(file: &Path, archive: Option<&Path>) -> Result<Batch> {
     let mut manifest = None;
     let mut indexes = BTreeMap::new();
     let mut members = BTreeMap::new();
-    let mut contracts = BTreeMap::new();
-    let mut aliases = BTreeMap::new();
-    let mut originals = BTreeMap::new();
     let mut duplicates = 0;
     while (&mut input)
         .take(MAX_LINE + 1)
@@ -177,7 +139,7 @@ pub(super) fn load(file: &Path, archive: Option<&Path>) -> Result<Batch> {
                 }
                 Record::Member(mut value) => {
                     ensure!(
-                        code(&value.benchmark) && valid_underlying(&value.member),
+                        code(&value.benchmark) && valid_member(&value.member),
                         "invalid constituent identity"
                     );
                     ensure!(
@@ -194,11 +156,6 @@ pub(super) fn load(file: &Path, archive: Option<&Path>) -> Result<Batch> {
                         line,
                     )?
                 }
-                Record::Contract(value) => {
-                    let mut value = *value;
-                    value.validate()?;
-                    insert(&mut contracts, value.key.clone(), value, line)?
-                }
             };
             duplicates += usize::from(duplicate);
             Ok(())
@@ -207,73 +164,13 @@ pub(super) fn load(file: &Path, archive: Option<&Path>) -> Result<Batch> {
     }
     let manifest = manifest.context("missing fixture manifest")?;
     ensure!(
-        !indexes.is_empty() || !members.is_empty() || !contracts.is_empty(),
+        !indexes.is_empty() || !members.is_empty(),
         "fixture contains no records"
     );
-    ensure!(
-        manifest.market.is_none() || indexes.is_empty() && members.is_empty(),
-        "listed derivatives require registered benchmark identities"
-    );
-    for row in contracts.values_mut() {
-        match (manifest.market, &mut row.value.market_terms) {
-            (Some(market), Some(terms)) => terms
-                .validate(
-                    market,
-                    &row.value.kind,
-                    &row.value.underlying,
-                    &row.value.settlement_method,
-                )
-                .with_context(|| format!("fixture line {}", row.line))?,
-            (None, None) => ensure!(
-                valid_underlying(&row.value.underlying),
-                "unverified equity or index underlying"
-            ),
-            _ => {
-                anyhow::bail!("listed derivative terms require the manifest market and vice versa")
-            }
-        }
-    }
-    // Snapshot-scope conflicts are detectable before taking a publication lock.
-    for Row { line, value } in contracts.values() {
-        for (kind, alias) in [
-            ("exchange-token", &value.exchange_token),
-            ("provider-token", &value.provider_token),
-            ("symbol", &value.symbol),
-        ] {
-            if let Some(alias) = alias {
-                ensure!(
-                    aliases.insert((kind, alias), *line).is_none(),
-                    "line {line}: conflicting {kind}"
-                );
-            }
-        }
-        ensure!(
-            originals
-                .insert(
-                    (
-                        &value.underlying,
-                        &value.kind,
-                        value.original_expiry_date,
-                        &value.option_right,
-                        &value.original_strike,
-                        &value.series_key
-                    ),
-                    *line
-                )
-                .is_none(),
-            "line {line}: ambiguous original contract identity"
-        );
-    }
-    let mut contracts = contracts.into_values().collect::<Vec<_>>();
-    if manifest.market.is_some() {
-        // A futures option can reference a new future in the same artifact.
-        contracts.sort_by_key(|row| row.value.kind == "option");
-    }
     Ok(Batch {
         manifest,
         indexes: indexes.into_values().collect(),
         members: members.into_values().collect(),
-        contracts,
         artifact: input.into_inner().artifact(),
         duplicates,
         elapsed_ms: started.elapsed().as_secs_f64() * 1_000.0,
@@ -302,7 +199,7 @@ fn insert<K: Ord, T: PartialEq>(
     }
 }
 
-pub(super) fn valid_underlying(value: &str) -> bool {
+pub(super) fn valid_member(value: &str) -> bool {
     value.strip_prefix("isin:").is_some_and(valid_isin)
         || value.strip_prefix("index:").is_some_and(code)
 }
@@ -338,73 +235,4 @@ pub(super) fn exact(value: &mut String, scale: i16) -> Result<BigDecimal> {
     let decimal = value.parse::<BigDecimal>()?.normalized();
     *value = decimal.to_plain_string();
     Ok(decimal)
-}
-
-impl Contract {
-    fn validate(&mut self) -> Result<()> {
-        ensure!(
-            code(&self.key) && code(&self.series_key) && valid_label(&self.underlying),
-            "invalid stable key or underlying ID"
-        );
-        ensure!(
-            self.last_trade_at.is_none_or(microseconds),
-            "last trade time exceeds microsecond precision"
-        );
-        let option = self.kind == "option";
-        ensure!(option || self.kind == "future", "invalid contract kind");
-        if option {
-            ensure!(
-                matches!(self.option_right.as_deref(), Some("call" | "put"))
-                    && self.exercise_style.as_deref().is_some_and(code),
-                "option requires a right and exercise style"
-            );
-            let original = self
-                .original_strike
-                .as_mut()
-                .context("missing original strike")?;
-            let strike = self.strike.as_mut().context("missing operative strike")?;
-            ensure!(
-                exact(original, 18)? > 0 && exact(strike, self.price_scale)? > 0,
-                "invalid strikes"
-            );
-        } else {
-            ensure!(
-                self.option_right.is_none()
-                    && self.exercise_style.is_none()
-                    && self.original_strike.is_none()
-                    && self.strike.is_none(),
-                "future contains option terms"
-            );
-        }
-        ensure!(
-            exact(&mut self.lot_size, self.quantity_scale)? > 0
-                && exact(&mut self.multiplier, 18)? > 0
-                && exact(&mut self.price_tick, self.price_scale)? > 0
-                && exact(&mut self.quantity_step, self.quantity_scale)? > 0
-                && exact(&mut self.quantity_freeze, self.quantity_scale)? > 0,
-            "invalid size, price increment or quantity freeze"
-        );
-        ensure!(
-            matches!(
-                self.settlement_method.as_str(),
-                "cash" | "physical" | "other"
-            ),
-            "invalid settlement method"
-        );
-        ensure!(
-            matches!(
-                self.status.as_str(),
-                "planned" | "active" | "suspended" | "expired" | "delisted" | "retired"
-            ) && self.reason.as_deref().is_none_or(valid_label),
-            "invalid lifecycle"
-        );
-        let closed = matches!(self.status.as_str(), "expired" | "delisted" | "retired");
-        for alias in [&self.exchange_token, &self.provider_token, &self.symbol] {
-            ensure!(
-                alias.as_deref().is_none_or(valid_label) && (alias.is_none() == closed),
-                "explicit current aliases required for open contracts; closed contracts must release aliases"
-            );
-        }
-        Ok(())
-    }
 }

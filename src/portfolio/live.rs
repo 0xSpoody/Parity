@@ -50,7 +50,6 @@ pub struct Money {
     pub unrealized_gross: i128,
     pub long: i128,
     pub short: i128,
-    pub notional: i128,
 }
 
 impl Money {
@@ -64,7 +63,6 @@ impl Money {
             unrealized_gross: op(self.unrealized_gross, other.unrealized_gross)?,
             long: op(self.long, other.long)?,
             short: op(self.short, other.short)?,
-            notional: op(self.notional, other.notional)?,
         })
     }
 
@@ -86,7 +84,6 @@ impl Money {
             unrealized_gross: cv(self.unrealized_gross)?,
             long: cv(self.long)?,
             short: cv(self.short)?,
-            notional: cv(self.notional)?,
         })
     }
 }
@@ -114,7 +111,6 @@ pub struct Summary {
     pub cash_available: bool,
     pub priced_positions: usize,
     pub open_positions: usize,
-    pub unpriced_exposure: usize,
     pub asset_value: BTreeMap<Asset, i128>,
 }
 
@@ -137,25 +133,15 @@ struct Row {
     value: Option<Valuation>,
 }
 
-fn variable(asset: Asset, value: Option<Valuation>) -> Result<Money> {
+fn variable(value: Option<Valuation>) -> Result<Money> {
     let Some(value) = value else {
         return Ok(Money::default());
-    };
-    let market = match asset {
-        Asset::Future => value.notional,
-        Asset::Option => 0,
-        _ => value.value,
     };
     Ok(Money {
         economic: value.value,
         unrealized_gross: value.gross_unrealized,
-        long: market.max(0),
-        short: sub(0, market.min(0))?,
-        notional: if asset == Asset::Future {
-            value.notional
-        } else {
-            0
-        },
+        long: value.value.max(0),
+        short: sub(0, value.value.min(0))?,
         ..Money::default()
     })
 }
@@ -177,7 +163,6 @@ struct Book {
     expiries: BTreeMap<DateTime<Utc>, usize>,
     missing: usize,
     incomplete: bool,
-    unpriced_exposure: usize,
 }
 
 impl Book {
@@ -292,7 +277,6 @@ impl Book {
             cash_available,
             priced_positions: self.rows.len() - self.missing,
             open_positions: self.rows.len(),
-            unpriced_exposure: self.unpriced_exposure,
             asset_value,
         })
     }
@@ -385,7 +369,6 @@ impl LivePortfolios {
             expiries: BTreeMap::new(),
             missing: 0,
             incomplete: state.unsupported_events > 0,
-            unpriced_exposure: 0,
         };
         for (&id, cash) in &state.cash {
             let bucket = book.bucket(id, cash.scale)?;
@@ -402,7 +385,7 @@ impl LivePortfolios {
             let bucket = book.bucket(position.terms.currency, position.terms.money_scale)?;
             bucket.amounts.realized_gross =
                 sum(bucket.amounts.realized_gross, position.realized_gross)?;
-            if position.units == 0 && position.unsettled == 0 {
+            if position.units == 0 {
                 continue;
             }
             let owned = Position {
@@ -413,16 +396,13 @@ impl LivePortfolios {
             let value = price
                 .map(|mark| value_position(key, &owned, mark))
                 .transpose()?;
-            bucket.amounts = bucket
-                .amounts
-                .combine(variable(position.terms.asset, value)?, sum)?;
+            bucket.amounts = bucket.amounts.combine(variable(value)?, sum)?;
             let entry = book
                 .classes
                 .entry((position.terms.currency, position.terms.asset))
                 .or_insert((position.terms.money_scale, 0));
             entry.1 = sum(entry.1, value.map_or(0, |x| x.value))?;
             book.missing += usize::from(value.is_none());
-            book.unpriced_exposure += usize::from(position.terms.asset == Asset::Option);
             book.set_expiry(None, price);
             book.rows.insert(
                 key,
@@ -558,8 +538,8 @@ impl LivePortfolios {
                 value.value,
             )?;
             total = total
-                .combine(variable(row.position.terms.asset, row.value)?, sub)?
-                .combine(variable(row.position.terms.asset, Some(value))?, sum)?;
+                .combine(variable(row.value)?, sub)?
+                .combine(variable(Some(value))?, sum)?;
             self.pending.push(Pending {
                 book: id,
                 key: position,
@@ -703,7 +683,6 @@ fn copy_position(position: &Position) -> Position {
         realized_gross: position.realized_gross,
         realized_net: position.realized_net,
         charges_known: position.charges_known,
-        unsettled: position.unsettled,
         lots: Default::default(),
     }
 }

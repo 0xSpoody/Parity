@@ -257,6 +257,42 @@ async fn original_invariants_and_forward_upgrade() {
         AND NOT EXISTS(SELECT FROM instrument.listed_derivative_terms)",
     )
     .await;
+    let mut before_retirement = sqlx::migrate::Migrator {
+        migrations: all.migrations.clone(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before_retirement
+        .migrations
+        .to_mut()
+        .retain(|m| m.version <= 17);
+    before_retirement.run_direct(&mut db).await.unwrap();
+    run(&mut db, "
+      INSERT INTO source.provider (id,code,name) VALUES (md5('historical-retired-provider')::uuid,'dhan','Synthetic retired provider');
+      INSERT INTO source.dataset(id,provider_id,code,description) VALUES
+        (md5('historical-retired-dataset')::uuid,md5('historical-retired-provider')::uuid,'legacy','Synthetic legacy evidence');
+      INSERT INTO source.catalog_acquisition_policy(dataset_id,enabled,input_kind,location,poll_seconds,freshness_seconds,maximum_bytes)
+        VALUES (md5('historical-retired-dataset')::uuid,true,'https','https://invalid.test/file',60,120,1024);
+      INSERT INTO ops.catalog_acquisition_checkpoint(dataset_id,generation,lease,lease_expires_at)
+        VALUES (md5('historical-retired-dataset')::uuid,1,gen_random_uuid(),clock_timestamp()+interval '1 minute');
+      INSERT INTO source.artifact(dataset_id,format_version,sha256,source_revision,storage_uri,byte_size,captured_at)
+        VALUES (md5('historical-retired-dataset')::uuid,'synthetic-v1',sha256('fixture'::bytea),'archive','test:fixture',7,now());
+    ").await;
+    let mut before_scope = sqlx::migrate::Migrator {
+        migrations: all.migrations.clone(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before_scope.migrations.to_mut().retain(|m| m.version <= 19);
+    before_scope.run_direct(&mut db).await.unwrap();
+    run(&mut db, "
+      INSERT INTO source.provider(id,code,name)
+        VALUES (md5('fixture-scope-provider')::uuid,'fixture-scope-provider','Synthetic scope provider');
+      INSERT INTO source.dataset(id,provider_id,code,description)
+        VALUES (md5('historical-debt-dataset')::uuid,md5('fixture-scope-provider')::uuid,'debt','Synthetic retired endpoint test');
+      INSERT INTO source.catalog_acquisition_policy(dataset_id,enabled,input_kind,location,poll_seconds,freshness_seconds,maximum_bytes)
+        VALUES (md5('historical-debt-dataset')::uuid,true,'https','https://nsearchives.nseindia.com/content/equities/DEBT.csv',60,120,1024);
+      INSERT INTO ops.catalog_acquisition_checkpoint(dataset_id,generation,lease,lease_expires_at)
+        VALUES (md5('historical-debt-dataset')::uuid,1,gen_random_uuid(),clock_timestamp()+interval '1 minute');
+    ").await;
     all.run_direct(&mut db)
         .await
         .expect("Phase 1G populated upgrade");
@@ -267,12 +303,30 @@ async fn original_invariants_and_forward_upgrade() {
         &mut db,
         "Phase 1G capability projection upgrades an existing populated catalog",
         "
-       SELECT (SELECT count(*)=14 FROM public._sqlx_migrations WHERE success)
+       SELECT (SELECT count(*)=14 FROM public._sqlx_migrations WHERE success AND version<=14)
            AND (SELECT count(*)=16 FROM instrument.instrument)
            AND has_function_privilege('parity_app','instrument.runtime_capabilities()','EXECUTE')
            AND NOT has_table_privilege('parity_app','source.provider_capability','SELECT')",
     )
     .await;
+    verify(
+        &mut db,
+        "Investment write fence applies without erasing a populated legacy catalogue",
+        "SELECT (SELECT count(*)=35 FROM public._sqlx_migrations WHERE success)
+           AND EXISTS (SELECT FROM instrument.instrument WHERE kind='future')
+           AND EXISTS (SELECT FROM pg_constraint WHERE conname='investment_instrument_kind'
+                        AND conrelid='instrument.instrument'::regclass AND NOT convalidated)",
+    )
+    .await;
+    verify(&mut db, "Retired provider upgrade fences acquisition without losing archived source evidence",
+        "SELECT EXISTS (SELECT FROM source.catalog_acquisition_policy a JOIN ops.catalog_acquisition_checkpoint c USING(dataset_id)
+            WHERE a.dataset_id=md5('historical-retired-dataset')::uuid AND NOT a.enabled AND a.generation=2 AND c.generation=2 AND c.lease IS NULL)
+         AND EXISTS (SELECT FROM source.artifact WHERE dataset_id=md5('historical-retired-dataset')::uuid)
+         AND NOT source.catalog_acquisition_allowed(md5('historical-retired-dataset')::uuid,'https')").await;
+    verify(&mut db, "Active scope upgrade fences retired endpoint leases without changing legacy instrument identities",
+        "SELECT EXISTS (SELECT FROM source.catalog_acquisition_policy a JOIN ops.catalog_acquisition_checkpoint c USING(dataset_id)
+            WHERE a.dataset_id=md5('historical-debt-dataset')::uuid AND NOT a.enabled AND a.generation=2 AND c.generation=2 AND c.lease IS NULL)
+         AND NOT EXISTS (SELECT FROM instrument.active_investment WHERE kind NOT IN ('equity','fund_unit','benchmark'))").await;
 }
 
 async fn reproduce_original_findings(db: &mut PgConnection, options: &PgConnectOptions) {

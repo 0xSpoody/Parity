@@ -1,6 +1,6 @@
 use std::{
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,7 +23,7 @@ use sqlx::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{Asset, Authorization, Mobile, RequestScope, answer, portfolio};
+use super::{Asset, Mobile, answer, portfolio, request_id};
 
 const LEASE: Duration = Duration::from_secs(2);
 
@@ -38,8 +38,6 @@ pub(super) struct Api {
     engine: e::Engine<e::synthetic::SyntheticBroker>,
     portfolio: Arc<portfolio::Api>,
     scopes: [Scope; 2],
-    sessions: Mutex<[Option<(Uuid, Instant)>; 2]>,
-    lifetime: Duration,
     portfolio_streams: Arc<tokio::sync::Semaphore>,
 }
 
@@ -71,14 +69,6 @@ pub(super) async fn prepare(
     ensure!(
         writer.get_database() != broker.get_database(),
         "separate broker database required"
-    );
-    let ttl = match std::env::var("PARITY_MOBILE_SESSION_SECONDS") {
-        Ok(value) => value.parse()?,
-        Err(_) => 300,
-    };
-    ensure!(
-        (5..=900).contains(&ttl),
-        "invalid synthetic session duration"
     );
     let mut external = PgConnection::connect_with(&broker).await?;
     ensure!(
@@ -235,18 +225,13 @@ pub(super) async fn prepare(
         ),
         scopes,
         portfolio,
-        sessions: Mutex::default(),
-        lifetime: Duration::from_secs(ttl),
         portfolio_streams: Arc::new(tokio::sync::Semaphore::new(4)),
     })))
 }
 
 impl Api {
-    pub(super) fn member(&self, actor: e::Principal) -> Option<Scope> {
-        self.scopes
-            .iter()
-            .copied()
-            .find(|scope| scope.actor == actor)
+    pub(super) fn local_scope(&self) -> Scope {
+        self.scopes[0]
     }
 
     pub(super) async fn listings(&self, scope: Scope) -> Result<Vec<Uuid>> {
@@ -293,15 +278,6 @@ impl Api {
                 _=tokio::time::sleep(Duration::from_millis(pause))=>(),
             }
         }
-    }
-
-    fn slot(&self, token: Uuid) -> Option<usize> {
-        let now = Instant::now();
-        self.sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .position(|entry| entry.is_some_and(|(id, expiry)| id == token && now < expiry))
     }
 
     async fn command(
@@ -494,7 +470,6 @@ impl Api {
             Operation::Portfolio { query } => {
                 self.portfolio.query(s.account, s.actor, query).await?
             }
-            Operation::Login { .. } | Operation::Logout => unreachable!(),
         })
     }
 }
@@ -518,10 +493,6 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
-    Login {
-        slot: usize,
-    },
-    Logout,
     Ticket {
         instrument: Uuid,
         listing: Uuid,
@@ -556,6 +527,22 @@ enum Operation {
     Portfolio {
         query: portfolio::Query,
     },
+}
+
+#[cfg(test)]
+#[test]
+fn portfolio_scenario_accepts_a_fractional_json_shock() {
+    let body = br#"{"version":1,"request_id":"abababab-abab-abab-abab-abababababab",
+        "request":{"operation":"portfolio","query":{"kind":"scenario","revision":2,"shock":0.1}}}"#;
+    let parsed: Envelope = serde_json::from_slice(body).unwrap();
+    let Operation::Portfolio {
+        query: portfolio::Query::Scenario { revision, shock },
+    } = parsed.request
+    else {
+        panic!("expected portfolio scenario");
+    };
+    assert_eq!(revision, 2);
+    assert_eq!(shock.as_f64(), Some(0.1));
 }
 
 #[derive(Deserialize)]
@@ -625,7 +612,6 @@ struct Subscription {
     app: Arc<Mobile>,
     api: Arc<Api>,
     scope: Scope,
-    proof: SubscriptionProof,
     id: Uuid,
     resume: Resume,
     expires: Instant,
@@ -634,28 +620,7 @@ struct Subscription {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-enum SubscriptionProof {
-    Fixture(Uuid, usize),
-    Identity(zeroize::Zeroizing<String>),
-}
-
 impl Subscription {
-    async fn authorized(&self) -> bool {
-        match (&self.proof, &self.app.authorization) {
-            (SubscriptionProof::Fixture(token, slot), Authorization::Fixture(_)) => {
-                self.api.slot(*token) == Some(*slot)
-            }
-            (SubscriptionProof::Identity(token), Authorization::Identity(identity)) => {
-                self.app
-                    .resolve(identity, token)
-                    .await
-                    .is_ok_and(|scope| scope.actor == self.scope.actor)
-                    && self.api.stream_permitted(self.scope).await.is_ok()
-            }
-            _ => false,
-        }
-    }
-
     async fn next(
         mut self,
     ) -> Option<(std::result::Result<Bytes, std::convert::Infallible>, Self)> {
@@ -664,7 +629,7 @@ impl Subscription {
         }
         tokio::time::sleep(self.delay).await;
         let scope = self.scope;
-        let result = if self.authorized().await && self.app.current() {
+        let result = if self.api.stream_permitted(scope).await.is_ok() && self.app.current() {
             self.api
                 .portfolio
                 .query(
@@ -681,7 +646,7 @@ impl Subscription {
             Err(parity_db::portfolio::Fault::Scope.into())
         };
         let envelope = match result {
-            Ok(delta) if self.authorized().await && self.app.current() => {
+            Ok(delta) if self.api.stream_permitted(scope).await.is_ok() && self.app.current() => {
                 let head = delta["head"].as_i64()?;
                 let through = delta["through"].as_i64()?;
                 self.resume.after = through;
@@ -693,7 +658,7 @@ impl Subscription {
             }
             fault => {
                 self.done = true;
-                let status = if !self.authorized().await {
+                let status = if !self.api.stream_permitted(scope).await.is_ok() {
                     401
                 } else if matches!(
                     fault.as_ref().err().and_then(|e| e.downcast_ref()),
@@ -720,47 +685,17 @@ pub(super) async fn portfolio_stream(
     headers: HeaderMap,
     Parameters(resume): Parameters<Resume>,
 ) -> Response {
-    let RequestScope { id, scope } = match app.request(&headers).await {
+    let id = match request_id(&headers) {
         Ok(call) => call,
         Err(response) => return *response,
     };
     let Some(api) = app.execution.clone() else {
         return failure(id, StatusCode::NOT_FOUND, "execution_disabled");
     };
-    let (scope, proof) = if let Some(scope) = scope {
-        if api.stream_permitted(scope).await.is_err() {
-            return failure(id, StatusCode::FORBIDDEN, "unauthorized");
-        }
-        if !app.current()
-            || api
-                .portfolio
-                .query(
-                    scope.account,
-                    scope.actor,
-                    portfolio::Query::Delta {
-                        epoch: resume.epoch,
-                        after: resume.after,
-                        market: resume.market,
-                    },
-                )
-                .await
-                .is_err()
-        {
-            return failure(id, StatusCode::CONFLICT, "portfolio_resnapshot");
-        }
-        let Ok(bearer) = parity_db::identity::http::bearer(&headers) else {
-            return failure(id, StatusCode::UNAUTHORIZED, "session_unavailable");
-        };
-        (
-            scope,
-            SubscriptionProof::Identity(zeroize::Zeroizing::new(bearer.to_owned())),
-        )
-    } else {
-        let Some((token, slot)) = fixture_slot(&api, &headers) else {
-            return failure(id, StatusCode::UNAUTHORIZED, "session_unavailable");
-        };
-        (api.scopes[slot], SubscriptionProof::Fixture(token, slot))
-    };
+    let scope = api.local_scope();
+    if api.stream_permitted(scope).await.is_err() {
+        return failure(id, StatusCode::FORBIDDEN, "portfolio_denied");
+    }
     let Ok(permit) = api.portfolio_streams.clone().try_acquire_owned() else {
         return failure(id, StatusCode::TOO_MANY_REQUESTS, "busy");
     };
@@ -768,7 +703,6 @@ pub(super) async fn portfolio_stream(
         app,
         api,
         scope,
-        proof,
         id,
         resume,
         expires: Instant::now() + Duration::from_secs(2),
@@ -787,22 +721,12 @@ pub(super) async fn portfolio_stream(
         .into_response()
 }
 
-fn fixture_slot(api: &Api, headers: &HeaderMap) -> Option<(Uuid, usize)> {
-    let token = headers
-        .get("x-fixture-session")?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()?;
-    Some((token, api.slot(token)?))
-}
-
 pub(super) async fn request(
     State(state): State<Arc<Mobile>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let RequestScope { id, scope } = match state.request(&headers).await {
+    let id = match request_id(&headers) {
         Ok(call) => call,
         Err(response) => return *response,
     };
@@ -815,79 +739,11 @@ pub(super) async fn request(
     if envelope.version != 1 || envelope.request_id != id {
         return failure(id, StatusCode::BAD_REQUEST, "invalid_envelope");
     }
-    if let Operation::Login { slot } = envelope.request
-        && scope.is_none()
-        && slot < 2
-    {
-        let token = Uuid::new_v4();
-        api.sessions.lock().unwrap()[slot] = Some((token, Instant::now() + api.lifetime));
-        return answer(
-            StatusCode::OK,
-            id,
-            json!({"session":token,"account":api.scopes[slot].account.id,
-            "expires_in":api.lifetime.as_secs(),"synthetic":true}),
-        );
+    let scope = api.local_scope();
+    if api.listings(scope).await.is_err() {
+        return failure(id, StatusCode::FORBIDDEN, "account_denied");
     }
-    let result = if let Some(scope) = scope {
-        if matches!(
-            envelope.request,
-            Operation::Login { .. } | Operation::Logout
-        ) {
-            return failure(id, StatusCode::FORBIDDEN, "fixture_auth_disabled");
-        }
-        if api.listings(scope).await.is_err() {
-            return failure(id, StatusCode::FORBIDDEN, "unauthorized");
-        }
-        let command_gate = if matches!(envelope.request, Operation::Mutate { .. }) {
-            let Authorization::Identity(identity) = &state.authorization else {
-                unreachable!()
-            };
-            let Ok(bearer) = parity_db::identity::http::bearer(&headers) else {
-                return failure(id, StatusCode::UNAUTHORIZED, "session_unavailable");
-            };
-            let Ok(gate) = identity.financial_command(bearer, scope.actor).await else {
-                return failure(id, StatusCode::FORBIDDEN, "unauthorized");
-            };
-            Some(gate)
-        } else {
-            None
-        };
-        let result = api.dispatch(scope, envelope.request, &state).await;
-        if let Some(gate) = command_gate
-            && gate.commit().await.is_err()
-        {
-            return failure(id, StatusCode::SERVICE_UNAVAILABLE, "execution_unavailable");
-        }
-        if !state.request(&headers).await.is_ok_and(|call| {
-            call.scope
-                .is_some_and(|current| current.actor == scope.actor)
-        }) || api.listings(scope).await.is_err()
-        {
-            return failure(id, StatusCode::FORBIDDEN, "unauthorized");
-        }
-        result
-    } else {
-        let Some((token, slot)) = fixture_slot(api, &headers) else {
-            return failure(id, StatusCode::UNAUTHORIZED, "session_unavailable");
-        };
-        if matches!(envelope.request, Operation::Logout) {
-            let mut sessions = api.sessions.lock().unwrap();
-            if sessions[slot].is_some_and(|(id, _)| id == token) {
-                sessions[slot] = None;
-            }
-            return answer(StatusCode::OK, id, json!(true));
-        }
-        if matches!(envelope.request, Operation::Login { .. }) {
-            return failure(id, StatusCode::BAD_REQUEST, "invalid_account_slot");
-        }
-        let result = api
-            .dispatch(api.scopes[slot], envelope.request, &state)
-            .await;
-        if api.slot(token) != Some(slot) {
-            return failure(id, StatusCode::UNAUTHORIZED, "session_unavailable");
-        }
-        result
-    };
+    let result = api.dispatch(scope, envelope.request, &state).await;
     match result {
         Ok(data) => answer(StatusCode::OK, id, data),
         Err(error) => match error.downcast_ref::<e::Denial>() {

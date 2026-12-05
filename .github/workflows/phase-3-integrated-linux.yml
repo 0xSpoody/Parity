@@ -29,6 +29,7 @@ jobs:
         run: |
           rustup toolchain install "$PARITY_RUST_VERSION" --profile minimal --no-self-update
           timeout 16m bash scripts/test-history-lifecycle-linux.sh
+          cargo test --locked --release --bin parity-gateway -- upstox
       - name: Archive selected synthetic metrics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -42,7 +43,6 @@ jobs:
             target/integrated-linux/evidence/chart-plan-cache.json
             target/integrated-linux/evidence/conversion.json
             target/integrated-linux/evidence/correctness.json
-            target/integrated-linux/evidence/derivative-chain.json
             target/integrated-linux/evidence/environment.txt
             target/integrated-linux/evidence/mixed.json
             target/integrated-linux/evidence/mixed-pressure.json

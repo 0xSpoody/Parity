@@ -11,6 +11,7 @@ use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use uuid::Uuid;
 
 use crate::{
+    catalog_sync::{self, Attempt},
     database::{self, Checkpoint, Scope},
     input::{self, Claim, Format, Input, Record, Reject, Source},
     reconcile,
@@ -161,6 +162,7 @@ pub fn dry_run(
 
 pub struct Prepared<'a> {
     request: &'a Request,
+    attempt: Option<&'a Attempt<'a>>,
     scope: Scope,
     checkpoint: Option<Checkpoint>,
     source_artifact: Uuid,
@@ -179,7 +181,27 @@ impl Prepared<'_> {
 }
 
 pub async fn prepare<'a>(db: &mut PgConnection, request: &'a Request) -> Result<Prepared<'a>> {
+    prepare_internal(db, request, None).await
+}
+
+pub(crate) async fn prepare_synchronized<'a>(
+    db: &mut PgConnection,
+    request: &'a Request,
+    attempt: &'a Attempt<'a>,
+) -> Result<Prepared<'a>> {
+    prepare_internal(db, request, Some(attempt)).await
+}
+
+async fn prepare_internal<'a>(
+    db: &mut PgConnection,
+    request: &'a Request,
+    attempt: Option<&'a Attempt<'a>>,
+) -> Result<Prepared<'a>> {
     request.validate()?;
+    ensure!(
+        request.source != Source::Bse || attempt.is_some(),
+        "BSE cash publication requires the managed synchronization controls"
+    );
     if request.source.fixture() {
         let isolated: bool = sqlx::query_scalar(
             "SELECT current_database() ~ '^parity_test_[0-9a-f]{32}$'
@@ -192,32 +214,48 @@ pub async fn prepare<'a>(db: &mut PgConnection, request: &'a Request) -> Result<
     }
     let started = Instant::now();
     let scope = database::scope(db, request).await?;
-    database::authorize(db, &scope).await?;
+    if attempt.is_some() {
+        catalog_sync::authorize(db, &scope).await?;
+    } else {
+        database::authorize(db, &scope).await?;
+    }
+    if scope.sync_controls {
+        catalog_sync::lock(db, scope.dataset, attempt).await?;
+    }
     let checkpoint = database::checkpoint(db, scope.dataset).await?;
     let directory = request
         .archive
         .canonicalize()
         .context("open approved artifact directory")?;
     ensure!(directory.is_dir(), "artifact archive must be a directory");
-    let mut input = input::load(
+    let mut input = input::load_with_limit(
         &request.file,
         &request.crosswalk,
         request.format,
         scope.market_date,
         Some(&directory),
+        attempt.map(|_| 32 * 1024 * 1024),
     )?;
+    if let Some(attempt) = attempt {
+        attempt
+            .validate_input(db, scope.dataset, &mut input)
+            .await?;
+    }
     let mut summary = Summary::from_input(
         request.source,
         request.format,
         &request.revision,
         &mut input,
     );
-    database::authorize(db, &scope).await?;
+    let mut tx = db.begin().await?;
+    if attempt.is_some() {
+        catalog_sync::lock(&mut tx, scope.dataset, attempt).await?;
+        catalog_sync::authorize(&mut tx, &scope).await?;
+    } else {
+        database::authorize(&mut tx, &scope).await?;
+    }
     let crosswalk = input.crosswalk.archive(&directory)?;
     let source = input.source.archive(&directory)?;
-
-    let mut tx = db.begin().await?;
-    database::authorize(&mut tx, &scope).await?;
     let source_artifact = database::register_artifact(
         &mut tx,
         scope.dataset,
@@ -276,11 +314,33 @@ pub async fn prepare<'a>(db: &mut PgConnection, request: &'a Request) -> Result<
         )
     };
     summary.evidence_ms = milliseconds(staging.elapsed());
+    if let Some(attempt) = attempt {
+        attempt.attach(&mut tx, run, summary.candidates).await?;
+        let fingerprint_started = Instant::now();
+        let normalized_sha256 = if summary.rejected.is_empty() {
+            input.normalized_sha256()?
+        } else {
+            None
+        };
+        let fingerprint_ms = milliseconds(fingerprint_started.elapsed());
+        let subjects: std::collections::HashSet<_> = input
+            .records
+            .iter()
+            .map(|r| input.claims[r.claim].isin.as_str())
+            .collect();
+        crate::catalog_report::record(&mut tx,run,serde_json::json!({
+            "received":summary.source_rows,"validated":summary.candidates,"duplicate_rows":summary.duplicate_rows,
+            "matched_instruments":subjects.len(),"snapshot_completeness":attempt.coverage(summary.rejected.is_empty()),
+            "normalized_sha256":normalized_sha256,"parse_ms":summary.parse_ms,
+            "validation_ms":summary.validation_ms,"fingerprint_ms":fingerprint_ms
+        })).await?;
+    }
     tx.commit().await?;
     summary.run = Some(run);
     summary.prepare_ms = milliseconds(started.elapsed());
     Ok(Prepared {
         request,
+        attempt,
         scope,
         checkpoint,
         source_artifact,
@@ -297,6 +357,9 @@ pub async fn publish(db: &mut PgConnection, mut prepared: Prepared<'_>) -> Resul
     let run = prepared.run_id();
     if !prepared.summary.rejected.is_empty() {
         database::reject_run(db, run, &prepared.summary.rejected, "validation-failed").await?;
+        if let Some(attempt) = prepared.attempt {
+            attempt.reject(db, Some(run), "validation-failed").await?;
+        }
         prepared.summary.outcome = "rejected";
         return Ok(prepared.summary);
     }
@@ -315,6 +378,9 @@ pub async fn publish(db: &mut PgConnection, mut prepared: Prepared<'_>) -> Resul
                 .await
                 .context("rollback publication; inspect the running attempt before retry")?;
             database::reject_run(db, run, &prepared.summary.rejected, "publication-failed").await?;
+            if let Some(attempt) = prepared.attempt {
+                attempt.reject(db, Some(run), "publication-failed").await?;
+            }
             prepared.summary.outcome = "rejected";
             prepared.summary.failure = Some(error.to_string());
             prepared.summary.accepted = 0;
@@ -333,6 +399,9 @@ async fn apply(db: &mut PgConnection, prepared: &mut Prepared<'_>) -> Result<Ins
     sqlx::raw_sql("SET LOCAL lock_timeout='15s'; SET LOCAL statement_timeout='120s'")
         .execute(&mut *db)
         .await?;
+    if prepared.scope.sync_controls {
+        catalog_sync::lock(db, prepared.scope.dataset, prepared.attempt).await?;
+    }
     let started = Instant::now();
     let (version, replay): (i64, bool) =
         sqlx::query_as("SELECT version,is_replay FROM ops.begin_publication($1)")
@@ -341,7 +410,11 @@ async fn apply(db: &mut PgConnection, prepared: &mut Prepared<'_>) -> Result<Ins
             .await?;
     let locked = Instant::now();
     prepared.summary.publication_begin_ms = milliseconds(started.elapsed());
-    database::authorize(db, &prepared.scope).await?;
+    if prepared.attempt.is_some() {
+        catalog_sync::authorize(db, &prepared.scope).await?;
+    } else {
+        database::authorize(db, &prepared.scope).await?;
+    }
     if replay {
         let matches: bool = sqlx::query_scalar(
             "SELECT EXISTS (
@@ -350,13 +423,16 @@ async fn apply(db: &mut PgConnection, prepared: &mut Prepared<'_>) -> Result<Ins
                   AND m.segment_id=$4 AND m.symbol_namespace_id=$5 AND m.issuer_registry_id=$6)",
         ).bind(version).bind(prepared.crosswalk_artifact).bind(request.effective_at.to_utc())
             .bind(request.segment).bind(request.symbol_namespace).bind(request.issuer_registry)
-            .fetch_one(db).await?;
+            .fetch_one(&mut *db).await?;
         ensure!(
             matches,
             "artifact was already published with a different interpretation or without a manifest"
         );
         prepared.summary.outcome = "replayed";
         prepared.summary.publication_version = Some(version);
+        if let Some(attempt) = prepared.attempt {
+            attempt.finish(db, "replayed", version).await?;
+        }
         return Ok(locked);
     }
 
@@ -384,7 +460,12 @@ async fn apply(db: &mut PgConnection, prepared: &mut Prepared<'_>) -> Result<Ins
         prepared.summary.rejected.is_empty(),
         "catalog conflict; no canonical changes committed"
     );
-    database::authorize(db, &prepared.scope).await?;
+    if let Some(attempt) = prepared.attempt {
+        attempt.check_capture(db, prepared.scope.dataset).await?;
+        catalog_sync::authorize(db, &prepared.scope).await?;
+    } else {
+        database::authorize(db, &prepared.scope).await?;
+    }
     let accepted = prepared.records.len();
     let finish = Instant::now();
     let committed_version: i64 =
@@ -398,6 +479,9 @@ async fn apply(db: &mut PgConnection, prepared: &mut Prepared<'_>) -> Result<Ins
         version == committed_version,
         "unexpected publication receipt version"
     );
+    if let Some(attempt) = prepared.attempt {
+        attempt.finish(db, "published", version).await?;
+    }
     // Surface deferred integrity errors while the application can still take its rollback path.
     sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
         .execute(&mut *db)

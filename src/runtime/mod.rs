@@ -3,6 +3,8 @@ mod model;
 mod search;
 mod snapshot;
 mod store;
+#[doc(hidden)]
+pub mod upstox_preview;
 
 pub use model::*;
 pub use search::{SearchCursor, SearchHit, SearchPage, SearchRank, SearchRequest};

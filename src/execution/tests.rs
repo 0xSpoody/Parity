@@ -209,7 +209,13 @@ async fn initialize(admin: &PgPool, mock: &PgPool) {
          (SELECT count(*) FROM execution_migrations._sqlx_migrations WHERE success),
          (SELECT count(*) FROM pg_tables WHERE schemaname IN ('reference','source','instrument','ops'))",
     ).fetch_one(&mut *db).await.unwrap();
-    assert_eq!(migrations, (14, 4, 52));
+    assert_eq!(migrations, (35, 10, 80));
+    let product_rights: (bool, bool, bool) = sqlx::query_as(
+        "SELECT has_column_privilege('parity_execution','instrument.equity_detail','paid_status','SELECT'),
+                has_column_privilege('parity_execution','instrument.scheme_profile','vehicle','SELECT'),
+                has_table_privilege('parity_execution','instrument.scheme_profile','SELECT,UPDATE')",
+    ).fetch_one(&mut *db).await.unwrap();
+    assert_eq!(product_rights, (true, true, false));
     let rights: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT has_table_privilege('parity_execution','execution.command','INSERT'),
          has_column_privilege('parity_execution','execution.command','state','UPDATE'),
@@ -457,7 +463,7 @@ async fn integrated() {
     );
     for (q, px) in [
         ("21", "100.25"),
-        ("1005", "100.25"),
+        ("9223372036854775810", "100.25"),
         ("20", "100.24"),
         ("0", "100.25"),
         ("20", "0"),

@@ -65,6 +65,14 @@ pub(super) const LISTING_TERMS: History = History {
     present: "true",
 };
 
+pub(super) const REVIEWED_LISTING_TERMS: History = History {
+    payload: "SELECT * FROM jsonb_to_recordset($1) p(listing_id uuid,quote_currency_id uuid,settlement_convention_id uuid,price_scale smallint,quantity_scale smallint,
+        price_tick numeric,quantity_step numeric,evidence_id uuid)",
+    columns: &["listing_id","quote_currency_id","settlement_convention_id","price_scale","quantity_scale","price_tick","quantity_step"],
+    values: &["p.listing_id","p.quote_currency_id","p.settlement_convention_id","p.price_scale","p.quantity_scale","p.price_tick","p.quantity_step"],
+    ..LISTING_TERMS
+};
+
 pub(super) const LISTING_STATUS: History = History {
     table: "lifecycle",
     payload: "SELECT * FROM jsonb_to_recordset($1) p(instrument_id uuid,listing_id uuid,status text,evidence_id uuid)",
@@ -72,6 +80,13 @@ pub(super) const LISTING_STATUS: History = History {
     columns: &["instrument_id", "listing_id", "status"],
     values: &["p.instrument_id", "p.listing_id", "p.status"],
     present: "true",
+};
+
+pub(super) const REVIEWED_LISTING_STATUS: History = History {
+    payload: "SELECT * FROM jsonb_to_recordset($1) p(instrument_id uuid,listing_id uuid,status text,reason text,evidence_id uuid)",
+    columns: &["instrument_id", "listing_id", "status", "reason"],
+    values: &["p.instrument_id", "p.listing_id", "p.status", "p.reason"],
+    ..LISTING_STATUS
 };
 
 pub(super) const LISTING_SYMBOL: History = History {

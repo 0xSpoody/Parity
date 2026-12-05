@@ -173,7 +173,6 @@ impl Scratch {
             last,
             indicative: is_index,
             volume: None,
-            interest: None,
             stats: None,
             details: None,
             depth: None,
@@ -212,9 +211,6 @@ impl Scratch {
                     }) {
                         return Err(Fault::InvalidTimestamp);
                     }
-                    image.interest = Some(amount(packet.word(48))?);
-                    details.interest_high = Some(amount(packet.word(52))?);
-                    details.interest_low = Some(amount(packet.word(56))?);
                     let mut bids = 0;
                     let mut asks = 0;
                     let mut empty = false;

@@ -220,60 +220,37 @@ fn exact_incremental_updates_match_independent_signed_oracle() {
 }
 
 #[test]
-fn derivative_settlement_and_fund_marks_stay_distinct() {
+fn equity_and_fund_marks_stay_distinct() {
     let mut state = Accounting::new(Policy::WeightedAverageV1);
     let fund = key(1);
-    let future = key(2);
-    let option = key(3);
+    let equity = key(2);
     invest(&mut state, fund, CURRENCY, 125, Asset::FundNav);
-    invest(&mut state, future, CURRENCY, -300, Asset::Future);
-    invest(&mut state, option, CURRENCY, 200, Asset::Option);
+    invest(&mut state, equity, CURRENCY, 300, Asset::Equity);
     let mut live = LivePortfolios::new(GEN, SOURCE).unwrap();
     live.install(scope(1), 3, CURRENCY, 2, &state).unwrap();
+    assert!(
+        live.update_price(GEN, mark(fund, CURRENCY, 2, 1120, MarkKind::Trade), time(2))
+            .is_err()
+    );
     live.update_price(GEN, mark(fund, CURRENCY, 2, 1120, MarkKind::Nav), time(2))
         .unwrap();
     live.update_price(
         GEN,
-        mark(future, CURRENCY, 2, 1100, MarkKind::Settlement),
+        mark(equity, CURRENCY, 2, 1100, MarkKind::Trade),
         time(2),
     )
     .unwrap();
-    live.update_price(
-        GEN,
-        mark(option, CURRENCY, 2, 1200, MarkKind::Premium),
-        time(2),
-    )
-    .unwrap();
-    let before = live.summary(scope(1), time(2)).unwrap();
-    assert_eq!(before.unpriced_exposure, 1);
-    let sums = before.amounts.unwrap();
+    let before = live.summary(scope(1), time(2)).unwrap().amounts.unwrap();
     assert_eq!(
-        (
-            sums.economic,
-            sums.cash,
-            sums.long,
-            sums.short,
-            sums.notional
-        ),
-        (250, -3250, 1400, 3300, -3300)
-    );
-    let terms = state.positions[&future].terms;
-    apply(
-        &mut state,
-        9,
-        Fact::Variation {
-            key: future,
-            terms,
-            settlement_price: d(1100),
-            observed_cash: d(-300),
-        },
+        (before.economic, before.cash, before.long, before.short),
+        (450, -4250, 4700, 0)
     );
     assert!(live.install(scope(1), 4, CURRENCY, 2, &state).unwrap());
     assert!(!live.install(scope(1), 4, CURRENCY, 2, &state).unwrap());
-    let after = live.summary(scope(1), time(2)).unwrap().amounts.unwrap();
-    assert_eq!(after.economic, sums.economic);
-    assert_eq!(after.cash, -3550);
-    assert_eq!(after.realized_gross, -300);
+    assert_eq!(
+        live.summary(scope(1), time(2)).unwrap().amounts.unwrap(),
+        before
+    );
 }
 
 fn counter(label: &str) {

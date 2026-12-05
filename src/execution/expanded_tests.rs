@@ -99,16 +99,6 @@ pub(super) async fn scenarios(
             Denial::InvalidTerms,
         );
     }
-    let carry = instruction(OrderType::Limit, Product::Carry, Validity::Day);
-    denied(
-        engine
-            .accept(
-                equity.actor,
-                equity.place(Side::Buy, carry, request("5", Some("100.25"), None)),
-            )
-            .await,
-        Denial::Unsupported,
-    );
     denied(
         engine
             .accept(
@@ -379,44 +369,17 @@ pub(super) async fn scenarios(
         Product::Financing
     );
 
-    for (index, name) in [
-        "etf",
-        "stock-future",
-        "stock-option",
-        "commodity-future",
-        "commodity-option",
-        "currency-future",
-        "currency-option",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, name) in ["etf", "foreign-equity"].into_iter().enumerate() {
         let asset = Asset::new(admin, provider, name, 41 + index as u128).await;
-        let currency = name.starts_with("currency");
-        let signed = name == "commodity-future";
-        let product = if index == 0 {
-            Product::Delivery
+        let foreign = name == "foreign-equity";
+        let (qty, limit, fill) = if foreign {
+            ("0.5", "1.005", 1005)
         } else {
-            Product::Carry
+            ("5", "100.25", 10025)
         };
-        let limit = if signed {
-            "0"
-        } else if currency {
-            "1.005"
-        } else {
-            "100.25"
-        };
-        let fill = if signed {
-            -25
-        } else if currency {
-            1005
-        } else {
-            10025
-        };
-        let qty = if currency { "0.5" } else { "5" };
         let order_request = asset.place(
             Side::Buy,
-            instruction(OrderType::Limit, product, Validity::Day),
+            instruction(OrderType::Limit, Product::Delivery, Validity::Day),
             request(qty, Some(limit), None),
         );
         let accepted = asset.submit(engine, order_request).await;
@@ -436,9 +399,9 @@ pub(super) async fn scenarios(
         .await
         .unwrap();
         assert_eq!(quantity, qty);
-        assert_eq!(price, if signed { "-0.25" } else { limit });
+        assert_eq!(price, limit);
         assert_eq!((p.status, p.filled), (Status::Filled, 5));
-        if currency {
+        if foreign {
             let pinned: (usize, usize) =
                 (p.working.total as usize, p.working.limit.unwrap() as usize);
             assert_eq!(pinned, (5, 1005));
@@ -449,6 +412,7 @@ pub(super) async fn scenarios(
         ("inactive", Denial::Mapping),
         ("expired", Denial::Mapping),
         ("fund", Denial::Specification),
+        ("partly-paid", Denial::Specification),
     ]
     .into_iter()
     .enumerate()
@@ -460,7 +424,7 @@ pub(super) async fn scenarios(
                     asset.actor,
                     asset.place(
                         Side::Buy,
-                        instruction(OrderType::Limit, Product::Carry, Validity::Day),
+                        instruction(OrderType::Limit, Product::Intraday, Validity::Day),
                         request("5", Some("100.25"), None),
                     ),
                 )
@@ -469,7 +433,7 @@ pub(super) async fn scenarios(
         );
     }
 
-    let asset = Asset::new(admin, provider, "stock-future", 60).await;
+    let asset = Asset::new(admin, provider, "equity", 60).await;
     let stop = instruction(OrderType::StopLimit, Product::Intraday, Validity::Day);
     let r = asset
         .submit(
@@ -609,7 +573,7 @@ pub(super) async fn scenarios(
         .await
         .unwrap();
 
-    let sell = instruction(OrderType::StopMarket, Product::Carry, Validity::Day);
+    let sell = instruction(OrderType::StopMarket, Product::Intraday, Validity::Day);
     let mut limited = engine.broker.capabilities();
     limited.stop_market = false;
     denied(
@@ -741,7 +705,7 @@ pub(super) async fn scenarios(
     ).fetch_one(mock).await.unwrap();
     assert_eq!(total, 0);
     println!(
-        "EXPANDED_ORACLE core_order_types=4 signed_price_currency_lots=true exact_position_exit=true repeat_external_mutations={total}"
+        "EXPANDED_ORACLE core_order_types=4 cash_market_precision=true exact_position_exit=true repeat_external_mutations={total}"
     );
 }
 
@@ -749,7 +713,7 @@ async fn catalog_generation(admin: &PgPool, engine: &Engine<SyntheticBroker>, as
     let command = || {
         asset.place(
             Side::Buy,
-            instruction(OrderType::Limit, Product::Carry, Validity::Day),
+            instruction(OrderType::Limit, Product::Intraday, Validity::Day),
             request("5", Some("100.25"), None),
         )
     };

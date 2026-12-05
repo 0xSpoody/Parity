@@ -22,7 +22,11 @@ pub fn write(dir: &Path, name: &str, contents: impl AsRef<[u8]>) -> std::path::P
 }
 
 pub async fn bootstrap() -> (PgConnectOptions, PgConnection) {
-    let url = std::env::var("PARITY_IMPORT_TEST_DATABASE_URL").expect("run scripts/test-db.ps1");
+    bootstrap_in("PARITY_IMPORT_TEST_DATABASE_URL").await
+}
+
+pub async fn bootstrap_in(variable: &str) -> (PgConnectOptions, PgConnection) {
+    let url = std::env::var(variable).expect("run scripts/test-db.ps1");
     let options = PgConnectOptions::from_str(&url).unwrap();
     assert!(is_isolated_test(&options));
     assert_eq!(options.get_username(), "parity_test_admin");
@@ -32,15 +36,18 @@ pub async fn bootstrap() -> (PgConnectOptions, PgConnection) {
         .await
         .unwrap();
     let migration_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let mut migrations = sqlx::migrate::Migrator::new(migration_path).await.unwrap();
-    migrations.migrations.to_mut().retain(|m| m.version <= 9);
+    let migrations = sqlx::migrate::Migrator::new(migration_path).await.unwrap();
     migrations.run_direct(&mut admin).await.unwrap();
-    let migrated: bool =
-        sqlx::query_scalar("SELECT count(*) = 9 FROM public._sqlx_migrations WHERE success")
+    let applied: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public._sqlx_migrations WHERE success")
             .fetch_one(&mut admin)
             .await
             .unwrap();
-    assert!(migrated);
+    let available = migrations
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .count();
+    assert_eq!(applied, available as i64);
     sqlx::raw_sql(include_str!("../sql/import_registry.sql"))
         .execute(&mut admin)
         .await

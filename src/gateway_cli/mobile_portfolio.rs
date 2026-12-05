@@ -20,7 +20,7 @@ use parity_db::{
     },
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 use sqlx::{
     PgConnection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -575,6 +575,7 @@ impl Api {
                 .await?
             }
             Query::Scenario { revision, shock } => {
+                let shock = shock.as_f64().ok_or(p::Fault::Invalid)?;
                 ensure!(
                     revision == version && shock.is_finite() && (-0.5..=0.5).contains(&shock),
                     p::Fault::Invalid
@@ -658,7 +659,7 @@ pub(super) enum Query {
     Analytics,
     Scenario {
         revision: i64,
-        shock: f64,
+        shock: Number,
     },
 }
 
@@ -687,7 +688,7 @@ fn summary_wire(api: &Api, epoch: Uuid, summary: Summary, version: i64, pending:
         "account":summary.scope.account.id,"revision":version,"valued_revision":summary.accounting,"market":summary.market,
         "methodology":a::METHODOLOGY_VERSION,"coverage":summary.coverage,"pending":pending,
         "currency":summary.currency,"currency_code":api.currency_code,"observed":Utc::now(),"open_positions":summary.open_positions,
-        "priced_positions":summary.priced_positions,"unpriced_exposure":summary.unpriced_exposure,
+        "priced_positions":summary.priced_positions,
         "economic":complete.then(||money(amounts.economic)),"cash":(!pending&&summary.cash_available).then(||money(amounts.cash)),
         "capital":(!pending&&summary.cash_available).then(||money(amounts.capital)),
         "income":(!pending&&summary.cash_available).then(||money(amounts.income)),
@@ -695,8 +696,7 @@ fn summary_wire(api: &Api, epoch: Uuid, summary: Summary, version: i64, pending:
         "unrealized":complete.then(||money(amounts.unrealized_gross)),
         "long":complete.then(||money(amounts.long)),"short":complete.then(||money(amounts.short)),
         "gross":amounts.long.checked_add(amounts.short).filter(|_|complete).map(money),
-        "net":amounts.long.checked_sub(amounts.short).filter(|_|complete).map(money),"allocation":allocation,
-        "notional":complete.then(||money(amounts.notional))})
+        "net":amounts.long.checked_sub(amounts.short).filter(|_|complete).map(money),"allocation":allocation})
 }
 
 fn holding(row: Holding, symbol: Option<&str>) -> Value {
@@ -721,7 +721,6 @@ fn journal(events: &[p::JournalEntry]) -> Vec<Value> {
                 None,Some(decimal(*amount)),None),
             Some(Fact::Income {amount,..})=>("income",None,Some(decimal(*amount)),None),
             Some(Fact::Split {..}|Fact::Bonus {..}|Fact::IdentityNotice {..})=>("corporate_action",None,None,None),
-            Some(Fact::Variation {observed_cash,..})=>("variation",None,Some(decimal(*observed_cash)),None),
             _=>("accounting",None,None,None),
         };
         json!({"sequence":row.sequence,"id":event.id,"kind":kind,"classification":classification,
@@ -813,10 +812,7 @@ fn scenario(summary: Summary, rows: &[Holding], shock: f64) -> Result<Value> {
                 classification: None,
                 economic: value.coefficient,
                 market: Some(value.coefficient),
-                contract_notional: None,
-                premium: None,
                 invested_basis: row.basis.coefficient,
-                derivative_cash: 0,
             })
         })
         .collect::<Result<_>>()?;
@@ -834,7 +830,6 @@ fn scenario(summary: Summary, rows: &[Holding], shock: f64) -> Result<Value> {
             by_geography: Default::default(),
             by_counterparty: Default::default(),
             by_maturity: Default::default(),
-            by_expiry: Default::default(),
         },
         a::Scenario {
             shocks: &[a::Shock {

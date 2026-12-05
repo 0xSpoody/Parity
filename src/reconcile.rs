@@ -208,12 +208,7 @@ async fn resolve_equities<'a>(
             })
             .collect();
         let matches: Vec<(i64, Option<Uuid>)> = sqlx::query_as(
-            "SELECT r.line,e.instrument_id
-             FROM jsonb_to_recordset($1) AS r(line bigint,isin text,issuer_key text,legal_name text,
-               display_name text,share_form text,share_class text,paid_status text,evidence uuid,issuer_evidence uuid)
-             CROSS JOIN LATERAL instrument.resolve_equity(r.isin,$2,r.issuer_key,r.legal_name,r.display_name,
-               r.share_form,r.share_class::reference.code,r.paid_status,$3,r.evidence,r.issuer_evidence) e
-             ORDER BY r.line",
+            "SELECT r.line,r.instrument_id FROM instrument.resolve_equity_batch($1,$2,$3) r ORDER BY r.line",
         ).bind(Json(equities)).bind(request.issuer_registry).bind(request.effective_at.to_utc())
             .fetch_all(&mut *db).await?;
         ensure!(matches.len() == chunk.len(), "incomplete equity resolution");

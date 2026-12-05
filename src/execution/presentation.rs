@@ -20,7 +20,6 @@ pub struct Ticket {
     pub tick: String,
     pub lot: String,
     pub maximum: String,
-    pub signed_prices: bool,
     pub orders_enabled: bool,
     pub cancellations_enabled: bool,
     pub choices: Vec<Instruction>,
@@ -43,7 +42,6 @@ pub struct OrderView {
     pub filled: String,
     pub lot: String,
     pub tick: String,
-    pub signed_prices: bool,
     pub limit: Option<String>,
     pub trigger: Option<String>,
     pub exchange_accepted: bool,
@@ -135,7 +133,6 @@ impl ExecutionStore {
                 filled: p.filled.to_string(),
                 lot: b.lot.to_string(),
                 tick: b.precision.tick.to_string(),
-                signed_prices: b.asset == Some(super::ExecutionAsset::CommodityFuture),
                 limit: p.working.limit.map(|v| v.to_string()),
                 trigger: p.working.trigger.map(|v| v.to_string()),
                 exchange_accepted: p.venue_order.is_some(),
@@ -235,12 +232,7 @@ impl<B: Broker> Engine<B> {
                 .is_ok();
         let mut choices = Vec::new();
         let asset = b.asset.ok_or(Denial::Specification)?;
-        for product in [
-            Product::Delivery,
-            Product::Intraday,
-            Product::Financing,
-            Product::Carry,
-        ] {
+        for product in [Product::Delivery, Product::Intraday, Product::Financing] {
             for order_type in [
                 OrderType::Market,
                 OrderType::Limit,
@@ -261,14 +253,13 @@ impl<B: Broker> Engine<B> {
         }
         Ok(Ticket {
             publication: b.catalog_version,
-            specification: b.specification.unwrap_or(b.listing_terms),
+            specification: b.listing_terms,
             currency: b.currency,
             price_scale: b.precision.price_scale,
             quantity_scale: b.precision.quantity_scale,
             tick: b.precision.tick.to_string(),
             lot: b.lot.to_string(),
             maximum: b.maximum.to_string(),
-            signed_prices: asset == super::ExecutionAsset::CommodityFuture,
             orders_enabled: can_place,
             cancellations_enabled: can_cancel,
             choices,

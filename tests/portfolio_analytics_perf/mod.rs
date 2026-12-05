@@ -250,10 +250,7 @@ fn scenarios_and_concurrent_requests() {
                 classification: None,
                 economic: 10_000,
                 market: Some(10_000),
-                contract_notional: None,
-                premium: None,
                 invested_basis: 8_000,
-                derivative_cash: 0,
             })
             .collect();
         let exposure = Exposure {
@@ -269,7 +266,6 @@ fn scenarios_and_concurrent_requests() {
             by_geography: BTreeMap::new(),
             by_counterparty: BTreeMap::new(),
             by_maturity: BTreeMap::new(),
-            by_expiry: BTreeMap::new(),
         };
         let shocks = [Shock {
             target: ShockTarget::Class(ExposureClass::Equity),
